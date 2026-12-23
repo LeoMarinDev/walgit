@@ -9,7 +9,9 @@ missing blobs).
 ## 1. The invariant and where it can break
 The WAL guarantees *which* packs are live and *which* refs point where; it does not know whether the packs hold
 the refs' closure. Pushes cannot break it (receive-pack checks connectivity before publishing — that check is
-what surfaced the hole). What can:
+what surfaced the hole). One exception: a blob that the absent-blob record of the manifest names is permitted to
+be absent (D50 in `AGENTS.md`); a commit, a tree or a ref target never is. The audit below does not use the
+record yet, so it still reports such a blob as missing. What can break the closure:
 - **Import**: a pack set built from one ref selection and a ref snapshot taken from another. the monorepo: the 32 GB base
   = closure of `main` + tags at `45371258`; the snapshot also carried `refs/remotes/origin/main` 479 commits
   ahead. `import --direct` now refuses this: every published tip (and by default its full closure,

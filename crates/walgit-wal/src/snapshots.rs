@@ -44,10 +44,19 @@ impl CoverageSnapshot {
 /// Reject unsupported durable formats instead of guessing their meaning. This
 /// cannot fence an older binary that never enforced `format_version`.
 pub fn validate_manifest(manifest: &Manifest) -> Result<(), WalError> {
-    if manifest.format_version != walgit_proto::WAL_FORMAT_VERSION {
+    let format = manifest.format_version;
+    let expects_absent = match format {
+        walgit_proto::WAL_FORMAT_VERSION => false,
+        walgit_proto::WAL_FORMAT_VERSION_ABSENT => true,
+        _ => {
+            return Err(WalError::Corrupt(format!(
+                "unsupported manifest format {format}"
+            )));
+        }
+    };
+    if manifest.absent_blobs.is_some() != expects_absent {
         return Err(WalError::Corrupt(format!(
-            "unsupported manifest format {}",
-            manifest.format_version
+            "manifest format {format} disagrees with its absent-blob descriptor"
         )));
     }
     if !matches!(manifest.object_format.as_str(), "sha1" | "sha256") {

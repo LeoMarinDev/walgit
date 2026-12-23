@@ -66,6 +66,7 @@ mod tests {
             let m = Manifest::decode(bytes.as_slice()).unwrap();
             assert_eq!(m.object_format, format);
             assert!(m.retired_packs.is_empty());
+            assert!(m.absent_blobs.is_none());
             assert_eq!(m.encode_to_vec(), bytes);
         }
         let p = PackRef::decode(&[56, 7, 64, 2][..]).unwrap();

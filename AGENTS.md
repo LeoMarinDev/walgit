@@ -135,6 +135,7 @@ machines whose "disk" is 20 GiB of tmpfs, next to a long tail of small repositor
 | `cache/api/v1/<sha1>.json` | Shared render cache of immutable web API answers. |
 | `policy.json` | Per-repo push policy (rule language, not on the WAL). `docs/POLICY.md`. Missing = allow-all. |
 | `fsck.pb` | Last connectivity audit (`FsckReport`), written by the maintainer's `fsck` unit, consumed by `repair` (`docs/INTEGRITY.md`). |
+| `absent/<sha256>.pb` | Immutable list of the blobs that the repository permits to be absent, with the content ranges and the path list (D50). The manifest names the current one. |
 | `events/cursor.json` | Durable acknowledged WAL sequence of the events bridge; advanced only after the webhook acknowledged (D32). |
 | `lfs/objects/<aa>/<bb>/<oid>` | LFS objects (sha256-addressed, immutable). Missing ones can be read through from `upstream.lfs` and persisted (`docs/LFS.md`). |
 Schema `crates/walgit-proto/proto/walgit/v1/wal.proto`; GCS over gRPC, S3 (AWS SDK) and in-memory stores share
@@ -152,7 +153,8 @@ writer batches the CAS; fallback to the local path if the broker is down. Publis
 sets are correct by construction; the broker is an optimization, never a dependency. Never ACK before the bucket
 ACKs. **Upstream follow** (`walgit_server::follow`, D33) is the second writer shape: refs in a repo's `[upstream]
 follow` are brought up to `upstream.git`'s by the maintaining host every `maintenance.follow_interval` through the
-same ingest → connectivity → fast-forward → `publish_push` path, `principal = upstream`.
+same ingest → connectivity → fast-forward → `publish_push` path, `principal = upstream`. A publish with a
+changed absent-blob record (D50) uploads it beside the pack, and the same CAS names it.
 
 ### 2.3 Read path — sync levels (`RepoHandle::sync_*`, `walgit-wal/src/handle.rs`, `sync.rs`)
 Every request: conditional GET of `manifest.pb` (skippable for `wal.freshness_ttl`) → 304 serve / 200 apply.
@@ -486,6 +488,15 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   current tip must appear in the resulting live inventory before the log claim/CAS. Raw producer admission
   and candidate external-boundary proof remain separate obligations; local loose objects and retired
   download membership cannot justify retirement. See the cost and remaining-evidence rows in the linked docs.
+
+- **D50 (2026-12-23): Absent-blob record.** A repository can permit named blobs to be absent. Manifest field 1001
+  names an immutable `absent/<sha256>.pb` with the sorted blob IDs, the content ranges and an ordered path list.
+  The manifest then has format version 1001, so a reader without this support refuses the repository instead of
+  reporting false corruption. Field and version occur together or not at all; without them the bytes are those
+  of version 1. Commits, trees and ref targets are never permitted to be absent. Pack, refs and record land in
+  one manifest CAS. An update carries the key it was calculated from: if the key moved, also inside one group
+  commit, the request gets `AbsentConflict` and the caller calculates again. Each publish path removes from the
+  record the blobs that its new pack brings. `import --direct` and `wal add-pack` refuse such a repository.
 
 ## 5. Working rules
 

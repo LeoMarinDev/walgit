@@ -226,6 +226,7 @@ impl Registry {
             revision: 1,
             settings: None,
             retired_packs: Vec::new(),
+            absent_blobs: None,
         };
 
         let buf = manifest.encode_to_vec();

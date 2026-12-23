@@ -1603,6 +1603,71 @@ async fn healthy_request_round_trip_budgets() -> Result<()> {
     Ok(())
 }
 
+/// The same budgets for a repository with an absent-blob record, as a caller uses it:
+/// refs sync, load of the record, publish with a pack. A changed record adds one PUT to
+/// the five requests of a push; a handle that does not know the record adds one GET.
+#[tokio::test]
+async fn absent_record_round_trip_budgets() -> Result<()> {
+    let mut c = Cluster::new(23, 1).await?;
+    let cold = c.add_instance("budget-cold", &|_| {});
+    let work = WorkRepo::new();
+    let mut tip = String::new();
+    let cases = [
+        ("first record", 0, 1, 6),
+        ("changed record", 0, 2, 6),
+        ("equal record", 0, 2, 5),
+        ("equal record, cold handle", cold, 2, 6),
+    ];
+    for (n, (case, instance, blob, budget)) in (1..).zip(cases) {
+        let new = work.commit(n, "budget");
+        let pack = work.pack(&new, (!tip.is_empty()).then_some(tip.as_str()));
+        let inst = &c.instances[instance];
+        let h = inst.open(&c.id).await?;
+        let options = IngestOptions {
+            fsck: false,
+            max_bytes: None,
+            thin: false,
+        };
+        let pack = std::io::Cursor::new(pack);
+        let ingested = h.local().ingest_pack(pack, options).await?;
+        let txn = RefTransaction {
+            updates: vec![RefUpdate {
+                name: "refs/heads/main".into(),
+                old_oid: tip,
+                new_oid: new.clone(),
+                ..Default::default()
+            }],
+            push_options: vec![],
+            atomic: true,
+        };
+
+        // The download of older packs is not a part of the budget.
+        drop(h.sync().await?);
+        let before = inst.link.stats().ops.load(Ordering::Relaxed);
+        drop(h.sync_refs().await?);
+        let base = h.manifest();
+        let known = h.load_absent(&base).await?;
+        ensure!(known.is_some() == (n > 1), "{case}: wrong record");
+        let id = gix_hash::ObjectId::from_bytes_or_panic(&[blob; 20]);
+        let record = walgit_wal::AbsentRecord {
+            object_format: "sha1".into(),
+            blobs: Arc::new(walgit_git::AbsentSet::from_unsorted(vec![id])),
+            ranges: vec![],
+            paths: vec![],
+        };
+        let update = walgit_wal::AbsentUpdate::new(&base, record);
+        let landed = h
+            .publish_push_with_absent(ingested, txn, HashMap::new(), update, true)
+            .await?;
+        let ops = inst.link.stats().ops.load(Ordering::Relaxed) - before;
+        ensure!(landed.seq == n, "{case} landed at {}", landed.seq);
+        ensure!(ops <= budget, "{case} used {ops} requests, budget {budget}");
+        eprintln!("absent-blob record request counts: {case}={ops}");
+        tip = new;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoint writer crashes between its PUTs and the manifest CAS
 // ---------------------------------------------------------------------------

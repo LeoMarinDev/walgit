@@ -18,9 +18,14 @@ pub use prost_types;
 
 /// Current `Manifest.format_version`.
 pub const WAL_FORMAT_VERSION: u32 = 1;
+/// `Manifest.format_version` of a repository with an absent-blob record. An older
+/// reader refuses it, and thus does not report the absent blobs as corruption.
+pub const WAL_FORMAT_VERSION_ABSENT: u32 = 1001;
 
 /// Repo-relative object keys. Everything is under `repos/<owner>/<repo>/`.
 pub mod keys {
+    use sha2::{Digest, Sha256};
+
     /// Prefix for a repository, always with trailing slash.
     pub fn repo_prefix(owner: &str, name: &str) -> String {
         format!("repos/{owner}/{name}/")
@@ -29,6 +34,7 @@ pub mod keys {
     pub const LOG_DIR: &str = "log/";
     pub const WAL_DIR: &str = "wal/";
     pub const CHECKPOINTS_DIR: &str = "checkpoints/";
+    pub const ABSENT_DIR: &str = "absent/";
     pub const LEASES_DIR: &str = "leases/";
     pub const BUNDLES_DIR: &str = "bundles/";
     pub const BUNDLE_LIST: &str = "bundles/list.pb";
@@ -82,6 +88,10 @@ pub mod keys {
     }
     pub fn checkpoint_bundle_key(seq: u64, checksum_hex: &str) -> String {
         format!("{CHECKPOINTS_DIR}{seq:016x}/{checksum_hex}.bundle")
+    }
+    /// Content-addressed key of an encoded `AbsentBlobs`.
+    pub fn absent_blobs_key(bytes: &[u8]) -> String {
+        format!("{ABSENT_DIR}{}.pb", hex::encode(Sha256::digest(bytes)))
     }
     pub fn lease_key(name: &str) -> String {
         format!("{LEASES_DIR}{name}.pb")

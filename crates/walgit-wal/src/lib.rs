@@ -1,6 +1,7 @@
 //! WAL: index (`manifest.pb`), immutable entries, linearizable publish via CAS,
 //! catch-up/materialize of local repos, ref snapshots. See AGENTS.md §2 and AGENTS.md §2.
 
+mod absent;
 mod checkpoint;
 mod classification;
 mod closure;
@@ -19,6 +20,7 @@ mod store_proto;
 mod sync;
 pub mod tasks;
 
+pub use absent::{AbsentRecord, AbsentUpdate};
 pub use checkpoint::{CheckpointTrigger, checkpoint_due};
 pub use classification::PackClassification;
 pub use error::{CoordError, RefError, WalError};

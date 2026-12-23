@@ -35,8 +35,10 @@
 //!   Liveness of this protocol against crashed/partitioned writers is covered
 //!   by the simulation suite (`crates/walgit-server/tests/sim.rs`).
 
+use crate::absent::{AbsentBatch, PackRemoval};
 use crate::error::{RefError, WalError};
 use crate::handle::RepoHandle;
+use crate::snapshots::put_snapshot;
 use prost::Message;
 use std::collections::HashMap;
 use std::sync::{Arc, atomic::Ordering};
@@ -66,6 +68,8 @@ pub(crate) struct PublishRequest {
     /// Explicit entry time (history replay); None = now. Validated monotonic
     /// (>= the head entry's `created_at`) before the batch is written.
     pub(crate) created_at: Option<prost_types::Timestamp>,
+    /// D50: a new version of the absent-blob record.
+    pub(crate) absent: Option<crate::AbsentUpdate>,
     pub(crate) response: oneshot::Sender<Result<PublishResult, WalError>>,
 }
 
@@ -498,6 +502,20 @@ pub(crate) async fn publisher_task(
 struct Verified {
     per_ref: Vec<(String, Result<(), RefError>)>,
     valid: bool,
+    /// The refs are correct, but the request does not know the absent-blob record.
+    record_conflict: bool,
+}
+
+impl Verified {
+    fn answer(&self, seq: u64) -> Result<PublishResult, WalError> {
+        if self.record_conflict {
+            return Err(WalError::AbsentConflict);
+        }
+        Ok(PublishResult {
+            seq,
+            per_ref: self.per_ref.clone(),
+        })
+    }
 }
 
 /// Process a batch of publish requests through the full CAS loop.
@@ -520,6 +538,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
     let needs_initial_sync = batch.iter().any(|req| !req.synced);
 
     let mut attempts = 0u32;
+    let mut uploaded_record: Option<String> = None;
 
     loop {
         // 1. Sync to get current manifest + refs. CAS retries must re-sync;
@@ -541,6 +560,14 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             (manifest, version, refs)
         };
         let head_seq = manifest.head_seq;
+        let mut absent = match AbsentBatch::prepare(handle, &manifest, &batch)
+            .instrument(span.clone())
+            .await
+        {
+            Ok(state) => state,
+            Err(e) => return finish_all_errors(batch, e),
+        };
+        let mut record_writer: Option<usize> = None;
 
         // 2. Verify each txn against working ref map (+ explicit created_at
         //    must be monotonic: >= the head entry's time, >= earlier explicit
@@ -562,6 +589,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                         current != update.new_oid
                     }
                 });
+            let conflict = absent.conflicts(req);
             if let Some(ts) = &req.created_at {
                 let t = time::to_system(ts);
                 if let Some(f) = floor
@@ -576,12 +604,23 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                         *r = Err(RefError::Rejected(msg.clone()));
                     }
                 }
-                if changes && per_ref.iter().all(|(_, r)| r.is_ok()) {
+                if changes && !conflict && per_ref.iter().all(|(_, r)| r.is_ok()) {
                     floor = Some(t);
                 }
             }
             let all_ok = per_ref.iter().all(|(_, r)| r.is_ok());
-            if all_ok {
+            let record_conflict = all_ok && conflict;
+            let mut changes_record = false;
+            if record_conflict {
+                tracing::debug!(repo = %handle.id, "absent-blob record changed; request refused");
+            } else if all_ok {
+                changes_record = match absent.apply(req).instrument(span.clone()).await {
+                    Ok(changes_record) => changes_record,
+                    Err(e) => return finish_all_errors(batch, e),
+                };
+                if changes_record {
+                    record_writer = Some(verified.len());
+                }
                 apply_txn_to_map(&req.txn, &mut working_refs);
             } else {
                 for (_, status) in &mut per_ref {
@@ -596,7 +635,8 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                 per_ref,
                 // A no-op still validates its preconditions and reports success,
                 // but must not manufacture a log entry or claim a sibling's seq.
-                valid: all_ok && changes,
+                valid: all_ok && !record_conflict && (changes || changes_record),
+                record_conflict,
             });
         }
 
@@ -610,15 +650,8 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
 
         if valid_indices.is_empty() {
             // Only rejected/no-op submissions: settle without a bucket write.
-            let responses: Vec<PublishResult> = verified
-                .iter()
-                .map(|v| PublishResult {
-                    seq: 0,
-                    per_ref: v.per_ref.clone(),
-                })
-                .collect();
-            for (req, resp) in batch.into_iter().zip(responses) {
-                let _ = req.response.send(Ok(resp));
+            for (req, v) in batch.into_iter().zip(&verified) {
+                let _ = req.response.send(v.answer(0));
             }
             return Ok(());
         }
@@ -660,7 +693,9 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         };
 
         // Pack uploads (idempotent, content-addressed) run alongside the slot claim.
-        let upload_futures = batch.iter().filter_map(|req| {
+        let accepted = batch.iter().zip(&verified);
+        let accepted = accepted.filter(|(_, v)| !v.record_conflict);
+        let upload_futures = accepted.filter_map(|(req, _)| {
             req.pack
                 .as_ref()
                 .map(|pack| upload_pack(&handle.store, pack))
@@ -672,15 +707,28 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             Ok::<(), WalError>(())
         }
         .instrument(span.clone());
+        let record_upload = async {
+            match absent.changed() {
+                Some(record) if uploaded_record.as_ref() != Some(&record.key) => {
+                    put_snapshot(&handle.store, &record.key, record.bytes.clone()).await
+                }
+                _ => Ok(()),
+            }
+        }
+        .instrument(span.clone());
 
         let claim = claim_log_slot(&handle.store, head_seq, |first_seq| {
             let (entries, _) = build(first_seq);
             frame::encode_entries(entries.iter())
         })
         .instrument(span.clone());
-        let (pack_result, claim_result) = tokio::join!(pack_uploads, claim);
-        if let Err(e) = pack_result {
+        let (pack_result, record_result, claim_result) =
+            tokio::join!(pack_uploads, record_upload, claim);
+        if let Err(e) = pack_result.and(record_result) {
             return finish_all_errors(batch, e);
+        }
+        if let Some(record) = absent.changed() {
+            uploaded_record = Some(record.key.clone());
         }
 
         // 5. The log slot: claimed (ours to commit) or contended (someone
@@ -721,6 +769,13 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             }
         }
         updated.packs.sort_by_key(|p| p.seq);
+        let mut valid_seqs = valid_indices.iter().zip(first_seq..);
+        let record_seq = valid_seqs.find(|(i, _)| Some(**i) == record_writer);
+        let new_record = absent.changed().zip(record_seq.map(|(_, seq)| seq));
+        if let Some((record, seq)) = new_record {
+            updated.absent_blobs = Some(record.descriptor(seq));
+            updated.format_version = walgit_proto::WAL_FORMAT_VERSION_ABSENT;
+        }
         let seg_ref = LogSegmentRef {
             key: slot.key.clone(),
             first_seq,
@@ -778,6 +833,9 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         };
 
         if let Some((committed, version)) = committed {
+            if let Some((record, seq)) = new_record {
+                record.log_published(handle, seq);
+            }
             // The local commit — ref txns applied, then the new manifest version advertised — happens
             // under `sync_mutex`, the lock the refs phase of every sync holds: a sync that already read
             // the committed manifest would otherwise replay the same entry concurrently (two
@@ -834,6 +892,9 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                 }
                 if local_ok && handle.adopt_manifest(Arc::new(committed.clone()), version.clone()) {
+                    if let Some(record) = absent.changed() {
+                        handle.remember_absent(record);
+                    }
                     {
                         let mut state = handle.state.lock();
                         state.manifest_version = Some(version.as_str().to_string());
@@ -879,27 +940,21 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             }
 
             // Build all responses (success for valid, rejection for invalid)
-            let mut responses: Vec<PublishResult> = Vec::with_capacity(batch.len());
+            let mut responses = Vec::with_capacity(batch.len());
             let mut valid_offset = 0u64;
             for v in &verified {
                 if v.valid {
                     let seq = first_seq + valid_offset;
                     valid_offset += 1;
-                    responses.push(PublishResult {
-                        seq,
-                        per_ref: v.per_ref.clone(),
-                    });
+                    responses.push(v.answer(seq));
                 } else {
-                    responses.push(PublishResult {
-                        seq: 0,
-                        per_ref: v.per_ref.clone(),
-                    });
+                    responses.push(v.answer(0));
                 }
             }
 
             // Consume batch and send responses
             for (req, resp) in batch.into_iter().zip(responses) {
-                let _ = req.response.send(Ok(resp));
+                let _ = req.response.send(resp);
             }
 
             // Maybe trigger checkpoint
@@ -1037,7 +1092,7 @@ pub(crate) async fn publish_compact_classified(
     let idx_key = keys::idx_key(&checksum);
     let mut upload_futures = vec![
         put_immutable_create(&handle.store, pack_key, pack_path.clone()),
-        put_immutable_create(&handle.store, idx_key, idx_path),
+        put_immutable_create(&handle.store, idx_key, idx_path.clone()),
     ];
     for (flag, ext, key) in [
         (new_pack.has_rev, "rev", keys::rev_key(&checksum)),
@@ -1061,6 +1116,7 @@ pub(crate) async fn publish_compact_classified(
     }
 
     let pack_ref = pack_ref_from_info(&new_pack, 0, tier); // seq set below
+    let mut removal = PackRemoval::new(idx_path, pack_ref.clone());
     let supersedes_hex: Vec<String> = supersedes
         .iter()
         .map(std::string::ToString::to_string)
@@ -1074,6 +1130,7 @@ pub(crate) async fn publish_compact_classified(
         }
 
         let (manifest, known_version) = handle.manifest_pair();
+        let new_record = removal.apply(handle, &manifest).await?;
 
         let mut pack_ref = pack_ref.clone();
         if let Some(classification) = classification {
@@ -1144,6 +1201,9 @@ pub(crate) async fn publish_compact_classified(
             ..pack_ref.clone()
         });
         updated.packs.sort_by_key(|p| p.seq);
+        if let Some(record) = &new_record {
+            updated.absent_blobs = Some(record.descriptor(seq));
+        }
 
         let changed = vec![pack_ref.checksum.clone()];
         let cfg = handle.validated_config_for_manifest(&manifest)?;
@@ -1196,6 +1256,9 @@ pub(crate) async fn publish_compact_classified(
             },
         };
         if let Some((committed, version)) = committed {
+            if let Some(record) = &new_record {
+                record.log_published(handle, seq);
+            }
             let _sync = handle.sync_mutex.lock().await;
             let applied_seq = handle.state.lock().applied_seq;
             if committed.head_seq > seq
@@ -1208,6 +1271,9 @@ pub(crate) async fn publish_compact_classified(
             }
             if !handle.adopt_manifest(Arc::new(committed.clone()), version.clone()) {
                 return Ok(seq);
+            }
+            if let Some(record) = &new_record {
+                handle.remember_absent(record);
             }
             note_entry_time(handle, seq, &entry_time);
             {

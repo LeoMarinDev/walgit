@@ -55,38 +55,7 @@ pub async fn run(action: WalAction, cfg: &Arc<Config>) -> Result<()> {
             history_of,
             tier,
         } => {
-            let (owner, name) = parse_repo_id(&repo)?;
-            let id = walgit_git::RepoId::new(owner, name)?;
-            let idx = pack.with_extension("idx");
-            anyhow::ensure!(
-                pack.is_file() && idx.is_file(),
-                "need {} and {}",
-                pack.display(),
-                idx.display()
-            );
-            let handle = registry.open(&id).await?;
-            if let Some(b) = &history_of {
-                anyhow::ensure!(
-                    handle
-                        .manifest()
-                        .packs
-                        .iter()
-                        .any(|p| &p.checksum == b && p.tier == 2),
-                    "--history-of {b} is not a live tier-2 pack of {id}"
-                );
-            }
-            let t = std::time::Instant::now();
-            let seq = handle
-                .add_pack(&pack, &idx, tier, history_of.clone())
-                .await?;
-            println!(
-                "published {} as tier {tier}{} at seq {seq} in {:.1}s",
-                pack.display(),
-                history_of
-                    .map(|b| format!(" (history pack of {b})"))
-                    .unwrap_or_default(),
-                t.elapsed().as_secs_f64()
-            );
+            add_pack(&registry, &repo, &pack, history_of, tier).await?;
         }
         WalAction::RevIndex { idx, out } => {
             let out = out.unwrap_or_else(|| idx.with_extension("rev"));
@@ -200,6 +169,53 @@ pub async fn run(action: WalAction, cfg: &Arc<Config>) -> Result<()> {
             materialize_at(&registry, &id, at_seq, &out).await?;
         }
     }
+    Ok(())
+}
+
+async fn add_pack(
+    registry: &Arc<Registry>,
+    repo: &str,
+    pack: &std::path::Path,
+    history_of: Option<String>,
+    tier: u32,
+) -> Result<()> {
+    let (owner, name) = parse_repo_id(repo)?;
+    let id = walgit_git::RepoId::new(owner, name)?;
+    let idx = pack.with_extension("idx");
+    anyhow::ensure!(
+        pack.is_file() && idx.is_file(),
+        "need {} and {}",
+        pack.display(),
+        idx.display()
+    );
+    let handle = registry.open(&id).await?;
+    // D50: the repair path keeps the record; an operator must not change it by hand.
+    anyhow::ensure!(
+        handle.manifest().absent_blobs.is_none(),
+        "{id} has an absent-blob record; add-pack cannot keep it"
+    );
+    if let Some(b) = &history_of {
+        anyhow::ensure!(
+            handle
+                .manifest()
+                .packs
+                .iter()
+                .any(|p| &p.checksum == b && p.tier == 2),
+            "--history-of {b} is not a live tier-2 pack of {id}"
+        );
+    }
+    let t = std::time::Instant::now();
+    let seq = handle
+        .add_pack(pack, &idx, tier, history_of.clone())
+        .await?;
+    println!(
+        "published {} as tier {tier}{} at seq {seq} in {:.1}s",
+        pack.display(),
+        history_of
+            .map(|b| format!(" (history pack of {b})"))
+            .unwrap_or_default(),
+        t.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -533,5 +549,40 @@ mod tests {
         );
         // The writer's live copy kept its packs.
         assert!(!handle.local().packs().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_pack_refuses_a_repository_with_an_absent_record() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.cache.dir = cache.path().to_path_buf();
+        cfg.store.bucket = "test".into();
+        let store = walgit_store::memory::MemoryStore::shared();
+        let registry = Registry::new(store, Arc::new(cfg));
+        let id = walgit_git::RepoId::new("t", "absent").unwrap();
+        let handle = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+        let record = walgit_wal::AbsentRecord {
+            object_format: "sha1".into(),
+            blobs: Arc::default(),
+            ranges: vec![],
+            paths: vec![],
+        };
+        let update = walgit_wal::AbsentUpdate::new(&handle.manifest(), record);
+        let txn = walgit_proto::v1::RefTransaction::default();
+        handle
+            .publish_push_with_absent(None, txn, HashMap::new(), update, false)
+            .await
+            .unwrap();
+        let before = handle.manifest();
+        assert!(before.absent_blobs.is_some());
+
+        let pack = cache.path().join("pack-00.pack");
+        std::fs::write(&pack, "").unwrap();
+        std::fs::write(pack.with_extension("idx"), "").unwrap();
+        let error = add_pack(&registry, "t/absent", &pack, None, 1)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("absent-blob record"), "{error}");
+        assert_eq!(handle.manifest().head_seq, before.head_seq);
     }
 }

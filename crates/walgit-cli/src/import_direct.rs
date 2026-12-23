@@ -354,6 +354,13 @@ pub async fn run_with_store(
         }
         None => (None, None),
     };
+    // D50: the new pack set could bring blobs that the record names, or miss others.
+    if base_manifest
+        .as_ref()
+        .is_some_and(|m| m.absent_blobs.is_some())
+    {
+        bail!("{id} has an absent-blob record; a direct import cannot keep it");
+    }
     // Idempotent: the manifest already holds exactly this pack set (and a history pack when asked
     // for) → nothing to do, 0 uploads, 0 CAS. Checked before `--replace` is required.
     if let Some(m) = &base_manifest {
@@ -1676,6 +1683,45 @@ mod resume_tests {
                     .unwrap()
                     .is_none()
             );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn absent_record_is_rejected_before_any_upload() {
+        let src = source();
+        let store = walgit_store::memory::MemoryStore::shared();
+        let scoped = Prefixed::new(store.clone(), "repos/t/absent/");
+        let recorded = Manifest {
+            format_version: walgit_proto::WAL_FORMAT_VERSION_ABSENT,
+            repo: "t/absent".into(),
+            object_format: "sha1".into(),
+            absent_blobs: Some(walgit_proto::v1::AbsentBlobsRef::default()),
+            ..Default::default()
+        };
+        scoped
+            .put_bytes(keys::MANIFEST, recorded.encode_to_vec(), PutMode::Create)
+            .await
+            .unwrap();
+        for replace in [false, true] {
+            let mut options = opts(src.path(), "t/absent");
+            options.replace = replace;
+            let error = run_with_store(options, store.clone(), false)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("absent-blob record"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(manifest(&scoped).await, recorded);
+        let pack_dir = crate::import::resolve_git_dir(src.path())
+            .unwrap()
+            .join("objects/pack");
+        let packs = scan_packs(&pack_dir).unwrap();
+        assert!(!packs.is_empty());
+        for pack in packs {
+            let stored = scoped.get_bytes(&keys::pack_key(&pack.checksum)).await;
+            assert!(stored.unwrap().is_none());
         }
     }
 

@@ -19,6 +19,7 @@ import "google/protobuf/timestamp.proto";
 //   checkpoints/<seq:016x>/attempts/<id>/checkpoint.pb  unique metadata candidate
 //   Older checkpoints/<seq:016x>/refs.pb and bundle objects remain decodable;
 //   bundle wrappers/lists are historical data, not active runtime delivery.
+//   absent/<sha256>.pb     AbsentBlobs, named by the SHA-256 of its bytes
 //   leases/<name>.pb       Lease (CAS + TTL)
 //   lfs/objects/aa/bb/<oid>
 //
@@ -59,6 +60,48 @@ message Manifest {
   RepoSettings settings = 12;
   // Exact committed download history; no time or count expiry.
   repeated RetiredPack retired_packs = 13;
+  // D50: the blobs that this repository permits to be absent. Present if and
+  // only if format_version is 1001.
+  AbsentBlobsRef absent_blobs = 1001;
+}
+
+// D50: blobs that the repository permits to be absent. Stored at
+// absent/<sha256>.pb, named by the SHA-256 of its bytes, immutable. A commit, a
+// tree or a ref target is never permitted to be absent.
+message AbsentBlobs {
+  // 1
+  uint32 version = 1;
+  // Equal to Manifest.object_format.
+  string object_format = 2;
+  // Raw object ids without separators, strictly ascending.
+  bytes oids = 3;
+  // Sorted by name, no duplicates.
+  repeated ContentRange ranges = 4;
+  // Ordered path patterns, last match wins; empty = every path.
+  repeated string paths = 5;
+}
+
+// The part of a ref's history whose contents the repository has.
+message ContentRange {
+  // Full ref name.
+  string name = 1;
+  // Hex id of the first commit with contents.
+  string content_from = 2;
+  // Hex id that the last fetch published. Set together with `remote`, or empty.
+  string fetched = 3;
+  // URL of that fetch, never with a credential.
+  string remote = 4;
+}
+
+message AbsentBlobsRef {
+  // Object key relative to repo prefix: "absent/<sha256>.pb".
+  string key = 1;
+  // Number of object ids.
+  uint64 count = 2;
+  // Bytes of the object.
+  uint64 size = 3;
+  // The log entry that published this version.
+  uint64 seq = 4;
 }
 
 // D24: per-repository settings — a TOML document restricted to the sections a

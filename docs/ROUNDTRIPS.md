@@ -58,6 +58,7 @@ right shape. This document is the thinking tool; apply it to every protocol chan
 | Repository listing (`/api/v1/owners*`, `/services/api/owners*`, maintainer/bridge passes) | 0 within `LIST_TTL` (30 s, per instance); else delimited `repos/` → (delimited `repos/<o>/` ∥ owners) → (HEAD `manifest.pb` ∥ repos): 3 rounds | 1 + owners + repos | `registry.rs::list` |
 | Bundle removal (2026-09-11) | v2 capabilities and narrated fetch: removed optional list GET (1 → 0 extra); maintenance no longer reads/CASes a bundle list; direct import no longer composes a wrapper or reads/CASes a bundle list | no new store requests; checkpoint and push budgets unchanged | `smart.rs`, `maintain.rs`, `import_direct.rs` |
 | Canonical checkpoint publication | unchanged: freshness → content-addressed refs PUT ∥ attempt-specific metadata PUT → manifest CAS | 4 healthy requests; equality verification GET only after immutable Create conflict | `checkpoint.rs`, `snapshots.rs` |
+| Publish with an absent-blob record | same depth as a push: the record PUT joins the pack ∥ idx ∥ log round | equal record: 5 (0 extra); changed record: 6 (+1 PUT); cold handle: +1 record GET in `load_absent`; an index GET only for a pack that landed after the captured manifest and is not local. Compaction publish: +1 record GET when cold, +1 PUT before the log claim only if the pack brings a named blob. Repositories without a record: 0 extra | `absent.rs`, `publish.rs::process_batch` |
 | Orphan log slot (failure path only) | +1 fresh manifest GET, +HEAD per probe, +Create at next seq | — | `publish.rs::claim_log_slot` |
 
 `healthy_request_round_trip_budgets` in `crates/walgit-server/tests/sim.rs` pins the healthy MemoryStore
@@ -65,6 +66,8 @@ counts at push **5**, warm refs **1**, cold refs with one tail segment **2**, an
 extra unconditional manifest GET (3 requests, 3 sequential rounds); it now applies the manifest it already
 fetched directly (2 requests, 2 rounds). `claim_log_slot`, `cas_landed`, and `put_immutable_create` add probes
 only after Create/CAS failure, so the measured happy-path counts remain unchanged.
+`absent_record_round_trip_budgets` pins a publish with an absent-blob record, counted from its freshness GET:
+equal record **5**, changed record **6**, equal record on a handle that has the packs but not the record **6**.
 
 Keep this table current; when you change a protocol, update the row and put the before/after depth in the
 commit message. The sim harness can enforce it: `FaultStore::stats().ops` counts exact store requests per

@@ -220,6 +220,13 @@ impl RepoHandle {
       -> Result<PublishResult, WalError>;
   pub struct PublishResult { pub seq: u64, pub per_ref: Vec<(String, Result<(), RefError>)> }
   pub async fn publish_ref_update(&self, txn: RefTransaction, meta) -> Result<PublishResult, WalError>;
+  /// The absent-blob record that `manifest` names; None without one. An error means: stop without a change.
+  pub async fn load_absent(&self, manifest: &Manifest) -> Result<Option<Arc<AbsentRecord>>, WalError>;
+  /// publish_push with a new record version: pack, refs and record land in one CAS. `synced`: the caller did
+  /// the freshness check. While a repository has a record, each request with a pack needs an update, also with
+  /// an equal record; publish_push with a pack gives AbsentConflict. IDs that a new pack brings leave the record.
+  pub async fn publish_push_with_absent(&self, pack: Option<IngestedPack>, txn: RefTransaction,
+      meta: HashMap<String,String>, absent: AbsentUpdate, synced: bool) -> Result<PublishResult, WalError>;
   /// COMPACT entry: new pack (already local, e.g. from LocalRepo::repack) superseding `supersedes`.
   pub async fn publish_compact(&self, new_pack: PackInfo, supersedes: Vec<gix_hash::ObjectId>, tier: u32)
       -> Result<u64, WalError>;
@@ -230,7 +237,13 @@ impl RepoHandle {
   pub async fn read_log(&self, from_seq: u64, to_seq: Option<u64>) -> Result<Vec<LogEntry>, WalError>;
   pub fn last_access(&self) -> Instant;  pub fn touch(&self);
 }
-pub enum WalError { NotFound, AlreadyExists, RefConflict{name, expected, actual}, Store(StoreError),
+/// The blobs that can be absent, and the rule that made them so. Stored as `absent/<sha256>.pb`.
+pub struct AbsentRecord { pub object_format: String, pub blobs: Arc<AbsentSet>, pub ranges: Vec<ContentRange>,
+                          pub paths: Vec<String> }
+/// `base` is the manifest from which the caller calculated `record`.
+pub struct AbsentUpdate; impl AbsentUpdate { pub fn new(base: &Manifest, record: AbsentRecord) -> Self; }
+/// AbsentConflict: the record changed since that manifest. Nothing landed: sync, load, calculate again, retry.
+pub enum WalError { NotFound, AlreadyExists, RefConflict{name, expected, actual}, AbsentConflict, Store(StoreError),
                     Coord(CoordError), Git(GitError), Corrupt(String), Retry{attempts}, Io(std::io::Error) }
 pub enum RefError { NonFastForward, Conflict{expected,actual}, Rejected(String), Missing }
 ```

@@ -101,6 +101,8 @@ pub struct RepoHandle {
     pub(crate) history_install_done: tokio::sync::Notify,
     /// D24: effective config cache — (settings revision, host config ⊕ settings).
     pub(crate) effective: parking_lot::Mutex<Option<(u64, Arc<walgit_config::Config>)>>,
+    /// D50: the last absent-blob record, by its content-addressed key.
+    pub(crate) absent: parking_lot::Mutex<Option<(String, Arc<crate::AbsentRecord>)>>,
 
     // Progress packets of every task touching this repo (SSE envelope).
     pub(crate) progress: ProgressTx,
@@ -168,6 +170,7 @@ impl RepoHandle {
             history_install_inflight: std::sync::atomic::AtomicBool::new(false),
             history_install_done: tokio::sync::Notify::new(),
             effective: parking_lot::Mutex::new(None),
+            absent: parking_lot::Mutex::new(None),
             progress,
             tasks,
             active_reporter: PLMutex::new(None),
@@ -996,8 +999,27 @@ impl RepoHandle {
             meta,
             false,
             Some(walgit_proto::time::from_system(at)),
+            None,
         )
         .await
+    }
+
+    /// Publish with a new version of the absent-blob record (D50): pack, refs and
+    /// record land in one CAS. `synced` as in [`Self::publish_push_synced`]. A pack
+    /// needs a ref update; for an unchanged ref, give `old_oid` equal to `new_oid`.
+    /// On [`WalError::AbsentConflict`], calculate the record again and retry.
+    pub async fn publish_push_with_absent(
+        &self,
+        pack: Option<walgit_git::IngestedPack>,
+        txn: walgit_proto::v1::RefTransaction,
+        meta: HashMap<String, String>,
+        absent: crate::AbsentUpdate,
+        synced: bool,
+    ) -> Result<PublishResult, WalError> {
+        let format = self.manifest().object_format.clone();
+        let absent = absent.checked(&format).await?;
+        self.enqueue_publish_at(pack, txn, meta, synced, None, Some(absent))
+            .await
     }
 
     async fn enqueue_publish(
@@ -1007,7 +1029,8 @@ impl RepoHandle {
         meta: HashMap<String, String>,
         synced: bool,
     ) -> Result<PublishResult, WalError> {
-        self.enqueue_publish_at(pack, txn, meta, synced, None).await
+        self.enqueue_publish_at(pack, txn, meta, synced, None, None)
+            .await
     }
 
     async fn enqueue_publish_at(
@@ -1017,6 +1040,7 @@ impl RepoHandle {
         meta: HashMap<String, String>,
         synced: bool,
         created_at: Option<prost_types::Timestamp>,
+        absent: Option<crate::AbsentUpdate>,
     ) -> Result<PublishResult, WalError> {
         if pack.is_some() && txn.updates.is_empty() {
             return Err(WalError::Invalid(
@@ -1032,6 +1056,7 @@ impl RepoHandle {
             meta,
             synced,
             created_at,
+            absent,
             response: tx,
         };
 
