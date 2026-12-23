@@ -820,7 +820,7 @@ pub(crate) async fn reconcile_packs_inner(
     }
 
     if segmented {
-        if remote_served.is_empty() {
+        if remote_served.is_empty() && manifest.absent_blobs.is_none() {
             let ids = manifest
                 .packs
                 .iter()
@@ -849,7 +849,8 @@ pub(crate) async fn reconcile_packs_inner(
                 }
             }
         } else {
-            // A MIDX bitmap over absent pack bytes is not native-readable.
+            // A MIDX bitmap over absent pack bytes is not native-readable, and a
+            // bitmap needs the full closure, which absent blobs break.
             // Invalidation never queues a writer behind long-lived readers.
             if let Ok(_guard) = handle.rw.try_write() {
                 local.invalidate_midx()?;

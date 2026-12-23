@@ -5,16 +5,19 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use walgit_proto::v1::{PackRef, RefSnapshot};
 
-use crate::{GitError, LocalRepo, ObjectFormat, RepoId, ge};
+use crate::{AbsentSet, GitError, LocalRepo, ObjectFormat, RepoId, ge};
 
 pub struct MaintenanceInput {
     pub repo: LocalRepo,
     pub packs: Vec<PackRef>,
     pub refs: RefSnapshot,
+    /// Blobs that the captured view permits to be absent; empty unless the caller sets it.
+    pub absent: Arc<AbsentSet>,
     // Drop the repository handles before removing its attempt directory.
     attempt_dir: Option<tempfile::TempDir>,
     root: PathBuf,
@@ -112,6 +115,7 @@ pub async fn reopen(
             repo,
             packs,
             refs,
+            absent: Arc::default(),
             root,
             attempt_dir: None,
             lock,
@@ -222,6 +226,7 @@ fn prepare_blocking(
         repo,
         packs,
         refs,
+        absent: Arc::default(),
         root: attempt.path().to_path_buf(),
         attempt_dir: Some(attempt),
         lock,

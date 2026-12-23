@@ -1,6 +1,7 @@
 //! Maintenance choices from committed pack inventory. Layout thresholds are
 //! independent of graph certificates: a missing proof never requests a full cut.
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use walgit_config::{Config, packs::FoldInventory};
@@ -172,15 +173,17 @@ pub fn plan(manifest: &Manifest, cfg: &Config, now: SystemTime) -> Option<Work> 
 
     // Proof repair is its own metadata unit. Full graph validation belongs to
     // that unit; this cheap hint does not claim readiness or pick a URI set.
-    let missing_proof = cfg.refs.packfiles.iter().any(|(name, group)| {
-        !group.include.is_empty()
-            && manifest.packs.iter().any(|p| p.pack_groups.contains(name))
-            && !manifest
-                .packs
-                .iter()
-                .flat_map(|p| &p.group_coverages)
-                .any(|c| c.group == *name && c.ref_policy == policy)
-    });
+    // With an absent-blob record that unit writes no proof, so never ask for it.
+    let missing_proof = manifest.absent_blobs.is_none()
+        && cfg.refs.packfiles.iter().any(|(name, group)| {
+            !group.include.is_empty()
+                && manifest.packs.iter().any(|p| p.pack_groups.contains(name))
+                && !manifest
+                    .packs
+                    .iter()
+                    .flat_map(|p| &p.group_coverages)
+                    .any(|c| c.group == *name && c.ref_policy == policy)
+        });
     missing_proof.then_some(Work::RepairCoverage)
 }
 
@@ -188,7 +191,7 @@ use crate::ops::Log;
 use anyhow::{Context, bail, ensure};
 use prost::Message;
 use std::path::{Path, PathBuf};
-use walgit_git::{maintenance_input, pack_segments};
+use walgit_git::{AbsentSet, maintenance_input, pack_segments};
 use walgit_proto::v1::{PackAudience, PackGroupCoverage};
 use walgit_wal::{PackClassification, PublicationView, RepoHandle};
 
@@ -338,6 +341,12 @@ fn receipts(journal: &Journal, cfg: &Config) -> anyhow::Result<Vec<pack_segments
         .collect()
 }
 
+/// Blobs that the captured manifest permits to be absent; empty without a record.
+async fn permitted(handle: &RepoHandle, manifest: &Manifest) -> anyhow::Result<Arc<AbsentSet>> {
+    let record = handle.load_absent(manifest).await?;
+    Ok(record.map_or_else(Arc::default, |r| r.blobs.clone()))
+}
+
 /// One isolated, conserving unit. The lease heartbeat is managed by the caller;
 /// every publication also renews synchronously so a lost lease aborts the seal.
 pub async fn run(
@@ -396,6 +405,8 @@ pub async fn run(
     ));
     drop(handle.sync_full().await?);
     let current = handle.publication_view().await?;
+    // A damaged record stops the unit here, before the copy of the packs.
+    let absent = permitted(handle, &current.manifest).await?;
     let cpu = std::thread::available_parallelism().map_or(1, usize::from);
     let memory = if budget == 0 {
         cfg.packs.segment_delta_window_memory.as_u64()
@@ -436,12 +447,15 @@ pub async fn run(
                 "scratch root outside lifecycle directory"
             );
             let captured = compatible(&journal, &current, &tuning)?;
-            let input = maintenance_input::reopen(
+            // The record of the captured packs, which can be older than the current one.
+            let absent = permitted(handle, &captured.manifest).await?;
+            let mut input = maintenance_input::reopen(
                 journal.root.clone(),
                 captured.manifest.packs.clone(),
                 captured.refs.clone(),
             )
             .await?;
+            input.absent = absent;
             let selected = if journal.metadata {
                 captured
                     .manifest
@@ -504,6 +518,7 @@ pub async fn run(
             pin,
         )
         .await?;
+        input.absent = absent;
         let scratch = input.persist();
         // Classification uses the whole captured inventory; rewrite selection
         // is narrowed only after every object has an exact family assignment.
@@ -693,11 +708,13 @@ pub async fn run(
         .into_iter()
         .map(|id| gix_hash::ObjectId::from_hex(id.as_bytes()))
         .collect::<Result<Vec<_>, _>>()?;
-    if let Some(commit) = captured
-        .refs
-        .refs
-        .iter()
-        .find(|r| r.name.starts_with("refs/heads/"))
+    // A bitmap needs the full closure, which a repository with a record can lack.
+    if handle.manifest().absent_blobs.is_none()
+        && let Some(commit) = captured
+            .refs
+            .refs
+            .iter()
+            .find(|r| r.name.starts_with("refs/heads/"))
     {
         let oid = gix_hash::ObjectId::from_hex(commit.oid.as_bytes())?;
         handle.local().set_segmented_midx_mode(true);
@@ -780,8 +797,11 @@ async fn repair_metadata(
             )
         })
         .collect();
+    // A certificate lets a client take static packs without a further check, so a
+    // group that can lack blobs never gets one.
     let complete = |group: &str| {
-        classification.group_complete.get(group) == Some(&true)
+        captured.manifest.absent_blobs.is_none()
+            && classification.group_complete.get(group) == Some(&true)
             && members.get(group).is_some_and(|p| !p.is_empty())
     };
     let mut carriers: BTreeMap<String, PackClassification> = BTreeMap::new();

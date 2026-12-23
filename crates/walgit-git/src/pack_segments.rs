@@ -14,7 +14,7 @@ use walgit_proto::v1::{PackKind, PackRef};
 
 use crate::maintenance_input::MaintenanceInput;
 use crate::pack_groups::resolve_groups;
-use crate::{GitError, RefSnapshotData, ge};
+use crate::{AbsentSet, GitError, RefSnapshotData, ge};
 
 /// Explicit worker resource headroom. Delta memory bounds the search window,
 /// not Git's total RSS (Git also maintains object metadata and delta buffers).
@@ -93,6 +93,7 @@ fn plan_blocking(
         &input.packs,
         &input.refs,
         resources.sort_memory_bytes,
+        &input.absent,
     )?;
     let groups = resolve_groups(refs, &RefSnapshotData::from(input.refs.clone()))?;
     let work = tempfile::Builder::new()
@@ -165,12 +166,20 @@ fn plan_blocking(
         if roots.include.is_empty() {
             File::create(&raw)?;
         } else {
-            run(
-                git(&input).args(["rev-list", "--objects", "--stdin"]),
-                &revisions,
-                &raw,
-                &work,
-            )?;
+            let mut walk = git(&input);
+            walk.args(["rev-list", "--objects"]);
+            if input.absent.is_empty() {
+                run(walk.arg("--stdin"), &revisions, &raw, &work)?;
+            } else {
+                let printed = work.join(format!("{name}.walk"));
+                run(
+                    walk.args(["--missing=print", "--stdin"]),
+                    &revisions,
+                    &printed,
+                    &work,
+                )?;
+                drop_permitted(&printed, &raw, &input.absent)?;
+            }
         }
         let full = work.join(format!("{name}.full"));
         sort(&raw, &full, &work, resources)?;
@@ -585,6 +594,29 @@ pub async fn segment(
         plan = step(plan, index, tuning.clone()).await?;
     }
     finish(plan).await
+}
+
+/// Copy the output of a walk with `--missing=print` without its lines for absent
+/// objects. Git prints them as `?<oid>` without a type, so each ID must be a
+/// blob of `absent`; an object line starts with a hex digit.
+fn drop_permitted(printed: &Path, raw: &Path, absent: &AbsentSet) -> Result<(), GitError> {
+    let mut out = BufWriter::new(File::create(raw)?);
+    for line in BufReader::new(File::open(printed)?).split(b'\n') {
+        let line = line?;
+        let Some(id) = line.strip_prefix(b"?") else {
+            out.write_all(&line)?;
+            out.write_all(b"\n")?;
+            continue;
+        };
+        let id = gix_hash::ObjectId::from_hex(id).map_err(ge)?;
+        if !absent.contains(&id) {
+            return Err(invalid(format!(
+                "group walk reports unavailable object {id}"
+            )));
+        }
+    }
+    out.flush()?;
+    Ok(())
 }
 
 /// Merge a sorted path-hint inventory with sorted selected OIDs, keeping one

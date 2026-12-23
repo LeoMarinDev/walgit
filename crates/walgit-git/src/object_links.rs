@@ -5,7 +5,7 @@ use gix_hash::ObjectId;
 use gix_object::Kind;
 use walgit_proto::v1::{PackRef, RefSnapshot};
 
-use crate::{GitError, LocalRepo, ge};
+use crate::{AbsentSet, GitError, LocalRepo, ge};
 
 /// Visit direct references without inflating blob payloads. Gitlinks name a
 /// different repository and are deliberately excluded. Oversized metadata
@@ -64,11 +64,15 @@ pub fn visit_references(
 /// The caller must supply an isolated ODB containing exactly captured committed
 /// packs. Checking all direct edges there proves closure without a global walk
 /// or an unbounded in-memory object set. Run on a blocking worker.
+///
+/// A blob of `absent` may be unavailable. An unavailable commit, tree or ref
+/// target stays an error, also if `absent` names its ID.
 pub fn verify_indexed_links(
     local: &LocalRepo,
     packs: &[PackRef],
     refs: &RefSnapshot,
     max_object_bytes: u64,
+    absent: &AbsentSet,
 ) -> Result<(), GitError> {
     let mut repo = local.gix();
     repo.object_cache_size(
@@ -84,6 +88,9 @@ pub fn verify_indexed_links(
         .map_err(ge)?;
         for entry in index.iter() {
             visit_references(&repo, entry.oid, max_object_bytes, |target, expected| {
+                if expected == Kind::Blob && absent.contains(&target) {
+                    return Ok(());
+                }
                 let actual = if let Some(kind) = kinds.get(&target) {
                     *kind
                 } else {
@@ -210,11 +217,75 @@ mod tests {
                 }],
                 &RefSnapshot::default(),
                 1024 * 1024,
+                &AbsentSet::default(),
             );
             assert!(
                 result.is_err(),
                 "unreachable broken input must not be conserved into a new cut"
             );
+        }
+        Ok(())
+    }
+
+    /// Pack one object alone and check its links.
+    fn check_links_of(repo: &LocalRepo, id: &str, absent: &AbsentSet) -> anyhow::Result<()> {
+        let prefix = repo.path().join("objects/pack/pack");
+        let checksum = git(
+            repo,
+            &["pack-objects", prefix.to_str().unwrap()],
+            &format!("{id}\n"),
+        )?;
+        repo.refresh()?;
+        let pack = PackRef {
+            checksum,
+            ..Default::default()
+        };
+        verify_indexed_links(repo, &[pack], &RefSnapshot::default(), 1024 * 1024, absent)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_named_blob_may_be_unavailable() -> anyhow::Result<()> {
+        for format in [crate::ObjectFormat::Sha1, crate::ObjectFormat::Sha256] {
+            let root = tempfile::tempdir()?;
+            let repo = LocalRepo::init(root.path(), &crate::RepoId::new("o", "holes")?, format)?;
+            let hole = "1".repeat(format.kind().len_in_hex());
+            let named = AbsentSet::from_unsorted(vec![ObjectId::from_hex(hole.as_bytes())?]);
+            let with_blob = git(
+                &repo,
+                &["mktree", "--missing"],
+                &format!("100644 blob {hole}\ta.txt\n"),
+            )?;
+            let with_tree = git(
+                &repo,
+                &["mktree", "--missing"],
+                &format!("040000 tree {hole}\tdir\n"),
+            )?;
+            let commit = git(
+                &repo,
+                &[
+                    "hash-object",
+                    "--literally",
+                    "-w",
+                    "-t",
+                    "commit",
+                    "--stdin",
+                ],
+                &format!(
+                    "tree {hole}\nauthor Test <test@example.invalid> 0 +0000\ncommitter Test <test@example.invalid> 0 +0000\n\nroot\n"
+                ),
+            )?;
+
+            check_links_of(&repo, &with_blob, &named)?;
+            let unavailable = format!("references unavailable object {hole}");
+            for (id, absent) in [
+                (&with_blob, &AbsentSet::default()),
+                (&with_tree, &named),
+                (&commit, &named),
+            ] {
+                let error = check_links_of(&repo, id, absent).unwrap_err().to_string();
+                assert!(error.contains(&unavailable), "{id}: {error}");
+            }
         }
         Ok(())
     }

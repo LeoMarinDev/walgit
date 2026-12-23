@@ -1,5 +1,5 @@
 use super::*;
-use crate::{LocalRepo, ObjectFormat, RepoId};
+use crate::{AbsentSet, LocalRepo, ObjectFormat, RepoId};
 use std::process::Stdio;
 use walgit_config::ByteSize;
 use walgit_config::refs::PackGroupConfig;
@@ -752,4 +752,135 @@ async fn identical_code_meta_families_share_membership_and_settle() {
     assert_eq!(classification.group_complete.get("code"), Some(&true));
     assert_eq!(classification.group_complete.get("meta"), Some(&true));
     assert!(planned.outputs.is_empty());
+}
+
+/// One commit with `a.txt` and `b.txt`, in one pack that does not have the blob
+/// of `a.txt`. Returns the input, this blob and the blob of `b.txt`.
+async fn input_with_hole(root: &Path, attempt: &str) -> (MaintenanceInput, String, String) {
+    let work = root.join("source");
+    if !work.exists() {
+        std::fs::create_dir(&work).unwrap();
+        text(&work, &["init", "-q", "-b", "main"]);
+        text(&work, &["config", "user.name", "Fixture"]);
+        text(&work, &["config", "user.email", "fixture@example.invalid"]);
+        std::fs::write(work.join("a.txt"), "a\n").unwrap();
+        std::fs::write(work.join("b.txt"), "b\n").unwrap();
+        text(&work, &["add", "."]);
+        text(&work, &["commit", "-qm", "files"]);
+    }
+    let hole = text(&work, &["rev-parse", "HEAD:a.txt"]);
+    let kept = text(&work, &["rev-parse", "HEAD:b.txt"]);
+    let listed = text(&work, &["rev-list", "--objects", "HEAD"]);
+    let present: Vec<&str> = listed.lines().filter(|l| !l.starts_with(&hole)).collect();
+    let objects = present.join("\n") + "\n";
+    let prefix = work.join(".git/objects/pack/pack");
+    let checksum = String::from_utf8(command(
+        &work,
+        &["pack-objects", prefix.to_str().unwrap()],
+        objects.as_bytes(),
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    let path = prefix.with_file_name(format!("pack-{checksum}.pack"));
+    let pack = PackRef {
+        checksum,
+        object_count: 3,
+        pack_size: std::fs::metadata(&path).unwrap().len(),
+        idx_size: std::fs::metadata(path.with_extension("idx")).unwrap().len(),
+        ..Default::default()
+    };
+    let snapshot = RefSnapshot {
+        object_format: "sha1".into(),
+        refs: vec![Ref {
+            name: "refs/heads/main".into(),
+            oid: text(&work, &["rev-parse", "HEAD"]),
+            peeled: String::new(),
+        }],
+        head_target: "refs/heads/main".into(),
+        ..Default::default()
+    };
+    let input = crate::maintenance_input::prepare(
+        work.join(".git"),
+        root.join(attempt),
+        vec![pack],
+        snapshot,
+        (),
+    )
+    .await
+    .unwrap();
+    (input, hole, kept)
+}
+
+fn set_of(id: &str) -> std::sync::Arc<AbsentSet> {
+    let id = gix_hash::ObjectId::from_hex(id.as_bytes()).unwrap();
+    std::sync::Arc::new(AbsentSet::from_unsorted(vec![id]))
+}
+
+#[tokio::test]
+async fn group_walk_omits_only_named_absent_blobs() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut input, hole, kept) = input_with_hole(root.path(), "permitted").await;
+    let selected = vec![input.packs[0].checksum.clone()];
+    input.absent = set_of(&hole);
+    let planned = plan(input, selected.clone(), RefsConfig::default(), resources())
+        .await
+        .unwrap();
+    let mut lists = vec![std::fs::read_to_string(&planned.inventory).unwrap()];
+    for family in &planned.families {
+        assert_eq!(family.group, "code");
+        lists.push(std::fs::read_to_string(&family.objects).unwrap());
+    }
+    assert!(lists.iter().all(|list| !list.contains(&hole)));
+    assert!(lists[1..].iter().any(|list| list.contains(&kept)));
+
+    let (input, _, _) = input_with_hole(root.path(), "strict").await;
+    let Err(error) = plan(input, selected, RefsConfig::default(), resources()).await else {
+        panic!("an unnamed absent blob must stop the plan");
+    };
+    let expected = format!("references unavailable object {hole}");
+    assert!(error.to_string().contains(&expected), "{error}");
+}
+
+#[tokio::test]
+async fn group_walk_without_absent_blobs_keeps_its_files() {
+    let (_root, input, _, _) = fixture(ObjectFormat::Sha1).await;
+    let selected = input.packs.iter().map(|p| p.checksum.clone()).collect();
+    let planned = plan(input, selected, RefsConfig::default(), resources())
+        .await
+        .unwrap();
+    let names: Vec<_> = std::fs::read_dir(&planned.work)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(names.iter().any(|p| p.ends_with("code.raw")));
+    assert!(
+        names
+            .iter()
+            .all(|p| p.extension().is_none_or(|e| e != "walk"))
+    );
+}
+
+#[test]
+fn walk_filter_keeps_objects_and_refuses_unnamed_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let printed = root.path().join("printed");
+    let raw = root.path().join("raw");
+    let hole = "12".repeat(20);
+    let objects = [
+        format!("{} what?/?.txt\n", "34".repeat(20)),
+        format!("{}\n", "56".repeat(20)),
+    ];
+    let [first, second] = &objects;
+    std::fs::write(&printed, format!("{first}?{hole}\n{second}")).unwrap();
+    drop_permitted(&printed, &raw, &set_of(&hole)).unwrap();
+    assert_eq!(std::fs::read_to_string(&raw).unwrap(), objects.concat());
+
+    let other = "78".repeat(20);
+    std::fs::write(&printed, format!("{first}?{other}\n")).unwrap();
+    let error = drop_permitted(&printed, &raw, &set_of(&hole))
+        .unwrap_err()
+        .to_string();
+    let expected = format!("group walk reports unavailable object {other}");
+    assert!(error.contains(&expected), "{error}");
 }

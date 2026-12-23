@@ -98,6 +98,7 @@ consumers, so omitted names are not misinterpreted as deletions.
 ## 3. Exact proofs and durable membership
 
 Extend protobuf fields append-only after auditing public field numbers. Keep old WAL/checkpoint decoders.
+A repository with an absent-blob record gets no coverage certificate, because its packs are not a closed graph.
 Each usable coverage certificate must bind:
 
 - Group name and canonical current packing-policy identity.
@@ -157,6 +158,7 @@ for repair. Scratch markers are disposable progress, not durable jobs or cross-h
 
 Maintain a real MIDX bitmap for segmented native Git reuse and verify that a bitmap was produced. Set native
 `pack.allowPackReuse=multi`; a successful MIDX command or ordinary `true` setting is insufficient evidence.
+A repository with an absent-blob record gets no MIDX bitmap, because Git needs the full closure to write one.
 Side-files accelerate reads but never establish object existence by themselves.
 
 ## 5. Fetch negotiation and engine guards
