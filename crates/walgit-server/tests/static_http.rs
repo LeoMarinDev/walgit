@@ -252,6 +252,7 @@ async fn ui_assets_etag_304_and_precompressed() -> Result<()> {
             StatusCode::NOT_FOUND
         );
     }
+    br.bytes().await?;
     // 304 on the asset, HEAD without body.
     let r = client
         .get(&url)
