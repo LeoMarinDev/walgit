@@ -713,7 +713,13 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         // 6. Build updated manifest
         let mut updated: Manifest = (*manifest).clone();
         updated.head_seq = last_seq;
-        updated.packs.extend(new_packs.iter().cloned());
+        // Packs are content-addressed: a pack that is already live, or that came
+        // twice in this batch, keeps its first descriptor.
+        for pack in &new_packs {
+            if !updated.packs.iter().any(|p| p.checksum == pack.checksum) {
+                updated.packs.push(pack.clone());
+            }
+        }
         updated.packs.sort_by_key(|p| p.seq);
         let seg_ref = LogSegmentRef {
             key: slot.key.clone(),

@@ -2751,6 +2751,74 @@ async fn a_landed_cas_is_ok_even_when_the_local_apply_fails_and_the_next_sync_re
 }
 
 #[tokio::test]
+async fn equal_pack_is_listed_once() {
+    let cache = tempfile::tempdir().unwrap();
+    let store = MemoryStore::shared();
+    let registry = Registry::new(store, Arc::new(make_config(cache.path(), 200)));
+    let handle = registry
+        .create(&repo_id("test", "equal_pack"), ObjectFormat::Sha1)
+        .await
+        .unwrap();
+    let work = WorkRepo::new();
+
+    // The same pack again, in a later publish.
+    let c1 = work.commit("first", "hello");
+    let first = work.create_pack();
+    for name in ["refs/heads/main", "refs/heads/two"] {
+        let pack = ingest_pack_data(&handle, first.clone()).await;
+        assert!(pack.is_some());
+        handle
+            .publish_push(pack, make_txn(vec![(name, "", &c1)]), HashMap::new())
+            .await
+            .unwrap();
+    }
+
+    // The same new pack twice, inside one batch.
+    let c2 = work.commit("second", "world");
+    let second = work.create_incremental_pack(&c2, &c1);
+    let pack_a = ingest_pack_data(&handle, second.clone()).await;
+    let pack_b = ingest_pack_data(&handle, second).await;
+    assert!(pack_a.is_some() && pack_b.is_some());
+    let (a, b) = tokio::join!(
+        handle.publish_push(
+            pack_a,
+            make_txn(vec![("refs/heads/three", "", &c2)]),
+            HashMap::new(),
+        ),
+        handle.publish_push(
+            pack_b,
+            make_txn(vec![("refs/heads/four", "", &c2)]),
+            HashMap::new(),
+        ),
+    );
+    assert_eq!((a.unwrap().seq, b.unwrap().seq), (3, 4));
+
+    let manifest = handle.manifest();
+    assert_eq!(manifest.log_segments.len(), 3, "the last two share a batch");
+    let log = handle.read_log(1, None).await.unwrap();
+    let logged: Vec<String> = log
+        .iter()
+        .map(|entry| entry.pack.as_ref().unwrap().checksum.clone())
+        .collect();
+    assert_eq!(logged.len(), 4, "every log entry keeps its pack");
+    assert_eq!(logged[0], logged[1]);
+    assert_eq!(logged[2], logged[3]);
+    let listed: Vec<String> = manifest.packs.iter().map(|p| p.checksum.clone()).collect();
+    assert_eq!(listed, [logged[0].clone(), logged[2].clone()]);
+
+    let refs = handle.local().refs().unwrap();
+    for (name, oid) in [
+        ("refs/heads/main", &c1),
+        ("refs/heads/two", &c1),
+        ("refs/heads/three", &c2),
+        ("refs/heads/four", &c2),
+    ] {
+        let found = refs.refs.iter().find(|r| r.name == name);
+        assert_eq!(found.map(|r| &r.oid), Some(oid), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn noop_receipts_never_claim_a_siblings_log_entry() {
     let cache = tempfile::tempdir().unwrap();
     let store = MemoryStore::shared();
