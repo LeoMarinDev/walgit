@@ -35,6 +35,13 @@ impl SourceRepo {
     }
 
     pub fn with_object_format(format: &str) -> Self {
+        let s = Self::empty(format);
+        s.commit_file("file1.txt", "hello\n", "init");
+        s
+    }
+
+    /// Create a source repo without a commit.
+    pub fn empty(format: &str) -> Self {
         let tmp = TempDir::new().expect("tmpdir");
         let dir = tmp.path().to_path_buf();
         run_git(
@@ -49,9 +56,66 @@ impl SourceRepo {
         run_git(&dir, &["config", "user.email", "t@t"]);
         run_git(&dir, &["config", "user.name", "t"]);
         run_git(&dir, &["config", "commit.gpgsign", "false"]);
-        let s = SourceRepo { dir, _tmp: tmp };
-        s.commit_file("file1.txt", "hello\n", "init");
-        s
+        SourceRepo { dir, _tmp: tmp }
+    }
+
+    /// Commit the whole worktree with a fixed date, so that the IDs are stable.
+    pub fn commit_all_at(&self, unix_time: u64, msg: &str) -> String {
+        run_git(&self.dir, &["add", "--all"]);
+        let date = format!("{unix_time} +0000");
+        let out = Command::new("git")
+            .current_dir(&self.dir)
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .args(["commit", "-q", "-m", msg])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.head()
+    }
+
+    /// Run `git` with `input` on stdin and return its stdout.
+    pub fn git_with_input(&self, args: &[&str], input: &str) -> Vec<u8> {
+        let mut child = Command::new("git")
+            .current_dir(&self.dir)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(input.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    /// Produce a pack with exactly the objects of `ids`.
+    pub fn pack_ids(&self, ids: &[String]) -> Vec<u8> {
+        let mut input = ids.join("\n");
+        input.push('\n');
+        self.git_with_input(&["pack-objects", "--stdout"], &input)
+    }
+
+    /// Every object ID reachable from `rev`.
+    pub fn reachable(&self, rev: &str) -> Vec<String> {
+        run_git(&self.dir, &["rev-list", "--objects", rev])
+            .lines()
+            .filter_map(|line| line.split(' ').next())
+            .map(str::to_owned)
+            .collect()
     }
 
     pub fn commit_file(&self, path: &str, content: &str, msg: &str) -> String {
@@ -175,6 +239,98 @@ impl SourceRepo {
         );
         out.stdout
     }
+}
+
+/// Three commits in one line. `c1` has `a.txt`, `old.txt` and `dir/x.txt`; `c2`
+/// changes `a.txt` and deletes `old.txt`; `c3` changes `a.txt` and adds `b.txt`.
+/// The tree of `c3` therefore does not reach `a1`, `a2` and `old1`.
+pub struct History {
+    pub src: SourceRepo,
+    pub c1: String,
+    pub c2: String,
+    pub c3: String,
+    pub a1: String,
+    pub a2: String,
+    pub a3: String,
+    pub b3: String,
+    pub old1: String,
+    pub x1: String,
+}
+
+impl History {
+    pub fn new(format: &str) -> Self {
+        let src = SourceRepo::empty(format);
+        std::fs::create_dir(src.dir.join("dir")).unwrap();
+        std::fs::write(src.dir.join("a.txt"), "a one\n").unwrap();
+        std::fs::write(src.dir.join("old.txt"), "old one\n").unwrap();
+        std::fs::write(src.dir.join("dir/x.txt"), "x one\n").unwrap();
+        let c1 = src.commit_all_at(1_700_000_001, "one");
+        std::fs::write(src.dir.join("a.txt"), "a two\n").unwrap();
+        std::fs::remove_file(src.dir.join("old.txt")).unwrap();
+        let c2 = src.commit_all_at(1_700_000_002, "two");
+        std::fs::write(src.dir.join("a.txt"), "a three\n").unwrap();
+        std::fs::write(src.dir.join("b.txt"), "b three\n").unwrap();
+        let c3 = src.commit_all_at(1_700_000_003, "three");
+        let blob = |commit: &str, path: &str| src.rev(&format!("{commit}:{path}"));
+        History {
+            a1: blob(&c1, "a.txt"),
+            a2: blob(&c2, "a.txt"),
+            a3: blob(&c3, "a.txt"),
+            b3: blob(&c3, "b.txt"),
+            old1: blob(&c1, "old.txt"),
+            x1: blob(&c1, "dir/x.txt"),
+            c1,
+            c2,
+            c3,
+            src,
+        }
+    }
+
+    /// The blobs that only the commits before `c3` have.
+    pub fn old_blobs(&self) -> Vec<walgit_git::gix_hash::ObjectId> {
+        [&self.a1, &self.a2, &self.old1].map(|id| oid(id)).to_vec()
+    }
+
+    /// A store with the objects of `c3`, without [`Self::old_blobs`] and `without`.
+    pub async fn store(&self, without: &[&str]) -> (TempDir, walgit_git::LocalRepo) {
+        let mut ids = self.src.reachable(&self.c3);
+        let all = ids.len();
+        let mut left_out = vec![self.a1.as_str(), &self.a2, &self.old1];
+        left_out.extend(without);
+        ids.retain(|id| !left_out.contains(&id.as_str()));
+        assert_eq!(ids.len(), all - left_out.len(), "each ID must be reachable");
+        let format = match self.c3.len() {
+            40 => walgit_git::ObjectFormat::Sha1,
+            _ => walgit_git::ObjectFormat::Sha256,
+        };
+        store_of(format, self.src.pack_ids(&ids)).await
+    }
+}
+
+pub fn oid(hex: &str) -> walgit_git::gix_hash::ObjectId {
+    walgit_git::gix_hash::ObjectId::from_hex(hex.as_bytes()).unwrap()
+}
+
+/// A repository with one pack, which can have holes.
+pub async fn store_of(
+    format: walgit_git::ObjectFormat,
+    pack: Vec<u8>,
+) -> (TempDir, walgit_git::LocalRepo) {
+    let root = TempDir::new().unwrap();
+    let id = walgit_git::RepoId::new("acme", "holes").unwrap();
+    let repo = walgit_git::LocalRepo::init(root.path(), &id, format).unwrap();
+    repo.ingest_pack(
+        cursor(pack),
+        walgit_git::IngestOptions {
+            fsck: false,
+            max_bytes: None,
+            thin: false,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    (root, repo)
 }
 
 pub fn run_git(dir: &std::path::Path, args: &[&str]) -> String {

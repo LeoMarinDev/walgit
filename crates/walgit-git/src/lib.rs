@@ -3,6 +3,7 @@
 //! and the selectable `Engine::Git` upload-pack fallback. See AGENTS.md
 //! D2 and docs/CONTRACT.md walgit-git.
 
+mod absent_set;
 pub mod follow;
 pub mod maintenance_input;
 pub mod midx;
@@ -14,6 +15,7 @@ pub mod pkt;
 pub mod receive;
 pub mod repair;
 pub mod upload_gix;
+pub use absent_set::{AbsentMode, AbsentSet};
 pub use upload_gix::ObjectFaulter;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1593,6 +1595,20 @@ impl LocalRepo {
         tips: &[gix_hash::ObjectId],
         stop_at_existing_refs: bool,
     ) -> Result<(), GitError> {
+        self.check_connectivity_with(tips, stop_at_existing_refs, AbsentMode::Strict)
+            .map(|_| ())
+    }
+
+    /// [`Self::check_connectivity`] with a rule for absent blobs. Commits, trees
+    /// and tips must exist in each mode. Returns the absent blobs for `Collect`,
+    /// and the named blobs that the walk met for `Permit`: the walk does not look
+    /// for these, so they can be present.
+    pub fn check_connectivity_with(
+        &self,
+        tips: &[gix_hash::ObjectId],
+        stop_at_existing_refs: bool,
+        mode: AbsentMode,
+    ) -> Result<AbsentSet, GitError> {
         let span = tracing::info_span!(
             "git.check_connectivity",
             repo = %self.inner.id,
@@ -1612,11 +1628,24 @@ impl LocalRepo {
             }
         }
         if unique_tips.is_empty() {
-            return Ok(());
+            return Ok(AbsentSet::default());
         }
 
-        let repo = self.gix();
+        let mut repo = self.gix();
+        if matches!(mode, AbsentMode::Collect) {
+            // Every absent blob is a miss, and a miss re-reads the pack directory.
+            // One lookup of an ID that cannot exist loads every index; the handle
+            // then keeps that view (`upload_gix::frozen_pack_source`).
+            let null = gix_hash::ObjectId::null(repo.object_hash());
+            let _ = repo.objects.try_header(&null);
+            repo.objects.refresh_never();
+        }
+        let repo = repo;
         let mut seen: HashSet<gix_hash::ObjectId> = HashSet::new();
+        let mut absent = AbsentBlobs {
+            mode,
+            found: HashSet::new(),
+        };
         let mut buf = Vec::new();
         let mut tree_state = gix_traverse::tree::breadthfirst::State::default();
 
@@ -1636,6 +1665,7 @@ impl LocalRepo {
                         let mut visitor = ConnectivityVisitor {
                             seen: &mut seen,
                             repo: &repo,
+                            absent: &mut absent,
                             missing: None,
                         };
                         if let Err(e) = gix_traverse::tree::breadthfirst(
@@ -1657,7 +1687,7 @@ impl LocalRepo {
             }
         }
         if commit_tips.is_empty() {
-            return Ok(());
+            return Ok(AbsentSet::from_unsorted(absent.found.into_iter().collect()));
         }
 
         // Collect hidden tips (existing ref tips, peeled to commits) for stop-at-existing.
@@ -1733,6 +1763,7 @@ impl LocalRepo {
                 let mut visitor = ConnectivityVisitor {
                     seen: &mut seen,
                     repo: &repo,
+                    absent: &mut absent,
                     missing: None,
                 };
                 if let Err(e) = gix_traverse::tree::breadthfirst(
@@ -1750,7 +1781,7 @@ impl LocalRepo {
                 }
             }
         }
-        Ok(())
+        Ok(AbsentSet::from_unsorted(absent.found.into_iter().collect()))
     }
 
     /// [`check_connectivity`] on a blocking thread. The walk inflates trees
@@ -1766,6 +1797,21 @@ impl LocalRepo {
         tokio::task::spawn_blocking(move || this.check_connectivity(&tips, stop_at_existing_refs))
             .await
             .map_err(|e| GitError::Protocol(format!("connectivity task: {e}")))?
+    }
+
+    /// [`Self::check_connectivity_with`] on a blocking thread.
+    pub async fn check_connectivity_with_async(
+        &self,
+        tips: Vec<gix_hash::ObjectId>,
+        stop_at_existing_refs: bool,
+        mode: AbsentMode,
+    ) -> Result<AbsentSet, GitError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            this.check_connectivity_with(&tips, stop_at_existing_refs, mode)
+        })
+        .await
+        .map_err(|e| GitError::Protocol(format!("connectivity task: {e}")))?
     }
 
     // ---- protocol, server side ----
@@ -3250,9 +3296,19 @@ fn peel_tip(
     )))
 }
 
+/// The absent blobs of one connectivity walk. `found` is never merged into the
+/// `seen` set of the walk: that set vouches for objects of every kind, and a tree
+/// entry with the ID of an absent blob must still fail.
+struct AbsentBlobs {
+    mode: AbsentMode,
+    /// Absent blobs that `mode` accepts.
+    found: HashSet<gix_hash::ObjectId>,
+}
+
 struct ConnectivityVisitor<'a> {
     seen: &'a mut HashSet<gix_hash::ObjectId>,
     repo: &'a gix::Repository,
+    absent: &'a mut AbsentBlobs,
     /// First object found missing (reported as `MissingObject`).
     missing: Option<gix_hash::ObjectId>,
 }
@@ -3288,6 +3344,23 @@ impl TreeVisit for ConnectivityVisitor<'_> {
         // they are never expected to exist here (git/git: sha1collisiondetection).
         if entry.mode.is_commit() {
             return std::ops::ControlFlow::Continue(true);
+        }
+        match &self.absent.mode {
+            AbsentMode::Permit(set) if set.contains(entry.oid) => {
+                self.absent.found.insert(entry.oid.to_owned());
+                return std::ops::ControlFlow::Continue(true);
+            }
+            AbsentMode::Collect => {
+                if !self.absent.found.contains(entry.oid) && !self.seen.contains(entry.oid) {
+                    if self.repo.has_object(entry.oid) {
+                        self.seen.insert(entry.oid.to_owned());
+                    } else {
+                        self.absent.found.insert(entry.oid.to_owned());
+                    }
+                }
+                return std::ops::ControlFlow::Continue(true);
+            }
+            AbsentMode::Strict | AbsentMode::Permit(_) => {}
         }
         if self.seen.insert(entry.oid.to_owned()) && !self.repo.has_object(entry.oid) {
             self.missing = Some(entry.oid.to_owned());

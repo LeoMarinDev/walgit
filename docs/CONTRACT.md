@@ -80,6 +80,14 @@ impl LocalRepo {
   /// Every object reachable from tips exists. `stop_at_existing_refs` => stop at objects reachable from
   /// current refs (rev-list --objects <tips> --not --all). Error GitError::MissingObject{oid}.
   pub fn check_connectivity(&self, tips: &[gix_hash::ObjectId], stop_at_existing_refs: bool) -> Result<(), GitError>;
+  /// The same walk with a rule for absent blobs. `AbsentMode::Strict` is `check_connectivity`;
+  /// `Permit(Arc<AbsentSet>)` accepts the blobs of the set; `Collect` accepts every absent blob.
+  /// Commits, trees and ref targets are strict in each mode, also when the set has their ID.
+  /// Returns the accepted blobs. With `Permit` the walk does not look for them, so they can be present.
+  pub fn check_connectivity_with(&self, tips: &[gix_hash::ObjectId], stop_at_existing_refs: bool, mode: AbsentMode)
+      -> Result<AbsentSet, GitError>;
+  /// On a blocking thread, with `tips: Vec<gix_hash::ObjectId>`.
+  pub async fn check_connectivity_with_async(..) -> Result<AbsentSet, GitError>;
 
   // ---- protocol, server side
   /// protocol v2 `fetch`: parsed args in, pkt-line response out (acknowledgments, shallow-info, wanted-refs,

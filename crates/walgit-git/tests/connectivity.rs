@@ -3,7 +3,11 @@
 
 mod common;
 
-use walgit_git::{GitError, IngestOptions, LocalRepo, ObjectFormat, RepoId, gix_hash};
+use std::sync::Arc;
+
+use walgit_git::{
+    AbsentMode, AbsentSet, GitError, IngestOptions, LocalRepo, ObjectFormat, RepoId, gix_hash,
+};
 
 mod cm {
     pub use super::common::*;
@@ -198,4 +202,107 @@ async fn connectivity_tolerates_gitlinks() {
     .unwrap();
     let tip_oid = gix_hash::ObjectId::from_hex(tip.as_bytes()).unwrap();
     repo.check_connectivity(&[tip_oid], false).unwrap();
+}
+
+fn permit(ids: Vec<gix_hash::ObjectId>) -> AbsentMode {
+    AbsentMode::Permit(Arc::new(AbsentSet::from_unsorted(ids)))
+}
+
+/// Only a named blob may be absent. A commit, a tree or a tip fails the walk, also
+/// when the set has its ID.
+#[tokio::test]
+async fn permit_never_hides_commits_trees_or_tips() {
+    let h = cm::History::new("sha1");
+    let tip = [cm::oid(&h.c3)];
+    let old_blobs = h.old_blobs();
+
+    let (_root, control) = h.store(&[]).await;
+    let met = control
+        .check_connectivity_with(&tip, false, permit(old_blobs.clone()))
+        .unwrap();
+    assert_eq!(met, AbsentSet::from_unsorted(old_blobs.clone()));
+
+    let err = control
+        .check_connectivity_with(&[cm::oid(&h.a1)], false, permit(old_blobs.clone()))
+        .unwrap_err();
+    assert!(err.to_string().contains(&h.a1), "blob tip: {err}");
+
+    let dir_tree = h.src.rev(&format!("{}:dir", h.c3));
+    let root_tree = h.src.rev(&format!("{}^{{tree}}", h.c2));
+    for (case, id) in [
+        ("subtree", &dir_tree),
+        ("root tree", &root_tree),
+        ("commit", &h.c2),
+    ] {
+        let (_root, repo) = h.store(&[id]).await;
+        let mut named = old_blobs.clone();
+        named.push(cm::oid(id));
+        for set in [old_blobs.clone(), named] {
+            let size = set.len();
+            let err = repo
+                .check_connectivity_with(&tip, false, permit(set))
+                .unwrap_err();
+            assert!(err.to_string().contains(id), "{case}, set of {size}: {err}");
+        }
+    }
+
+    let (_root, repo) = h.store(&[&h.b3]).await;
+    let err = repo
+        .check_connectivity_with(&tip, false, permit(old_blobs))
+        .unwrap_err();
+    assert!(err.to_string().contains(&h.b3), "unnamed blob: {err}");
+}
+
+#[tokio::test]
+async fn collect_returns_exactly_the_absent_blobs() {
+    let h = cm::History::new("sha1");
+    let tip = [cm::oid(&h.c3)];
+    let expected = AbsentSet::from_unsorted(h.old_blobs());
+
+    let (_root, repo) = h.store(&[]).await;
+    let collected = repo
+        .check_connectivity_with_async(tip.to_vec(), false, AbsentMode::Collect)
+        .await
+        .unwrap();
+    assert_eq!(collected, expected);
+    repo.check_connectivity_with(&tip, false, AbsentMode::Permit(Arc::new(collected)))
+        .unwrap();
+    for strict in [
+        repo.check_connectivity_with(&tip, false, AbsentMode::Strict)
+            .map(|_| ()),
+        repo.check_connectivity(&tip, false),
+    ] {
+        assert!(matches!(strict, Err(GitError::MissingObject { .. })));
+    }
+
+    let dir_tree = h.src.rev(&format!("{}:dir", h.c3));
+    let (_root, repo) = h.store(&[&dir_tree]).await;
+    let err = repo
+        .check_connectivity_with(&tip, false, AbsentMode::Collect)
+        .unwrap_err();
+    assert!(err.to_string().contains(&dir_tree), "{err}");
+}
+
+/// A crafted tree can name one absent ID as a blob and as a subtree. The accepted
+/// blob must not make the subtree count as checked.
+#[tokio::test]
+async fn absent_blob_does_not_vouch_for_a_tree() {
+    let src = cm::SourceRepo::new();
+    let absent = "1234567812345678123456781234567812345678";
+    let entries = format!("100644 blob {absent}\ta\n040000 tree {absent}\tb\n");
+    let tree = src.git_with_input(&["mktree", "--missing"], &entries);
+    let tree = String::from_utf8(tree).unwrap().trim().to_string();
+    let commit = cm::run_git(&src.dir, &["commit-tree", "-m", "crafted", &tree]);
+    let commit = commit.trim().to_string();
+    let pack = src.pack_ids(&[commit.clone(), tree]);
+    let (_root, repo) = cm::store_of(ObjectFormat::Sha1, pack).await;
+
+    for mode in [permit(vec![cm::oid(absent)]), AbsentMode::Collect] {
+        let label = format!("{mode:?}");
+        let result = repo.check_connectivity_with(&[cm::oid(&commit)], false, mode);
+        assert!(
+            matches!(&result, Err(GitError::MissingObject { oid }) if oid == absent),
+            "{label}: {result:?}"
+        );
+    }
 }
