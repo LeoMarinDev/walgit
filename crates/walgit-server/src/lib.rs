@@ -52,6 +52,7 @@ pub mod packfile_uri;
 pub mod pktline;
 pub mod policy;
 pub mod prewarm;
+pub mod remote_refs;
 pub mod repo;
 pub mod settings;
 pub mod setup;
@@ -75,6 +76,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use metrics_exporter_prometheus::PrometheusHandle;
+use walgit_git::remote_access::{ACCESS_PREFIX, clear_leftovers};
 use walgit_store::DynStore;
 
 use crate::error::ApiError;
@@ -111,6 +113,11 @@ impl AppState {
         cfg: Arc<walgit_config::Config>,
         store: DynStore,
     ) -> anyhow::Result<Arc<Self>> {
+        // A crash during a remote access leaves its directory, which can have a key file.
+        let access_dir = remote_refs::access_dir(&cfg);
+        if let Err(e) = clear_leftovers(&access_dir, ACCESS_PREFIX).await {
+            tracing::warn!(error = %e, dir = %access_dir.display(), "old remote access files stay");
+        }
         let registry = walgit_wal::Registry::new(store.clone(), cfg.clone());
         let bridge = bridge::Bridge::new(&cfg, registry.clone());
         let metrics_handle = metrics::install()?;

@@ -13,7 +13,7 @@ walgit internals except the optional `overview`/`ops`/`tasks` endpoints.
 ```
 https://git.example.com/{owner}/{repo}/api/…           bearer lane   a bearer token or the same-origin session cookie
 https://git.example.com/{owner}/{repo}/api-browser/…   browser lane  credentials: "include" (other origins; the cross-origin cookie lane)
-https://git.example.com/api/v1                         non-repo      discovery, me, authenticate, owners (+ /api-browser/v1/me|authenticate for the browser lane)
+https://git.example.com/api/v1                         non-repo      discovery, me, authenticate, owners, remote-refs (+ /api-browser/v1/me|authenticate for the browser lane)
 https://git.example.com/repos.js                       the SDK       window.repos — permanent URL on every host
 ```
 Lanes differ by **credential handling** and CORS (D27): the bearer is a walgit access token (`/_auth/tokens`), a
@@ -59,7 +59,7 @@ lane segment (e.g. `/{owner}/{repo}/api2/…`) without infrastructure work.
 |---|---|
 | Asset base | Built assets are served under **`/_ui/`** (`vite.config.ts` `base: "/_ui/"`, content-hashed filenames, `public, max-age=31536000, immutable`, strong ETag, brotli/gzip precompressed; `index.html` is `no-cache` + ETag and carries the import map; see `web/README.md`). |
 | Page routes | Every UI route below MUST return `web/dist/index.html` (`text/html; charset=utf-8`, `Cache-Control: no-cache`) so deep links and reloads work: `/`, `/{owner}`, `/{owner}/{repo}`, `/{owner}/{repo}/tree/*`, `/{owner}/{repo}/blob/*`, `/{owner}/{repo}/commits`, `/{owner}/{repo}/commits/*`, `/{owner}/{repo}/commit/*`, `/{owner}/{repo}/wal`, `/{owner}/{repo}/settings`, and `/api` (the "API" docs page in the UI; `?repo=owner/name` pre-fills its examples; `/api/v1` itself is the JSON discovery document). |
-| API base | **`/{owner}/{repo}/api`** (bearer / same-origin cookie) and **`/{owner}/{repo}/api-browser`** (cross-origin browser), D15/D26/D27: one path prefix per repository, so the edge routes e.g. `acme/monorepo` to its host. Non-repo: `/api/v1` (discovery, `me`, `authenticate`, `owners`), `/services/api/owners*`, `/services/api/instance`. The bundled UI fetches same-origin with the session cookie and `Accept: application/json, text/event-stream`. No aliases or application sessions. |
+| API base | **`/{owner}/{repo}/api`** (bearer / same-origin cookie) and **`/{owner}/{repo}/api-browser`** (cross-origin browser), D15/D26/D27: one path prefix per repository, so the edge routes e.g. `acme/monorepo` to its host. Non-repo: `/api/v1` (discovery, `me`, `authenticate`, `owners`, `remote-refs`), `/services/api/owners*`, `/services/api/instance`. The bundled UI fetches same-origin with the session cookie and `Accept: application/json, text/event-stream`. No aliases or application sessions. |
 | Public lane | **`/services/public/*`** — the one open prefix besides health and the SDK (nginx skips `auth_request` there; the app never authenticates here and never reads repo data). Today exactly `/services/public/install.sh[?repo=owner/name]` (`text/x-shellscript`, `Cache-Control: public, max-age=300`); plus `/services/public/ca.pem` (the certificate this process presents when it terminates TLS itself, `application/x-pem-file`, D39; 404 behind an edge); anything else under it is 404. |
 | Setup | `/services/setup.json[?repo=owner/name]` — the clone/setup recipes (`setup::Recipes`: `token_url`, `install`, `install_url`, `plain_clone`, `blobless_clone`, `manual_clone`, `setup_text`, and `ca_url` + `trust` when the host terminates self-signed TLS itself — D39), `no-cache`; `/services/public/install.sh[?repo=]` — the one-time installer (open lane, AGENTS §1.3) (POSIX sh). The Clone menu and the API page render these, never their own copies. |
 | Auth | `/_auth/login?next=`, `/_auth/callback`, `/_auth/logout`, `/_auth/me`, `/_auth/check` (an `auth_request` target for an edge), `/_auth/tokens` (GET: the token page; POST: mint a walgit access token for the signed-in principal, `{token, principal, write, expires_at}`, same-origin only) — in-app OIDC sign-in + session cookie. Off until `session_secret` + the OAuth client are set. |
@@ -247,6 +247,55 @@ Sorted, `[]` for an unknown/empty owner (200, not 404). Cache: SWR.
 ```
 
 `401` without credentials. `Cache-Control: no-store`.
+
+### `POST /api/v1/remote-refs`
+
+The branches and tags of a remote that the caller names. Needs the write
+permission. It needs no repository here and stores nothing. The SDK has no
+method for it, because the body can have a credential.
+
+```json
+{
+  "remote": "https://git.example.org/o/r.git",
+  "credential": { "kind": "https_token", "username": "robot", "token": "…" },
+  "timeout_seconds": 60
+}
+```
+
+- `remote`: `https://…`, `ssh://user@host[:port]/path` or `user@host:path`.
+  A user or a password in an `https` URL, a query and a fragment are errors.
+- `credential` (default `{"kind": "none"}`): `none` and `https_token` are for
+  `https`; `{"kind": "ssh_key", "private_key", "known_hosts"}` is for SSH. The
+  key must have no passphrase. `known_hosts` must have the host, as
+  `[host]:port` if the port is not 22. `git` sends the token only to a remote
+  that offers HTTP Basic.
+- `timeout_seconds`: 1 to 300, default 60. It includes the wait for one of the
+  8 places that all callers of a process share.
+
+```json
+{
+  "head": "refs/heads/main",
+  "refs": [
+    { "name": "refs/heads/main", "sha": "<commit>", "peeled": null },
+    { "name": "refs/tags/v1", "sha": "<tag object>", "peeled": "<commit>" }
+  ]
+}
+```
+
+`head` is null if the remote has no refs or its `HEAD` is detached. An empty
+remote gives `"refs": []`. `Cache-Control: no-store`.
+
+An error is plain text, `<code>: <reason>`. It never has a value of the body
+or text from the remote.
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `invalid_request` | The JSON, the URL, the credential or the time is not valid |
+| 403 | | No write permission |
+| 413 | `limit_exceeded` | A body above 256 KiB, a list above 16 MiB or 100,000 refs |
+| 422 | `remote_refused` | The scheme is not permitted, or the host has an address that is not public. `content_fetch.private_hosts` permits a host. |
+| 502 | `remote_failed` | The remote gave no list: authentication, host key, redirect, not found, connection, TLS |
+| 504 | `limit_exceeded` | The time is over |
 
 ### `GET /{owner}/{repo}/api`
 
@@ -503,7 +552,8 @@ redelivers). Never cached, never served to the SPA.
 - Reads must be as fresh as a `git fetch` from the same host would be:
   after a push is acknowledged, the next API call (any node) reflects it.
 - Writes on the JSON surface need a token with the matching permission:
-  write for `PUT /{o}/{r}/api` (create) and `POST …/ops/{op}`, admin for
+  write for `PUT /{o}/{r}/api` (create), `POST …/ops/{op}` and
+  `POST /api/v1/remote-refs`, admin for
   `DELETE /{o}/{r}/api`, `PUT|DELETE …/policy` and `PUT|DELETE …/settings`
   (D24: write is push, not admin). Content moves over git
   (`git-receive-pack`) and LFS, never through JSON.
@@ -515,6 +565,7 @@ GET /api/v1                                     → 200 {name, version:1, base, 
 GET /api/v1/me                                  → 200 {principal,write,anonymous} | 401; no-store
 GET /api/v1/owners                              → 200 [..]   ([] when empty)
 GET /api/v1/owners/nobody/repos                 → 200 []
+POST /api/v1/remote-refs {"remote": "https://…"} → 200 {head,refs:[{name,sha,peeled}]}; no-store | 403 without the write permission
 GET /o/r/api                                    → 200 {owner,name,full_name,head,branches,tags,clone_url,html_url,api_url}; SWR + ETag "<head sha>"
 GET /o/r/api-browser/refs                           → same handlers (browser lane)
 OPTIONS /api/v1/… (Origin ∈ cors_origins)       → 204 + Access-Control-Allow-{Origin,Credentials,Methods,Headers}

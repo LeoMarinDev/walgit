@@ -47,6 +47,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             &format!("{API_V1}/owners/{{owner}}/repos"),
             get(crate::web::api::owner_repos),
+        )
+        .route(
+            &format!("{API_V1}/remote-refs"),
+            post(crate::remote_refs::remote_refs),
         );
     // Repo admin under both lanes: summary/create/delete, policy, settings.
     for base in crate::web::api::REPO_API_BASES {
@@ -227,6 +231,7 @@ async fn discovery(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "GET  /api/v1/me",
             "GET  /api/v1/owners",
             "GET  /api/v1/owners/{owner}/repos",
+            "POST /api/v1/remote-refs",
             "GET  /api/v1/authenticate   (also /api-browser/v1/me|authenticate for the browser lane)",
             "-- repository routes live under the repository (D27): /{owner}/{repo}/api/… (bearer/session) and /{owner}/{repo}/api-browser/… (browser lane) --",
             "GET|PUT|DELETE /{owner}/{repo}/api",
