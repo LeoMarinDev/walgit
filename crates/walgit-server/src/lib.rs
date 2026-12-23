@@ -38,6 +38,7 @@ pub mod error;
 pub mod events;
 pub mod follow;
 pub mod forward;
+mod fsck_findings;
 pub mod health;
 pub mod instance;
 pub mod lfs;

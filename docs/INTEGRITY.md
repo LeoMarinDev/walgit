@@ -10,8 +10,8 @@ missing blobs).
 The WAL guarantees *which* packs are live and *which* refs point where; it does not know whether the packs hold
 the refs' closure. Pushes cannot break it (receive-pack checks connectivity before publishing — that check is
 what surfaced the hole). One exception: a blob that the absent-blob record of the manifest names is permitted to
-be absent (D50 in `AGENTS.md`); a commit, a tree or a ref target never is. The audit below does not use the
-record yet, so it still reports such a blob as missing. What can break the closure:
+be absent (D50 in `AGENTS.md`); a commit, a tree or a ref target never is. The audit below uses the record, and a
+blob that the content ranges of the record need has no exception. What can break the closure:
 - **Import**: a pack set built from one ref selection and a ref snapshot taken from another. the monorepo: the 32 GB base
   = closure of `main` + tags at `45371258`; the snapshot also carried `refs/remotes/origin/main` 479 commits
   ahead. `import --direct` now refuses this: every published tip (and by default its full closure,
@@ -30,6 +30,21 @@ objects a failure. Gauge `walgit_repo_missing_objects{repo}` is set from the rep
 audited, older than the interval, or a repair landed since (`repaired_seq > 0` → re-verify). Manual: `POST
 /{o}/{r}/api/ops/fsck` with `connectivity=1` (WAL page) writes the same report. the monorepo on the SSD host: ~10 min.
 
+With an absent-blob record (D50) the audit does four more things:
+- **Filter** (`fsck_findings.rs`): `git fsck` does not know the record, so the lines about a permitted blob are neither
+  a problem nor in `missing`. The exit code is excused only for the bits that these lines explain.
+- **Content ranges**: it lists the blobs that each range needs (`content_rule::select_contents`) and looks up each one
+  in the copy. An absent one is a finding, also if the record names it or no ref reaches it. A range that cannot be
+  listed is a problem of its own.
+- **Count**: the task log has the number of permitted blobs that `git fsck` reported, and the number of blobs of the record that live
+  packs have. The second number is not a problem.
+- **Order**: it reads the record before `git fsck`, and the record and the refs again after it, because a push can
+  change them. An unreadable record stops the audit, and `fsck.pb` stays as it is.
+
+If the repository has `upstream.git`, an audit with missing objects from before the current record (`seq` below the
+`seq` of the record) is due again at once, because its list can have blobs that are permitted now. With
+`fsck_interval = 0` nothing starts it.
+
 ## 3. Repair: the `repair` unit (✅ 2026-08-21)
 Due right after checkpoint when `fsck.pb` lists missing objects, `repaired_seq == 0` and the repository has
 **`upstream.git`** (D24 setting, `[upstream] git = "https://github.com/acme/monorepo.git"`, `token_env` shared with
@@ -39,7 +54,8 @@ blob** wants by SHA — verified 2026-08-21; walgit does with `git.allow_any_sha
 the requested oids, verify every oid is in the resulting idx (a refused want is an error, never a silent hole),
 then `RepoHandle::add_pack(tier 0)` → one **COMPACT entry superseding nothing** (what `walgit wal add-pack … --tier
 0` did by hand for a large repository, seq 11). `fsck.pb.repaired_seq` is set so the next pass re-audits instead of repairing
-again. Counter `walgit_repair_objects_total{repo}`. Test: `tests/maintain.rs
+again. An audit that predates the absent-blob record starts no repair, and the op refuses it: the fetch would bring
+permitted blobs back. Counter `walgit_repair_objects_total{repo}`. Test: `tests/maintain.rs
 fsck_unit_records_missing_objects_and_repair_unit_fetches_them_from_upstream` (hole → audit → repair over HTTP from
 a second repository → re-audit clean → idle).
 

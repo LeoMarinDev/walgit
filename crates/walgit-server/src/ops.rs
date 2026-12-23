@@ -11,11 +11,14 @@ use tracing::Instrument;
 use prost::Message;
 use serde::Serialize;
 
-use walgit_git::RepoId;
+use walgit_git::content_rule::{PathList, missing_contents, select_contents};
+use walgit_git::{AbsentSet, GitError, LocalRepo, RefView, RepoId};
+use walgit_proto::v1::Manifest;
 use walgit_store::ObjectStoreExt;
-use walgit_wal::RepoHandle;
+use walgit_wal::{AbsentRecord, RepoHandle};
 
 use crate::AppState;
+use crate::fsck_findings::Findings;
 
 /// Callback that receives human-readable progress lines.
 pub type Log<'a> = &'a (dyn Fn(String) + Send + Sync);
@@ -41,6 +44,9 @@ pub struct OpSpec {
 /// How many missing oids one `fsck.pb` carries (the repair unit works through them;
 /// the next fsck finds whatever is left).
 pub const FSCK_MISSING_LIST_MAX: usize = 100_000;
+
+/// How many findings that `git fsck` did not show the audit logs one by one.
+const REVEALED_LOG_MAX: usize = 100;
 
 /// Whether a task kind is a maintenance op (the units the D31 maintenance drain
 /// waits for; request-driven tasks — sync, prewarm, history-pack install — are not).
@@ -190,6 +196,101 @@ pub async fn read_fsck(
     }
 }
 
+/// The record changed after this audit, so the audit can list blobs that are now
+/// permitted.
+pub(crate) fn audit_predates_record(
+    fsck: &walgit_proto::v1::FsckReport,
+    manifest: &Manifest,
+) -> bool {
+    let record = manifest.absent_blobs.as_ref();
+    fsck.repaired_seq == 0 && record.is_some_and(|r| r.seq > fsck.seq)
+}
+
+/// What the absent-blob record says about the audited copy.
+#[derive(Default)]
+struct ContentCheck {
+    permitted: Arc<AbsentSet>,
+    /// Blobs that the content ranges need. The record cannot excuse them.
+    required: AbsentSet,
+    /// The part of `required` that this copy does not have.
+    lost: AbsentSet,
+    /// Checks without an answer. Each one is a problem of the audit.
+    failures: Vec<String>,
+    notes: Vec<String>,
+}
+
+impl ContentCheck {
+    /// Blocking.
+    fn run(
+        local: &LocalRepo,
+        manifest: &Manifest,
+        record: &AbsentRecord,
+    ) -> Result<Self, GitError> {
+        let mut check = Self {
+            permitted: record.blobs.clone(),
+            ..Self::default()
+        };
+        let paths = PathList::parse(&record.paths)?;
+        let refs = RefView::new(local.refs_arc()?);
+        let id = |hex: &str| {
+            gix_hash::ObjectId::from_hex(hex.as_bytes()).map_err(|e| GitError::Gix(Box::new(e)))
+        };
+        let mut required = Vec::new();
+        for range in &record.ranges {
+            let Some(tip) = refs.get(&range.name) else {
+                continue;
+            };
+            let selected = id(&range.content_from)
+                .and_then(|from| select_contents(local.path(), &from, &id(&tip)?, &paths));
+            match selected {
+                Ok(selection) => required.extend_from_slice(selection.required.as_slice()),
+                Err(e) => check.failures.push(format!(
+                    "cannot list the required contents of {}: {e}",
+                    range.name
+                )),
+            }
+        }
+        check.required = AbsentSet::from_unsorted(required);
+        match missing_contents(local.path(), &check.required) {
+            Ok(lost) => check.lost = lost,
+            Err(e) => check
+                .failures
+                .push(format!("cannot look up the required contents: {e}")),
+        }
+        // Not a problem: a returned blob that the record still names.
+        let packs = manifest.packs.iter().map(|p| id(&p.checksum));
+        let present = packs
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|packs| local.count_indexed(&packs, &record.blobs));
+        check.notes.push(match present {
+            Ok(n) => format!("{n} blob(s) of the absent-blob record are present in live packs"),
+            Err(e) => format!("cannot count the present blobs of the absent-blob record: {e}"),
+        });
+        Ok(check)
+    }
+}
+
+/// The check of the content ranges, or `None` without a record. A push can change
+/// the record and the refs while `git fsck` runs, so this reads both again.
+async fn check_contents(handle: &RepoHandle) -> Result<Option<ContentCheck>, String> {
+    if handle.manifest().absent_blobs.is_none() {
+        return Ok(None);
+    }
+    let guard = handle.sync().await.map_err(|e| format!("fsck: {e}"))?;
+    let manifest = guard.manifest();
+    let loaded = handle.load_absent(&manifest).await;
+    let Some(record) = loaded.map_err(|e| format!("fsck: {e}"))? else {
+        return Ok(None);
+    };
+    let local = handle.local().clone();
+    // `guard` keeps the packs until the work is done.
+    let work =
+        tokio::task::spawn_blocking(move || ContentCheck::run(&local, &manifest, &record)).await;
+    drop(guard);
+    let check = work.map_err(|e| format!("fsck: {e}"))?;
+    check.map(Some).map_err(|e| format!("fsck: {e}"))
+}
+
 fn flag(params: &HashMap<String, String>, key: &str) -> bool {
     params
         .get(key)
@@ -209,6 +310,9 @@ async fn run(
             let connectivity = flag(params, "connectivity");
             let guard = handle.sync().await.map_err(|e| e.to_string())?;
             let seq = handle.applied_seq();
+            // Without a readable record nobody knows which blobs can be absent.
+            let record = handle.load_absent(&guard.manifest()).await;
+            let record = record.map_err(|e| format!("fsck: {e}"))?;
             log(format!(
                 "local copy at seq {} (manifest head {}), running git fsck{}",
                 seq,
@@ -221,25 +325,37 @@ async fn run(
             ));
             let t0 = Instant::now();
             let mut lines = 0u64;
-            let mut missing: Vec<String> = Vec::new();
+            let hide = record.map_or_else(Arc::default, |r| r.blobs.clone());
+            let mut findings = Findings::new(hide);
             let report = handle
                 .local()
                 .fsck_streaming(connectivity, |l| {
                     lines += 1;
-                    // `missing blob <oid>` / `missing tree <oid>` …
-                    if let Some(rest) = l.strip_prefix("missing ")
-                        && let Some(oid) = rest.split_whitespace().nth(1)
-                        && oid.len() >= 40
-                    {
-                        missing.push(oid.to_string());
-                    }
-                    log(l);
+                    findings.push(l, log);
                 })
                 .await
                 .map_err(|e| e.to_string())?;
             drop(guard);
-            missing.sort_unstable();
-            missing.dedup();
+            let checked = check_contents(&handle).await?;
+            let recorded = checked.is_some();
+            let check = checked.unwrap_or_default();
+            let mut verdict =
+                findings.finish(&report, &check.permitted, &check.required, &check.lost, log);
+            verdict.problems += check.failures.len() as u64;
+            verdict.ok &= check.failures.is_empty();
+            for id in verdict.revealed.iter().take(REVEALED_LOG_MAX) {
+                log(format!("missing blob {id}"));
+            }
+            if let Some(more @ 1..) = verdict.revealed.len().checked_sub(REVEALED_LOG_MAX) {
+                log(format!("{more} more missing blob(s)"));
+            }
+            if recorded {
+                log(format!("{} permitted absent blob(s)", verdict.permitted));
+            }
+            for line in check.failures.into_iter().chain(check.notes) {
+                log(line);
+            }
+            let missing = verdict.missing;
             // The audit result lives in the bucket (not the WAL): the repair unit and
             // the gauge read it; every host sees the same verdict.
             let fsck = walgit_proto::v1::FsckReport {
@@ -252,7 +368,7 @@ async fn run(
                     .take(FSCK_MISSING_LIST_MAX)
                     .cloned()
                     .collect(),
-                problems: report.problems,
+                problems: verdict.problems,
                 elapsed_secs: t0.elapsed().as_secs_f64(),
                 repaired_seq: 0,
             };
@@ -267,8 +383,8 @@ async fn run(
                 .map_err(|e| format!("writing fsck.pb: {e}"))?;
             metrics::gauge!("walgit_repo_missing_objects", "repo" => id.to_string())
                 .set(missing.len() as f64);
-            tracing::info!(repo = %id, seq, missing = missing.len(), problems = report.problems, elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX), "fsck recorded");
-            let summary = if report.ok {
+            tracing::info!(repo = %id, seq, missing = missing.len(), problems = verdict.problems, elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX), "fsck recorded");
+            let summary = if verdict.ok {
                 format!(
                     "fsck clean ({lines} lines, {:.0}s)",
                     t0.elapsed().as_secs_f64()
@@ -276,15 +392,15 @@ async fn run(
             } else {
                 format!(
                     "fsck found {} problem(s) ({} missing object(s)), exit {:?}",
-                    report.problems,
+                    verdict.problems,
                     missing.len(),
                     report.exit_code
                 )
             };
-            let value = serde_json::json!({"ok": report.ok, "problems": report.problems, "missing": missing.len(), "seq": seq});
+            let value = serde_json::json!({"ok": verdict.ok, "problems": verdict.problems, "missing": missing.len(), "seq": seq});
             // Missing objects are a *finding*, not a failure of the unit: the repair
             // unit is the response (plan shows it). Corrupt objects stay a failure.
-            if report.ok || !missing.is_empty() {
+            if verdict.ok || !missing.is_empty() {
                 Ok((summary, value))
             } else {
                 Err(summary)
@@ -305,6 +421,13 @@ async fn run(
             let fsck = read_fsck(&handle)
                 .await?
                 .ok_or("repair: no fsck.pb (run fsck first)")?;
+            // Such an audit can list blobs that must stay absent.
+            drop(handle.sync_refs().await.map_err(|e| e.to_string())?);
+            if audit_predates_record(&fsck, &handle.manifest()) {
+                return Err(
+                    "repair: the audit predates the absent-blob record (run fsck first)".into(),
+                );
+            }
             if fsck.missing.is_empty() {
                 return Ok((
                     "nothing to repair".into(),

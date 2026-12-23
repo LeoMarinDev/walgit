@@ -20,10 +20,14 @@ use prost::Message;
 use walgit_git::content_rule::{PathList, missing_contents, select_contents};
 use walgit_git::{AbsentMode, AbsentSet, GitError, RepoId};
 use walgit_proto::keys;
-use walgit_proto::v1::{ContentRange, RefTransaction, RefUpdate};
+use walgit_proto::v1::{ContentRange, FsckReport, RefTransaction, RefUpdate};
+use walgit_server::AppState;
+use walgit_server::maintain::{Unit, next_unit};
 use walgit_server::ops::{self, CompactOutcome, CompactRequest, compact_repo};
 use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER, Work, plan};
+use walgit_store::fault::FaultStore;
 use walgit_store::{ObjectStore, ObjectStoreExt, PutMode};
+use walgit_wal::tasks::TaskState;
 use walgit_wal::{AbsentRecord, AbsentUpdate, RepoHandle};
 
 const MAIN: &str = "refs/heads/main";
@@ -221,18 +225,48 @@ async fn manifest_bytes(handle: &RepoHandle) -> Vec<u8> {
         .to_vec()
 }
 
-/// Runs one op as a task. The error is the text that the task reports.
-async fn op(server: &Server, name: &str, op: &str, flags: &[&str]) -> Result<(), String> {
+async fn begin(state: &Arc<AppState>, name: &str, op: &str, flags: &[&str]) -> Arc<TaskState> {
     let id = RepoId::new("o", name).unwrap();
     let params = flags.iter().map(|f| (f.to_string(), "1".to_owned()));
-    let started = ops::start(server.state.clone(), id, op, params.collect()).await;
+    let started = ops::start(state.clone(), id, op, params.collect());
+    let started = step("start op", started).await;
     assert!(started.is_ok(), "op {op} did not start");
-    let task = started.ok().unwrap();
-    assert!(task.wait_done(Duration::from_mins(1)).await, "{op}");
-    task.outcome()
-        .unwrap()
-        .map(|_| ())
-        .map_err(|(_, text)| text)
+    started.ok().unwrap()
+}
+
+/// The value of a task or the text of its error, and its log.
+async fn finish(task: &TaskState) -> (Result<serde_json::Value, String>, Vec<String>) {
+    let done = task.wait_done(Duration::from_mins(1)).await;
+    assert!(done, "{:#?}", task.record().log_tail);
+    let value = task.outcome().unwrap().map(|done| done.value.unwrap());
+    (value.map_err(|(_, text)| text), task.record().log_tail)
+}
+
+async fn op(
+    state: &Arc<AppState>,
+    name: &str,
+    op: &str,
+    flags: &[&str],
+) -> (Result<serde_json::Value, String>, Vec<String>) {
+    finish(&*begin(state, name, op, flags).await).await
+}
+
+/// Runs the audit and returns the stored finding with the log of the task.
+async fn audit(
+    state: &Arc<AppState>,
+    handle: &RepoHandle,
+    flags: &[&str],
+) -> (FsckReport, Vec<String>) {
+    let name = handle.id().name().to_owned();
+    let (value, log) = op(state, &name, "fsck", flags).await;
+    let found = step("read finding", ops::read_fsck(handle)).await;
+    let found = found.unwrap().unwrap();
+    let value = value.unwrap();
+    assert_eq!(value["ok"], found.problems == 0, "{name}: {value}");
+    assert_eq!(value["problems"], found.problems, "{name}");
+    assert_eq!(value["missing"], found.missing.len(), "{name}");
+    assert_eq!(found.missing_total, found.missing.len() as u64, "{name}");
+    (found, log)
 }
 
 /// One repository without `a1`, `a2` and `old1`, and what its checks must report.
@@ -248,6 +282,11 @@ struct Case<'a> {
     required: Option<Vec<&'a str>>,
     /// The part of `required` that the store does not have.
     absent: Vec<&'a str>,
+    /// The number of problems of the audit. Each absent object has a line for its
+    /// link and a line for itself.
+    problems: u64,
+    /// The number of absent blobs that the audit sees and excuses.
+    excused: usize,
 }
 
 fn cases(src: &Source) -> Vec<Case<'_>> {
@@ -261,15 +300,23 @@ fn cases(src: &Source) -> Vec<Case<'_>> {
         refused,
         required: Some(tip.to_vec()),
         absent: Vec::new(),
+        problems: if refused { 2 } else { 0 },
+        excused: old.len(),
     };
     let with_b3 = [&old[..], &[src.b3.as_str()]].concat();
     vec![
         case("control", None, false),
         Case {
             required: None,
+            // One more, because nobody can list the required blobs.
+            problems: 3,
             ..case("tree", Some(&src.subtree), true)
         },
-        case("commit", Some(&src.c2), true),
+        Case {
+            // Nothing reaches the trees behind the absent commit.
+            excused: 0,
+            ..case("commit", Some(&src.c2), true)
+        },
         Case {
             absent: vec![&src.b3],
             ..case("blob", Some(&src.b3), true)
@@ -278,12 +325,14 @@ fn cases(src: &Source) -> Vec<Case<'_>> {
         Case {
             record: with_b3.clone(),
             absent: vec![&src.b3],
+            problems: 2,
             ..case("wrong-record", Some(&src.b3), false)
         },
         Case {
             record: with_b3,
             paths: &["*", "!b.txt"],
             required: Some(vec![&src.a3, &src.x1]),
+            excused: 4,
             ..case("excluded-path", Some(&src.b3), false)
         },
     ]
@@ -322,6 +371,40 @@ async fn check_required(handle: &RepoHandle, src: &Source, case: &Case<'_>) {
     assert_eq!(absent, set_of(&case.absent), "{}", case.name);
     let excluded = selected.excluded.contains(&oid(&src.b3));
     assert_eq!(excluded, !case.paths.is_empty(), "{}", case.name);
+}
+
+async fn check_audit(server: &Server, handle: &RepoHandle, case: &Case<'_>, flags: &[&str]) {
+    let (found, log) = audit(&server.state, handle, flags).await;
+    let expected: Vec<&str> = case
+        .lost
+        .filter(|_| case.problems > 0)
+        .into_iter()
+        .collect();
+    assert_eq!(found.missing, expected, "{}", case.name);
+    assert_eq!(found.problems, case.problems, "{}", case.name);
+    // Each finding is in the log, and no blob that the record excuses.
+    let logged = |id: &str| {
+        log.iter()
+            .any(|l| l.contains(&format!("missing blob {id}")))
+    };
+    let is_blob = matches!(case.name, "blob" | "wrong-record");
+    assert!(
+        !is_blob || logged(case.lost.unwrap()),
+        "{}: {log:#?}",
+        case.name
+    );
+    assert!(!logged(case.record[0]), "{}: {log:#?}", case.name);
+    let mut lines = vec![
+        format!("{} permitted absent blob(s)", case.excused),
+        "0 blob(s) of the absent-blob record are present in live packs".to_owned(),
+    ];
+    if case.required.is_none() {
+        lines.push(format!("cannot list the required contents of {MAIN}: "));
+    }
+    for line in lines {
+        let found = log.iter().any(|l| l.starts_with(&line));
+        assert!(found, "{}: no {line:?} in {log:#?}", case.name);
+    }
 }
 
 async fn compact(handle: &RepoHandle, request: CompactRequest) -> anyhow::Result<CompactOutcome> {
@@ -366,7 +449,12 @@ async fn checks_accept_named_blobs_and_refuse_a_real_loss() {
         permit(&handle, MAIN, &src.c3, &case.record, case.paths).await;
         check_publish(&handle, &src, &case);
         check_required(&handle, &src, &case).await;
+        // The maintenance loop runs the audit with `connectivity`.
+        check_audit(&server, &handle, &case, &[]).await;
+        check_audit(&server, &handle, &case, &["connectivity"]).await;
         check_compaction(&handle, &case).await;
+        // The compacted copy has the same holes, so the same finding.
+        check_audit(&server, &handle, &case, &["connectivity"]).await;
     }
 }
 
@@ -409,10 +497,17 @@ async fn a_damaged_record_stops_maintenance() {
         // A warm handle has the decoded record in memory, so use a cold instance.
         let cold = step("sibling", server.start_sibling_with(|_| {})).await;
         let cold = cold.unwrap();
-        let error = op(&cold, kind, "compact", &["force", "base"]).await;
-        let error = error.unwrap_err();
-        assert!(error.contains("absent-blob record"), "{kind}: {error}");
-        assert_eq!(manifest_bytes(&handle).await, bytes, "{kind}");
+        for (name, flags) in [("compact", &["force", "base"][..]), ("fsck", &[])] {
+            let (outcome, log) = op(&cold.state, kind, name, flags).await;
+            let error = outcome.unwrap_err();
+            let named = error.contains("absent-blob record");
+            assert!(named, "{kind}, {name}: {error}");
+            let audited = log.iter().any(|l| l.contains("running git fsck"));
+            assert!(!audited, "{kind}: the record comes before the long check");
+            assert_eq!(manifest_bytes(&handle).await, bytes, "{kind}, {name}");
+        }
+        let finding = step("read finding", ops::read_fsck(&handle)).await;
+        assert_eq!(finding, Ok(None), "{kind}: no audit, so no finding");
     }
 }
 
@@ -501,4 +596,138 @@ async fn a_repository_with_a_record_gets_no_bitmap() {
         let midx = copy.local().path().join("objects/pack/multi-pack-index");
         assert_eq!(midx.exists(), !recorded);
     }
+}
+
+async fn next(server: &Server, handle: &RepoHandle) -> Unit {
+    let unit = next_unit(&server.state, handle.id());
+    step("next unit", unit).await.unwrap()
+}
+
+/// A finding from before the record lists blobs that are permitted now. A repair
+/// would fetch them, so the audit runs again first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_from_before_the_record_starts_no_repair() {
+    let src = source();
+    let started = Server::start_with_tweak(|c| {
+        c.git.allow_any_sha1_in_want = true;
+        c.maintenance.checkpoints = false;
+        c.packs.enabled = false;
+        c.maintenance.fsck_interval = Duration::from_hours(1);
+    });
+    let server = step("start", started).await.unwrap();
+    step("put repo", server.put_repo("o", "up")).await.unwrap();
+    let upstream = server.repo_url("o", "up");
+    let (work, url) = (src.dir.path().to_path_buf(), upstream.clone());
+    let push = tokio::task::spawn_blocking(move || git(&work, &["push", "-q", &url, "main"], ""));
+    step("push", push).await.unwrap();
+
+    let mut old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "late", &old).await;
+    point(&handle, MAIN, &src.c3).await;
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    old.sort_unstable();
+    assert_eq!(found.missing, old);
+
+    let settings = format!("{}/o/late/api/settings", server.base_url);
+    let put = reqwest::Client::new()
+        .put(settings)
+        .header("Content-Type", "application/toml")
+        .body(format!("[upstream]\ngit = \"{upstream}\"\n"));
+    let answer = step("settings", put.send()).await.unwrap();
+    assert!(answer.status().is_success());
+    assert_eq!(next(&server, &handle).await, Unit::Repair(3));
+
+    let other = step("sibling", server.start_sibling_with(|_| {})).await;
+    let other = other.unwrap();
+    let copy = open(&other, "late").await;
+    permit(&handle, "refs/heads/next", &src.c3, &old, &[]).await;
+    let unit = next(&server, &handle).await;
+    assert!(
+        matches!(&unit, Unit::Fsck(why) if why.contains("predates")),
+        "{unit:?}"
+    );
+    let bytes = manifest_bytes(&handle).await;
+    // The second instance still has the manifest from before the record.
+    assert!(copy.manifest().absent_blobs.is_none());
+    for state in [&other.state, &server.state] {
+        let (outcome, _) = op(state, "late", "repair", &[]).await;
+        let error = outcome.unwrap_err();
+        let refused = error.contains("predates the absent-blob record");
+        assert!(refused, "{error}");
+        assert_eq!(manifest_bytes(&handle).await, bytes);
+    }
+
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    assert_eq!((found.missing.len(), found.problems), (0, 0));
+    assert_eq!(next(&server, &handle).await, Unit::Idle);
+    for id in old {
+        assert!(!handle.local().has_object(&oid(id)), "{id} came back");
+    }
+}
+
+/// The range of a ref can start at a commit that the ref no longer reaches.
+/// `git fsck` follows the refs only, so it cannot see the absent blob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_audit_finds_a_required_blob_that_no_ref_reaches() {
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "moved", &[&src.b3]).await;
+    permit(&handle, MAIN, &src.c3, &[&src.b3], &[]).await;
+    let txn = ref_update(MAIN, &src.c3, &src.c2);
+    let moved = handle.publish_push_synced(None, txn, HashMap::new());
+    step("move", moved).await.unwrap();
+
+    let cold = step("sibling", server.start_sibling_with(|_| {})).await;
+    let cold = cold.unwrap();
+    let copy = open(&cold, "moved").await;
+    let native = copy.local().fsck_streaming(false, |_| {});
+    let native = step("git fsck", native).await.unwrap();
+    assert!(native.ok && native.problems == 0, "{native:?}");
+
+    let (found, _) = audit(&cold.state, &copy, &[]).await;
+    assert_eq!(found.missing, [src.b3.as_str()]);
+    assert_eq!(found.problems, 1);
+}
+
+/// `git fsck` can run for hours. The record at its end decides, also if another
+/// instance published it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_that_lands_during_the_audit_counts() {
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "during", &old).await;
+    permit(&handle, MAIN, &src.c3, &old[..2], &[]).await;
+
+    let link = FaultStore::new(server.store.clone(), "auditor", 1);
+    let cache = tempfile::tempdir().unwrap();
+    let mut cfg = (*server.state.cfg).clone();
+    cfg.cache.dir = cache.path().to_owned();
+    let auditor = step("state", AppState::new(Arc::new(cfg), link.clone())).await;
+    let auditor = auditor.unwrap();
+
+    // The start of the op opens the repository, so open it before the first gate.
+    let opened = auditor.registry.open(handle.id());
+    drop(step("open", opened).await.unwrap());
+
+    // Hold each read of the manifest until the one after `git fsck`.
+    let mut gate = link.gate_next("get", keys::MANIFEST);
+    let task = begin(&auditor, "during", "fsck", &[]).await;
+    loop {
+        step("read of the manifest", gate.entered()).await;
+        let log = task.record().log_tail;
+        if log.iter().any(|l| l.contains("running git fsck")) {
+            break;
+        }
+        let next = link.gate_next("get", keys::MANIFEST);
+        gate.release();
+        gate = next;
+    }
+    permit(&handle, "refs/heads/next", &src.c3, &old, &[]).await;
+    gate.release();
+
+    let (value, log) = finish(&task).await;
+    assert_eq!(value.unwrap()["problems"], 0, "{log:#?}");
+    let found = step("read finding", ops::read_fsck(&handle)).await;
+    assert!(found.unwrap().unwrap().missing.is_empty(), "{log:#?}");
 }

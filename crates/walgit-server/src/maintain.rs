@@ -104,7 +104,8 @@ pub enum Unit {
     /// it on its next sync instead of rebuilding 60 M entries per fetch.
     RevIndex(String),
     /// Connectivity audit due (`maintenance.fsck_interval`): none recorded, older than the
-    /// interval, or a repair landed since the last audit (re-verify).
+    /// interval, a repair landed since the last audit (re-verify), or the absent-blob
+    /// record changed after an audit that found missing objects.
     Fsck(String),
     /// Nothing to do.
     Idle,
@@ -170,7 +171,12 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
             },
         );
         if !f.missing.is_empty() && f.repaired_seq == 0 && cfg.upstream.git.is_some() {
-            return Ok(Unit::Repair(f.missing_total));
+            if !crate::ops::audit_predates_record(f, &handle.manifest()) {
+                return Ok(Unit::Repair(f.missing_total));
+            }
+            if !cfg.maintenance.fsck_interval.is_zero() && handle.packs_fit() {
+                return Ok(Unit::Fsck("audit predates the absent-blob record".into()));
+            }
         }
     }
     if cfg.packs.enabled

@@ -1055,6 +1055,22 @@ impl LocalRepo {
         self.objects_pack_dir().join(format!("pack-{hex}.pack"))
     }
 
+    /// How many IDs of `set` the local indexes of `packs` contain. Blocking.
+    pub fn count_indexed(
+        &self,
+        packs: &[gix_hash::ObjectId],
+        set: &AbsentSet,
+    ) -> Result<u64, GitError> {
+        let kind = self.object_format().kind();
+        let indexes = packs
+            .iter()
+            .map(|p| gix_pack::index::File::at(self.pack_path(p).with_extension("idx"), kind))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ge)?;
+        let indexed = |id: &&gix_hash::ObjectId| indexes.iter().any(|i| i.lookup(id).is_some());
+        Ok(set.as_slice().iter().filter(indexed).count() as u64)
+    }
+
     // ---- refs ----
 
     pub fn refs(&self) -> Result<RefSnapshotData, GitError> {
