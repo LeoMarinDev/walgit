@@ -34,6 +34,7 @@ pub struct Config {
     #[serde(default)]
     pub telemetry: TelemetryConfig,
     pub events: EventsConfig,
+    pub content_fetch: ContentFetchConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1087,6 +1088,7 @@ impl Config {
             (1..=64).contains(&self.packfile_uri.max_uris_per_fetch),
             "packfile_uri.max_uris_per_fetch must be 1..=64"
         );
+        self.content_fetch.validate()?;
         anyhow::ensure!(!self.store.bucket.is_empty(), "store.bucket must be set");
         let t = &self.server.tls;
         match t.mode {
@@ -1681,6 +1683,40 @@ webhook_secret = "s"
         let err = Config::parse("[events]\nwebhook_url = \"ftp://x\"\n").unwrap_err();
         assert!(err.to_string().contains("webhook_url"), "{err}");
     }
+
+    #[test]
+    fn private_hosts_are_exact_and_host_only() {
+        assert!(Config::default().content_fetch.private_hosts.is_empty());
+        let with = |host: &str| {
+            let mut config = Config::default();
+            config.content_fetch.private_hosts = vec!["git.example".into(), host.into()];
+            config.validate()
+        };
+        for host in ["h", "git_1.a-b.example", "127.0.0.1", "::1", "fd00::1"] {
+            with(host).unwrap();
+        }
+        for host in [
+            "",
+            " h",
+            "H.example",
+            "h:22",
+            "https://h",
+            "h/r",
+            "git@h",
+            "*.example",
+            "[::1]",
+            "0:0:0:0:0:0:0:1",
+            "FD00::1",
+        ] {
+            let err = with(host).unwrap_err().to_string();
+            assert!(err.contains("private_hosts"), "{host}: {err}");
+        }
+        let err = Config::default()
+            .with_settings("[content_fetch]\nprivate_hosts = [\"h\"]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[content_fetch]"), "{err}");
+    }
 }
 
 /// Negotiated static delivery thresholds. Foundation only: no URI emission yet.
@@ -1696,5 +1732,31 @@ impl Default for PackfileUriConfig {
             uri_min_bytes: ByteSize::mib(32),
             max_uris_per_fetch: 64,
         }
+    }
+}
+
+/// Access to remotes that a caller names. Host-only: a repository setting cannot change it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ContentFetchConfig {
+    /// Hosts that can have a private address or use `http`. Empty: none.
+    pub private_hosts: Vec<String>,
+}
+
+impl ContentFetchConfig {
+    /// The server compares an entry with the host of a URL as text, so only the form of
+    /// a parsed host has an effect.
+    fn validate(&self) -> Result<()> {
+        let name =
+            |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-');
+        for host in &self.private_hosts {
+            let address = host.parse::<std::net::IpAddr>();
+            anyhow::ensure!(
+                address.is_ok_and(|ip| ip.to_string() == *host)
+                    || (!host.is_empty() && host.bytes().all(name)),
+                "content_fetch.private_hosts: {host:?} is not a lowercase host name or an IP address without port and brackets"
+            );
+        }
+        Ok(())
     }
 }

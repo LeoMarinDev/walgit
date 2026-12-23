@@ -8,7 +8,7 @@
 #       walgit
 #
 # The image carries git (upload-pack, repack, index-pack run as subprocesses),
-# git-lfs, GNU coreutils (bounded sort/comm), CA certificates and tini. Config comes from /etc/walgit/walgit.toml or
+# git-lfs, an ssh client, GNU coreutils (bounded sort/comm), CA certificates and tini. Config comes from /etc/walgit/walgit.toml or
 # WALGIT__SECTION__KEY environment overrides; the local cache (materialized repositories,
 # a self-signed TLS cert) lives under /var/lib/walgit and can be wiped at any time — the
 # bucket is the only durable state. `nix build .#image` produces the same thing from flake.nix.
@@ -40,9 +40,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # ---- 3. runtime -----------------------------------------------------------------------------
 # trixie ships git 2.47+: walgit wants >= 2.47 on the server (pack.writeReverseIndex,
-# `index-pack --rev-index`); clients need >= 2.46.
+# `index-pack --rev-index`); clients need >= 2.46. openssh-client is for a remote with a
+# deploy key.
 FROM docker.io/library/debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends git git-lfs coreutils ca-certificates tini curl \
+RUN apt-get update && apt-get install -y --no-install-recommends git git-lfs openssh-client coreutils ca-certificates tini curl \
     && rm -rf /var/lib/apt/lists/* \
     && git --version
 RUN useradd --uid 1000 --create-home --shell /bin/sh walgit \

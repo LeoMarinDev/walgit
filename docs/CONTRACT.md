@@ -127,6 +127,26 @@ pub mod content_rule {  // which blobs a history must have. The functions block:
   /// The IDs that the repository and its alternates do not have. Never fetches.
   pub fn missing_contents(git_dir: &Path, ids: &AbsentSet) -> Result<AbsentSet, GitError>;
 }
+pub mod remote_access {  // the one way to contact a remote that a caller names (D51)
+  pub enum Credential { None, HttpsToken{username,token}, SshKey{private_key,known_hosts} }  // Debug prints the kind
+  pub struct RemoteUrl;    // parse(&str), as_str(), host(). https, http, ssh, user@host:path. Never a password or query
+  pub struct OpenRemote<'a> { url, credential, private_hosts, parent, git, ssh, deadline }
+  pub struct RemoteAccess; // checked and pinned addresses plus a private directory. Drop deletes the key files
+  impl RemoteAccess {
+    pub async fn open(req: OpenRemote<'_>) -> Result<Self, RemoteError>;  // no connection to the remote yet
+    /// Returns stdout. Drop of the future or the deadline kills the whole process group.
+    pub async fn run(&self, cmd: RemoteCommand<'_>) -> Result<Vec<u8>, RemoteError>;
+    pub async fn list_refs(&self, deadline: Instant) -> Result<RemoteRefs, RemoteError>;  // branches and tags
+  }
+  pub struct RemoteCommand<'a> { args, config, stdin, max_stdout, deadline }  // the size of a pack on disk has no limit here
+  /// `git` with an empty environment plus a fixed list, no host configuration and no credential.
+  pub fn base_command(git: &Path, home: &Path) -> Command;
+  /// Mode 0700, with a shared lock on `<parent>/.lock`. `create` blocks.
+  pub struct PrivateDir;   // create(parent, prefix), path()
+  /// Deletes what a dead process left. Does nothing while any PrivateDir below `parent` exists.
+  pub async fn clear_leftovers(parent: &Path, prefix: &'static str) -> io::Result<()>;
+  pub enum RemoteError { Invalid, Refused, Failed(Failure), Limit(Limit), Local }  // constant texts; code() for an API
+}
 pub mod pkt;      // pkt-line read/write, flush/delim/response-end, sideband encode; Protocol::{V0,V2} from
                   // GIT_PROTOCOL header; command/arg parsing for v2 (ls-refs, fetch, object-info)
 pub mod receive;  // parse receive-pack request: caps + commands ("old new refname\0caps"), push-options,

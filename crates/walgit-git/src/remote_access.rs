@@ -1,0 +1,1659 @@
+//! One checked way to contact a remote Git repository that a caller names (D51).
+//!
+//! The host resolves one time. An address that is not public is refused, and `git`
+//! and `ssh` get only the checked addresses. A redirect is an error, and a proxy has
+//! no effect. A credential is in the environment of the child or in a private file:
+//! never in an argument, a log line or an error.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use rustix::process::{Pid, Signal, kill_process_group};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::time::{Instant, timeout_at};
+
+/// Name prefix of the directories of [`RemoteAccess`], for [`clear_leftovers`].
+pub const ACCESS_PREFIX: &str = "access-";
+
+const LOCK_FILE: &str = ".lock";
+const MAX_URL: usize = 2048;
+const MAX_TOKEN: usize = 8 * 1024;
+const MAX_KEY_FILE: usize = 64 * 1024;
+const MAX_REFS: usize = 100_000;
+const MAX_REF_OUTPUT: usize = 16 * 1024 * 1024;
+const STDERR_KEEP: usize = 64 * 1024;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Each text is a constant: no input value and no output of `git` gets into it.
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteError {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("{0}")]
+    Refused(&'static str),
+    #[error("{0}")]
+    Failed(Failure),
+    #[error("{0}")]
+    Limit(Limit),
+    #[error("local error: {0}")]
+    Local(#[from] std::io::Error),
+}
+
+impl RemoteError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            RemoteError::Invalid(_) => "invalid_request",
+            RemoteError::Refused(_) => "remote_refused",
+            RemoteError::Failed(_) => "remote_failed",
+            RemoteError::Limit(_) => "limit_exceeded",
+            RemoteError::Local(_) => "internal",
+        }
+    }
+}
+
+/// Why the remote gave no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Authentication,
+    HostKey,
+    Redirect,
+    NotFound,
+    Resolve,
+    Connect,
+    Tls,
+    Protocol,
+    Other,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Failure::Authentication => "authentication failed",
+            Failure::HostKey => "the host key does not match the known hosts",
+            Failure::Redirect => "the remote answered with a redirect",
+            Failure::NotFound => "repository not found",
+            Failure::Resolve => "the host name does not resolve",
+            Failure::Connect => "connection failed",
+            Failure::Tls => "the TLS connection failed",
+            Failure::Protocol => "the answer is not valid",
+            Failure::Other => "the remote command failed",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    Time,
+    Bytes,
+    Refs,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Limit::Time => "time limit reached",
+            Limit::Bytes => "size limit reached",
+            Limit::Refs => "too many refs",
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input of a caller
+// ---------------------------------------------------------------------------
+
+/// How to authenticate at a remote. `Debug` prints only the kind.
+#[derive(Default, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Credential {
+    #[default]
+    None,
+    HttpsToken {
+        username: String,
+        token: String,
+    },
+    SshKey {
+        private_key: String,
+        known_hosts: String,
+    },
+}
+
+impl Credential {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Credential::None => "none",
+            Credential::HttpsToken { .. } => "https_token",
+            Credential::SshKey { .. } => "ssh_key",
+        }
+    }
+
+    fn check(&self, scheme: Scheme) -> Result<(), RemoteError> {
+        let ssh = scheme == Scheme::Ssh;
+        match self {
+            Credential::None if ssh => Err(RemoteError::Invalid("an SSH URL needs an SSH key")),
+            Credential::None => Ok(()),
+            Credential::HttpsToken { .. } if ssh => {
+                Err(RemoteError::Invalid("a token is only for an HTTPS URL"))
+            }
+            Credential::HttpsToken { username, token } => {
+                // A line end would add a line to the answer of the credential helper.
+                let valid = |text: &str| {
+                    !text.is_empty() && text.len() <= MAX_TOKEN && !text.contains(char::is_control)
+                };
+                if valid(username) && valid(token) {
+                    Ok(())
+                } else {
+                    Err(RemoteError::Invalid(
+                        "the user name or the token is not valid",
+                    ))
+                }
+            }
+            Credential::SshKey { .. } if !ssh => {
+                Err(RemoteError::Invalid("an SSH key is only for an SSH URL"))
+            }
+            Credential::SshKey {
+                private_key,
+                known_hosts,
+            } => {
+                let valid = |text: &str| text.len() <= MAX_KEY_FILE && !text.contains('\0');
+                if !valid(private_key) || !private_key.starts_with("-----BEGIN ") {
+                    Err(RemoteError::Invalid("the private key is not valid"))
+                } else if !valid(known_hosts) || known_hosts.trim().is_empty() {
+                    Err(RemoteError::Invalid("the known hosts are not valid"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.kind())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Https,
+    Http,
+    Ssh,
+}
+
+impl Scheme {
+    fn name(self) -> &'static str {
+        match self {
+            Scheme::Https => "https",
+            Scheme::Http => "http",
+            Scheme::Ssh => "ssh",
+        }
+    }
+}
+
+/// A checked URL. It never has a password, a query or a fragment.
+#[derive(Debug, Clone)]
+pub struct RemoteUrl {
+    text: String,
+    scheme: Scheme,
+    host: String,
+    port: u16,
+}
+
+impl RemoteUrl {
+    /// Accepts `https://`, `http://`, `ssh://` and the short form `user@host:path`.
+    pub fn parse(raw: &str) -> Result<Self, RemoteError> {
+        // Before the parser: it removes tabs and line ends.
+        if raw.len() > MAX_URL || raw.contains(char::is_control) || raw.trim() != raw {
+            return Err(RemoteError::Invalid("the URL is not valid"));
+        }
+        if raw.contains("://") {
+            Self::parse_url(raw)
+        } else {
+            Self::parse_short(raw)
+        }
+    }
+
+    fn parse_url(raw: &str) -> Result<Self, RemoteError> {
+        let url = url::Url::parse(raw).map_err(|_| RemoteError::Invalid("the URL is not valid"))?;
+        let (scheme, default_port) = match url.scheme() {
+            "https" => (Scheme::Https, 443),
+            "http" => (Scheme::Http, 80),
+            "ssh" => (Scheme::Ssh, 22),
+            _ => return Err(RemoteError::Refused("the scheme must be https or ssh")),
+        };
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(RemoteError::Invalid(
+                "the URL must not have a query or a fragment",
+            ));
+        }
+        if has_encoded_control(url.path()) {
+            return Err(RemoteError::Invalid("the path of the URL is not valid"));
+        }
+        if url.password().is_some() || (scheme != Scheme::Ssh && !url.username().is_empty()) {
+            return Err(RemoteError::Invalid("the URL must not have a credential"));
+        }
+        if scheme == Scheme::Ssh {
+            check_user(url.username())?;
+            if url.path().is_empty() {
+                return Err(RemoteError::Invalid("the path of the URL is not valid"));
+            }
+        }
+        let host = match url.host() {
+            Some(url::Host::Domain(name)) => host_name(name)?,
+            Some(url::Host::Ipv4(ip)) => ip.to_string(),
+            Some(url::Host::Ipv6(ip)) => ip.to_string(),
+            None => return Err(RemoteError::Invalid("the URL needs a host")),
+        };
+        let port = url.port().unwrap_or(default_port);
+        if port == 0 {
+            return Err(RemoteError::Invalid("the port of the URL is not valid"));
+        }
+        Ok(Self {
+            text: url.into(),
+            scheme,
+            host,
+            port,
+        })
+    }
+
+    fn parse_short(raw: &str) -> Result<Self, RemoteError> {
+        const FORM: RemoteError = RemoteError::Invalid("the URL is not valid");
+        let (user, rest) = raw.split_once('@').ok_or(FORM)?;
+        check_user(user)?;
+        let (host, path) = if let Some(rest) = rest.strip_prefix('[') {
+            let (ip, path) = rest.split_once("]:").ok_or(FORM)?;
+            let ip: Ipv6Addr = ip.parse().map_err(|_| FORM)?;
+            (ip.to_string(), path)
+        } else {
+            let (name, path) = rest.split_once(':').ok_or(FORM)?;
+            (host_name(name)?, path)
+        };
+        if path.is_empty() || path.starts_with(['-', ':']) {
+            return Err(RemoteError::Invalid("the path of the URL is not valid"));
+        }
+        let text = if host.contains(':') {
+            format!("{user}@[{host}]:{path}")
+        } else {
+            format!("{user}@{host}:{path}")
+        };
+        Ok(Self {
+            text,
+            scheme: Scheme::Ssh,
+            host,
+            port: 22,
+        })
+    }
+
+    /// The form for `git` and for a log line.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Lowercase. An IPv6 address has no brackets.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+}
+
+fn check_user(user: &str) -> Result<(), RemoteError> {
+    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if user.is_empty() || user.starts_with('-') || !user.bytes().all(valid) {
+        return Err(RemoteError::Invalid("an SSH URL needs a valid user"));
+    }
+    Ok(())
+}
+
+/// `curl` could miss the pinned address of a name with a dot at its end.
+fn host_name(name: &str) -> Result<String, RemoteError> {
+    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if name.is_empty() || name.starts_with('-') || name.ends_with('.') || !name.bytes().all(valid) {
+        return Err(RemoteError::Invalid("the host of the URL is not valid"));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+fn has_encoded_control(path: &str) -> bool {
+    path.as_bytes().windows(3).any(|w| {
+        matches!(w, [b'%', b'0' | b'1', d] if d.is_ascii_hexdigit())
+            || matches!(w, [b'%', b'7', b'f' | b'F'])
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Address check
+// ---------------------------------------------------------------------------
+
+/// One address that is not public refuses the remote, whatever the others are.
+fn check_addresses(addresses: &[SocketAddr], private: bool) -> Result<(), RemoteError> {
+    if addresses.is_empty() {
+        return Err(RemoteError::Failed(Failure::Resolve));
+    }
+    if private || addresses.iter().all(|a| is_public(a.ip())) {
+        return Ok(());
+    }
+    Err(RemoteError::Refused(
+        "the address of the remote is not public",
+    ))
+}
+
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_v4(ip),
+        IpAddr::V6(ip) => ip
+            .to_ipv4_mapped()
+            .map_or_else(|| is_public_v6(ip), is_public_v4),
+    }
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !matches!(
+        (a, b, c),
+        (0 | 10 | 127 | 224.., _, _)
+            | (100, 64..=127, _)
+            | (169, 254, _)
+            | (172, 16..=31, _)
+            | (192, 0, 0 | 2)
+            | (192, 88, 99)
+            | (192, 168, _)
+            | (198, 18 | 19, _)
+            | (198, 51, 100)
+            | (203, 0, 113)
+    )
+}
+
+/// A list of the permitted range: each form that carries an IPv4 address (NAT64,
+/// 6to4, Teredo, IPv4-compatible) is outside of it and needs no decoder.
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    let [a, b, ..] = ip.segments();
+    let reserved = matches!(
+        (a, b),
+        (0x2001, 0..=0x01ff | 0x0db8) | (0x2002, _) | (0x3fff, 0..=0x0fff)
+    );
+    (0x2000..=0x3fff).contains(&a) && !reserved
+}
+
+// ---------------------------------------------------------------------------
+// Private directory
+// ---------------------------------------------------------------------------
+
+/// A directory with mode 0700 below `parent`, and a shared lock on `<parent>/.lock`.
+/// Drop deletes the directory first and then gives up the lock.
+pub struct PrivateDir {
+    dir: tempfile::TempDir,
+    _lock: HeldLock,
+}
+
+struct HeldLock(std::fs::File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        // The child of another thread can hold a copy of the descriptor until its exec.
+        let _ = self.0.unlock();
+    }
+}
+
+impl PrivateDir {
+    /// Blocks: call it on a blocking thread.
+    pub fn create(parent: &Path, prefix: &str) -> std::io::Result<Self> {
+        let parent = std::path::absolute(parent)?;
+        if let Some(above) = parent.parent() {
+            std::fs::create_dir_all(above)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&parent) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let lock = open_lock(&parent)?;
+        lock.lock_shared()?;
+        let lock = HeldLock(lock);
+        let dir = tempfile::Builder::new()
+            .prefix(prefix)
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&parent)?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn open_lock(parent: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(parent.join(LOCK_FILE))
+}
+
+/// Deletes each entry of `parent` with this prefix that an earlier process left. It
+/// deletes nothing while a [`PrivateDir`] below `parent` exists, also in another process.
+pub async fn clear_leftovers(parent: &Path, prefix: &'static str) -> std::io::Result<()> {
+    let parent = parent.to_path_buf();
+    tokio::task::spawn_blocking(move || clear_leftovers_blocking(&parent, prefix))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+fn clear_leftovers_blocking(parent: &Path, prefix: &str) -> std::io::Result<()> {
+    if !parent.try_exists()? {
+        return Ok(());
+    }
+    let lock = open_lock(parent)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    let _lock = HeldLock(lock);
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(prefix.as_bytes())
+        {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Access
+// ---------------------------------------------------------------------------
+
+/// Variables of this process that a child keeps. Everything else is removed, so a
+/// proxy, a trace, an agent or an askpass program of the host has no effect.
+const KEPT_VARIABLES: &[&str] = &[
+    "PATH",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NIX_SSL_CERT_FILE",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+];
+
+/// Constant, because `git` gives it to a shell. The values are variables of the child.
+const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get && printf "username=%s\npassword=%s\n" "$REMOTE_USERNAME" "$REMOTE_TOKEN"; }; f"#;
+
+/// `git` with a clean environment and no configuration of the host. It has no
+/// credential, so it is also for local commands. `home` is a private directory.
+pub fn base_command(git: &Path, home: &Path) -> Command {
+    let mut command = Command::new(git);
+    command.env_clear();
+    for name in KEPT_VARIABLES {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .env("HOME", home)
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
+    if let Some(above) = home.parent() {
+        command.env("GIT_CEILING_DIRECTORIES", above);
+    }
+    command
+}
+
+pub struct OpenRemote<'a> {
+    pub url: &'a RemoteUrl,
+    pub credential: &'a Credential,
+    /// Hosts that can have a private address or use `http`.
+    pub private_hosts: &'a [String],
+    /// Parent of the private directory.
+    pub parent: &'a Path,
+    pub git: &'a Path,
+    pub ssh: &'a Path,
+    pub deadline: Instant,
+}
+
+/// One remote with checked and pinned addresses. Drop deletes the key files.
+pub struct RemoteAccess {
+    url: RemoteUrl,
+    git: PathBuf,
+    env: Vec<(&'static str, OsString)>,
+    config: Vec<(&'static str, String)>,
+    dir: PrivateDir,
+}
+
+pub struct RemoteCommand<'a> {
+    pub args: &'a [&'a str],
+    /// More configuration pairs. The pairs of the access come after them and win.
+    pub config: &'a [(&'a str, &'a str)],
+    pub stdin: Option<Vec<u8>>,
+    pub max_stdout: usize,
+    pub deadline: Instant,
+}
+
+impl RemoteAccess {
+    pub async fn open(req: OpenRemote<'_>) -> Result<Self, RemoteError> {
+        req.credential.check(req.url.scheme)?;
+        let private = req
+            .private_hosts
+            .iter()
+            .any(|host| host.eq_ignore_ascii_case(req.url.host()));
+        if req.url.scheme == Scheme::Http && !private {
+            return Err(RemoteError::Refused("the scheme must be https or ssh"));
+        }
+        let lookup = tokio::net::lookup_host((req.url.host(), req.url.port));
+        let addresses: Vec<SocketAddr> = timeout_at(req.deadline, lookup)
+            .await
+            .map_err(|_| RemoteError::Limit(Limit::Time))?
+            .map_err(|_| RemoteError::Failed(Failure::Resolve))?
+            .collect();
+        check_addresses(&addresses, private)?;
+        Self::prepare(&req, &addresses).await
+    }
+
+    /// The part of `open` after the address check.
+    async fn prepare(req: &OpenRemote<'_>, addresses: &[SocketAddr]) -> Result<Self, RemoteError> {
+        let parent = req.parent.to_path_buf();
+        let files = match req.credential {
+            Credential::SshKey {
+                private_key,
+                known_hosts,
+            } => Some((private_key.clone(), known_hosts.clone())),
+            _ => None,
+        };
+        // If the caller goes away, the task still ends and its result is dropped.
+        let create = tokio::task::spawn_blocking(move || {
+            let dir = PrivateDir::create(&parent, ACCESS_PREFIX)?;
+            if let Some((mut key, known_hosts)) = files {
+                if !key.ends_with('\n') {
+                    key.push('\n');
+                }
+                write_private(&dir.path().join("key"), &key)?;
+                write_private(&dir.path().join("known_hosts"), &known_hosts)?;
+            }
+            Ok::<_, std::io::Error>(dir)
+        });
+        let dir = timeout_at(req.deadline, create)
+            .await
+            .map_err(|_| RemoteError::Limit(Limit::Time))?
+            .map_err(std::io::Error::other)??;
+
+        let mut env = vec![("GIT_ALLOW_PROTOCOL", req.url.scheme.name().into())];
+        let mut config = Vec::new();
+        if req.url.scheme == Scheme::Ssh {
+            let command = ssh_command(req.ssh, dir.path(), req.url, addresses)?;
+            env.push(("GIT_SSH_VARIANT", "ssh".into()));
+            env.push(("GIT_SSH_COMMAND", command.into()));
+        } else {
+            // An empty value removes each earlier helper.
+            config.push(("credential.helper", String::new()));
+            if let Credential::HttpsToken { username, token } = req.credential {
+                config.push(("credential.helper", CREDENTIAL_HELPER.to_owned()));
+                env.push(("REMOTE_USERNAME", username.into()));
+                env.push(("REMOTE_TOKEN", token.into()));
+            }
+            config.push(("http.followRedirects", "false".to_owned()));
+            config.push(("http.proxy", String::new()));
+            if req.url.host().parse::<IpAddr>().is_err() {
+                config.push(("http.curloptResolve", curl_resolve(req.url, addresses)));
+            }
+        }
+        Ok(Self {
+            url: req.url.clone(),
+            git: req.git.to_path_buf(),
+            env,
+            config,
+            dir,
+        })
+    }
+
+    pub fn url(&self) -> &RemoteUrl {
+        &self.url
+    }
+}
+
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
+/// `<host>:<port>:<address>[,<address>]`: `curl` then asks no resolver for this name.
+fn curl_resolve(url: &RemoteUrl, addresses: &[SocketAddr]) -> String {
+    let list: Vec<String> = addresses
+        .iter()
+        .map(|address| match address.ip() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        })
+        .collect();
+    format!("{}:{}:{}", url.host, url.port, list.join(","))
+}
+
+/// The value of `GIT_SSH_COMMAND`. A shell reads it, so each value is in single quotes.
+fn ssh_command(
+    ssh: &Path,
+    dir: &Path,
+    url: &RemoteUrl,
+    addresses: &[SocketAddr],
+) -> Result<String, RemoteError> {
+    // `HostName` takes one address, and many hosts have no IPv6 route.
+    let address = addresses
+        .iter()
+        .find(|address| address.is_ipv4())
+        .or_else(|| addresses.first())
+        .ok_or(RemoteError::Failed(Failure::Resolve))?
+        .ip();
+    let ssh = plain_path(ssh)?;
+    let dir = plain_path(dir)?;
+    // The form of an entry in a known hosts file.
+    let alias = if url.port == 22 {
+        url.host.clone()
+    } else {
+        format!("[{}]:{}", url.host, url.port)
+    };
+    Ok(format!(
+        "'{ssh}' -F /dev/null -i '{dir}/key' -o IdentitiesOnly=yes -o IdentityAgent=none \
+         -o BatchMode=yes -o StrictHostKeyChecking=yes \
+         -o 'UserKnownHostsFile={dir}/known_hosts' -o GlobalKnownHostsFile=/dev/null \
+         -o UpdateHostKeys=no -o CheckHostIP=no -o 'HostName={address}' \
+         -o 'HostKeyAlias={alias}' -o ConnectTimeout=15 -o LogLevel=ERROR"
+    ))
+}
+
+/// A shell reads the path, and `ssh` splits a value at a space.
+fn plain_path(path: &Path) -> Result<&str, RemoteError> {
+    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-');
+    path.to_str()
+        .filter(|text| text.bytes().all(valid))
+        .ok_or_else(|| {
+            RemoteError::Local(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the path of the cache or of ssh has a character that ssh cannot use",
+            ))
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+/// Kills the process group of a child. A kill of `git` alone leaves its transport
+/// helper alive, and that helper keeps the connection open.
+struct GroupGuard(Option<Pid>);
+
+impl GroupGuard {
+    fn new(child: &Child) -> Self {
+        let id = child.id().and_then(|id| i32::try_from(id).ok());
+        Self(id.and_then(Pid::from_raw))
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+    }
+}
+
+impl RemoteAccess {
+    /// Runs `git` and returns its stdout. The working directory is the private
+    /// directory. Drop of the future kills `git` and each process that it started.
+    pub async fn run(&self, cmd: RemoteCommand<'_>) -> Result<Vec<u8>, RemoteError> {
+        let mut command = base_command(&self.git, self.dir.path());
+        let own = self
+            .config
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()));
+        let mut count = 0_usize;
+        for (key, value) in cmd.config.iter().copied().chain(own) {
+            command
+                .env(format!("GIT_CONFIG_KEY_{count}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{count}"), value);
+            count += 1;
+        }
+        let input = if cmd.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
+        let mut child = command
+            .args(cmd.args)
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .env("GIT_CONFIG_COUNT", count.to_string())
+            .current_dir(self.dir.path())
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
+        // Below `child`, so it drops first: the group exists until the child is reaped.
+        let mut group = GroupGuard::new(&child);
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(std::io::Error::other("git pipes unavailable").into());
+        };
+        let stdin = child.stdin.take();
+        let work = async {
+            let (out, message, ()) = tokio::try_join!(
+                read_limited(stdout, cmd.max_stdout),
+                read_tail(stderr),
+                write_input(stdin, cmd.stdin),
+            )?;
+            // Not beside the pipes: a helper can still hold them after the end of `git`,
+            // and the guard must not kill a group whose leader is reaped.
+            let status = child.wait().await?;
+            Ok::<_, RemoteError>((out, message, status))
+        };
+        let (out, message, status) = timeout_at(cmd.deadline, work)
+            .await
+            .map_err(|_| RemoteError::Limit(Limit::Time))??;
+        group.0 = None;
+        if status.success() {
+            return Ok(out);
+        }
+        let reason = classify(&message);
+        tracing::info!(host = %self.url.host, exit = ?status.code(), %reason, "remote git failed");
+        Err(RemoteError::Failed(reason))
+    }
+
+    /// The branches and tags of the remote, in the sequence of `git ls-remote`.
+    pub async fn list_refs(&self, deadline: Instant) -> Result<RemoteRefs, RemoteError> {
+        let args = [
+            "ls-remote",
+            "--symref",
+            "--",
+            self.url.as_str(),
+            "HEAD",
+            "refs/heads/*",
+            "refs/tags/*",
+        ];
+        let out = self
+            .run(RemoteCommand {
+                args: &args,
+                config: &[],
+                stdin: None,
+                max_stdout: MAX_REF_OUTPUT,
+                deadline,
+            })
+            .await?;
+        let (refs, skipped) = parse_refs(&out)?;
+        if skipped > 0 {
+            tracing::warn!(host = %self.url.host, skipped, "remote refs with an invalid name");
+        }
+        Ok(refs)
+    }
+}
+
+/// `pipe` until its end, or an error at the first byte above `max`.
+async fn read_limited(pipe: impl AsyncRead + Unpin, max: usize) -> Result<Vec<u8>, RemoteError> {
+    let mut out = Vec::new();
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    pipe.take(limit).read_to_end(&mut out).await?;
+    if out.len() > max {
+        return Err(RemoteError::Limit(Limit::Bytes));
+    }
+    Ok(out)
+}
+
+/// The last lines of `pipe`. It reads to the end, because a full pipe blocks the child.
+async fn read_tail(mut pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>, RemoteError> {
+    let mut tail = Vec::new();
+    let mut cut = false;
+    while pipe.read_buf(&mut tail).await? > 0 {
+        if tail.len() > 2 * STDERR_KEEP {
+            tail.drain(..tail.len() - STDERR_KEEP);
+            cut = true;
+        }
+    }
+    if cut {
+        // The start of this line is gone, and with it a possible `remote:` mark.
+        let end = tail.iter().position(|b| *b == b'\n');
+        tail.drain(..end.map_or(tail.len(), |end| end + 1));
+    }
+    Ok(tail)
+}
+
+async fn write_input(pipe: Option<ChildStdin>, input: Option<Vec<u8>>) -> Result<(), RemoteError> {
+    if let (Some(mut pipe), Some(input)) = (pipe, input) {
+        match pipe.write_all(&input).await {
+            // `git` ended early. Its exit code tells the reason.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            written => written?,
+        }
+    }
+    Ok(())
+}
+
+/// The first row that matches wins.
+const FAILURE_TEXTS: &[(Failure, &[&str])] = &[
+    (
+        Failure::HostKey,
+        &[
+            "Host key verification failed",
+            "host key is known for",
+            "REMOTE HOST IDENTIFICATION HAS CHANGED",
+        ],
+    ),
+    (
+        Failure::Authentication,
+        &[
+            "Authentication failed",
+            "could not read Username",
+            "could not read Password",
+            "Permission denied (",
+            "returned error: 401",
+            "returned error: 403",
+        ],
+    ),
+    (Failure::Redirect, &["returned error: 30"]),
+    (
+        Failure::NotFound,
+        &[
+            "' not found",
+            "Repository not found",
+            "does not appear to be a git repository",
+        ],
+    ),
+    (Failure::Resolve, &["Could not resolve host"]),
+    (
+        Failure::Tls,
+        &[
+            "SSL certificate",
+            "SSL_",
+            "TLS connect error",
+            "server verification failed",
+            "SSL: certificate",
+        ],
+    ),
+    (
+        Failure::Connect,
+        &[
+            "Failed to connect",
+            "Connection refused",
+            "Connection timed out",
+            "Connection reset",
+            "Connection closed",
+            "No route to host",
+            "Network is unreachable",
+        ],
+    ),
+    (
+        Failure::Protocol,
+        &[
+            "protocol error",
+            "bad line length",
+            "invalid server response",
+            "not valid: is this a git repository",
+        ],
+    ),
+];
+
+/// Maps stderr to a fixed reason. The text itself goes nowhere: the remote controls a
+/// part of it, and it could send a credential back.
+fn classify(stderr: &[u8]) -> Failure {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.starts_with("remote:"))
+        .collect();
+    FAILURE_TEXTS
+        .iter()
+        .find(|(_, texts)| {
+            lines
+                .iter()
+                .any(|line| texts.iter().any(|text| line.contains(text)))
+        })
+        .map_or(Failure::Other, |(failure, _)| *failure)
+}
+
+// ---------------------------------------------------------------------------
+// Refs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Serialize)]
+pub struct RemoteRefs {
+    /// The target of `HEAD`. None if the remote is empty or its `HEAD` is detached.
+    pub head: Option<String>,
+    pub refs: Vec<RemoteRef>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemoteRef {
+    pub name: String,
+    pub sha: String,
+    /// The object that an annotated tag names.
+    pub peeled: Option<String>,
+}
+
+/// Reads the output of `git ls-remote --symref`. Returns also the number of names that
+/// this server cannot store.
+fn parse_refs(out: &[u8]) -> Result<(RemoteRefs, usize), RemoteError> {
+    const INVALID: RemoteError = RemoteError::Failed(Failure::Protocol);
+    let mut list = RemoteRefs::default();
+    let mut skipped = 0;
+    for line in out.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        let tab = line.iter().position(|b| *b == b'\t').ok_or(INVALID)?;
+        let (value, name) = line.split_at(tab);
+        let name = name.strip_prefix(b"\t").unwrap_or(name);
+        if let Some(target) = value.strip_prefix(b"ref: ") {
+            if name == b"HEAD" {
+                list.head = std::str::from_utf8(target)
+                    .ok()
+                    .filter(|target| crate::validate_ref_name(target).is_ok())
+                    .map(str::to_owned);
+            }
+            continue;
+        }
+        // The pattern `HEAD` also matches the end of another name.
+        if !name.starts_with(b"refs/heads/") && !name.starts_with(b"refs/tags/") {
+            continue;
+        }
+        let sha = std::str::from_utf8(value)
+            .ok()
+            .filter(|sha| crate::validate_oid(sha).is_ok() && sha.bytes().any(|b| b != b'0'))
+            .ok_or(INVALID)?;
+        if let Some(tag) = name.strip_suffix(b"^{}") {
+            if let Some(last) = list.refs.last_mut()
+                && last.name.as_bytes() == tag
+            {
+                last.peeled = Some(sha.to_owned());
+            }
+            continue;
+        }
+        let Some(name) = std::str::from_utf8(name)
+            .ok()
+            .filter(|name| crate::validate_ref_name(name).is_ok())
+        else {
+            skipped += 1;
+            continue;
+        };
+        if list.refs.len() == MAX_REFS {
+            return Err(RemoteError::Limit(Limit::Refs));
+        }
+        list.refs.push(RemoteRef {
+            name: name.to_owned(),
+            sha: sha.to_owned(),
+            peeled: None,
+        });
+    }
+    Ok((list, skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde::de::value::{Error as ValueError, MapDeserializer};
+
+    use super::*;
+
+    fn invalid(raw: &str) -> bool {
+        matches!(RemoteUrl::parse(raw), Err(RemoteError::Invalid(_)))
+    }
+
+    #[test]
+    fn a_url_keeps_its_host_and_port() {
+        for (raw, text, host, port) in [
+            (
+                "https://h.example/r.git",
+                "https://h.example/r.git",
+                "h.example",
+                443,
+            ),
+            (
+                "https://H.example:8443/r",
+                "https://h.example:8443/r",
+                "h.example",
+                8443,
+            ),
+            ("http://h.example/r", "http://h.example/r", "h.example", 80),
+            (
+                "https://[2606:4700::1111]/r",
+                "https://[2606:4700::1111]/r",
+                "2606:4700::1111",
+                443,
+            ),
+            ("https://0x7f.1/r", "https://127.0.0.1/r", "127.0.0.1", 443),
+            (
+                "ssh://git@h.example:2222/r.git",
+                "ssh://git@h.example:2222/r.git",
+                "h.example",
+                2222,
+            ),
+            (
+                "ssh://git@h.example/r.git",
+                "ssh://git@h.example/r.git",
+                "h.example",
+                22,
+            ),
+            (
+                "git@H.example:o/r.git",
+                "git@h.example:o/r.git",
+                "h.example",
+                22,
+            ),
+            (
+                "git@[2606:4700::1111]:o/r",
+                "git@[2606:4700::1111]:o/r",
+                "2606:4700::1111",
+                22,
+            ),
+        ] {
+            let url = RemoteUrl::parse(raw).unwrap();
+            assert_eq!(
+                (url.as_str(), url.host(), url.port),
+                (text, host, port),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_url_with_another_scheme_is_refused() {
+        for raw in [
+            "file:///srv/r.git",
+            "git://h.example/r",
+            "ftp://h.example/r",
+        ] {
+            let parsed = RemoteUrl::parse(raw);
+            assert!(matches!(parsed, Err(RemoteError::Refused(_))), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_url_with_a_dangerous_part_is_invalid() {
+        for raw in [
+            "",
+            " https://h.example/r",
+            "https://h.example/r ",
+            "https://h.example/\tr",
+            "https://h.example/r\n",
+            "/srv/r.git",
+            "ext::sh -c x",
+            "https://user:pass@h.example/r",
+            "https://user@h.example/r",
+            "https://:pass@h.example/r",
+            "ssh://user:pass@h.example/r",
+            "ssh://h.example/r",
+            "ssh://-oX@h.example/r",
+            "ssh://g%20t@h.example/r",
+            "ssh://git@h.example",
+            "https://-h.example/r",
+            "ssh://git@-h.example/r",
+            "https://h.example./r",
+            "https://h.example:0/r",
+            "https://h.example/r?token=x",
+            "https://h.example/r#x",
+            "https://h.example/r%0a",
+            "https://h.example/r%1F",
+            "https://h.example/r%7f",
+            "-oX@h.example:r",
+            "g$t@h.example:r",
+            "git@h.example:-r",
+            "git@h.example::r",
+            "git@h.example:",
+            "git@:r",
+            "git@-h.example:r",
+            "git@h.example.:r",
+            "git@h example:r",
+            "git@[h.example]:r",
+            "a@b@h.example:r",
+        ] {
+            assert!(invalid(raw), "{raw:?}");
+        }
+        let long = |len: usize| format!("https://h.example/{}", "r".repeat(len - 18));
+        assert!(RemoteUrl::parse(&long(2048)).is_ok());
+        assert!(invalid(&long(2049)));
+    }
+
+    #[test]
+    fn only_a_public_address_is_public() {
+        for (first, last) in [
+            ("0.0.0.0", "0.255.255.255"),
+            ("10.0.0.0", "10.255.255.255"),
+            ("100.64.0.0", "100.127.255.255"),
+            ("127.0.0.0", "127.255.255.255"),
+            ("169.254.0.0", "169.254.255.255"),
+            ("172.16.0.0", "172.31.255.255"),
+            ("192.0.0.0", "192.0.0.255"),
+            ("192.0.2.0", "192.0.2.255"),
+            ("192.88.99.0", "192.88.99.255"),
+            ("192.168.0.0", "192.168.255.255"),
+            ("198.18.0.0", "198.19.255.255"),
+            ("198.51.100.0", "198.51.100.255"),
+            ("203.0.113.0", "203.0.113.255"),
+            ("224.0.0.0", "239.255.255.255"),
+            ("240.0.0.0", "255.255.255.255"),
+        ] {
+            for ip in [first, last] {
+                let ip: Ipv4Addr = ip.parse().unwrap();
+                assert!(!is_public(ip.into()), "{ip}");
+                assert!(!is_public(ip.to_ipv6_mapped().into()), "mapped {ip}");
+            }
+        }
+        for ip in [
+            "::",
+            "::1",
+            "::a00:1",
+            "fe80::1",
+            "fc00::1",
+            "fdff::1",
+            "ff02::1",
+            "64:ff9b::a00:1",
+            "2001::1",
+            "2001:1ff::1",
+            "2001:db8::1",
+            "2002:a00:1::1",
+            "3fff::1",
+            "3fff:fff::1",
+            "1fff::1",
+            "4000::1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "1.1.1.1",
+            "9.255.255.255",
+            "11.0.0.0",
+            "100.63.255.255",
+            "100.128.0.1",
+            "126.0.0.1",
+            "128.0.0.1",
+            "169.253.0.1",
+            "172.15.0.1",
+            "172.32.0.1",
+            "192.0.1.1",
+            "192.167.0.1",
+            "198.17.0.1",
+            "198.20.0.1",
+            "223.255.255.255",
+            "::ffff:1.1.1.1",
+            "2001:200::1",
+            "2606:4700::1111",
+            "3fff:1000::1",
+        ] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn one_private_address_refuses_the_remote() {
+        let public: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let private: SocketAddr = "10.0.0.1:443".parse().unwrap();
+        assert!(check_addresses(&[public], false).is_ok());
+        for list in [[public, private], [private, public]] {
+            let refused = check_addresses(&list, false);
+            assert!(matches!(refused, Err(RemoteError::Refused(_))));
+            assert!(check_addresses(&list, true).is_ok());
+        }
+        for permitted in [false, true] {
+            let empty = check_addresses(&[], permitted);
+            assert!(matches!(empty, Err(RemoteError::Failed(Failure::Resolve))));
+        }
+    }
+
+    #[test]
+    fn stderr_becomes_a_fixed_reason() {
+        for (line, failure) in [
+            ("Host key verification failed.", Failure::HostKey),
+            (
+                "No ED25519 host key is known for h and you have requested strict checking.",
+                Failure::HostKey,
+            ),
+            (
+                "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
+                Failure::HostKey,
+            ),
+            (
+                "fatal: Authentication failed for 'https://h/r/'",
+                Failure::Authentication,
+            ),
+            (
+                "fatal: could not read Username for 'https://h': terminal prompts disabled",
+                Failure::Authentication,
+            ),
+            (
+                "fatal: could not read Password for 'https://u@h': terminal prompts disabled",
+                Failure::Authentication,
+            ),
+            (
+                "git@h: Permission denied (publickey).",
+                Failure::Authentication,
+            ),
+            (
+                "fatal: unable to access 'https://h/r/': The requested URL returned error: 401",
+                Failure::Authentication,
+            ),
+            (
+                "fatal: unable to access 'https://h/r/': The requested URL returned error: 403",
+                Failure::Authentication,
+            ),
+            (
+                "fatal: unable to access 'https://h/r/': The requested URL returned error: 302",
+                Failure::Redirect,
+            ),
+            (
+                "fatal: repository 'https://h/r/' not found",
+                Failure::NotFound,
+            ),
+            ("ERROR: Repository not found.", Failure::NotFound),
+            (
+                "fatal: '/r' does not appear to be a git repository",
+                Failure::NotFound,
+            ),
+            (
+                "fatal: unable to access 'https://h/r/': Could not resolve host: h",
+                Failure::Resolve,
+            ),
+            (
+                "SSL certificate problem: self-signed certificate",
+                Failure::Tls,
+            ),
+            (
+                "OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to h:443",
+                Failure::Tls,
+            ),
+            (
+                "TLS connect error: error:0A00010B:SSL routines::wrong version number",
+                Failure::Tls,
+            ),
+            (
+                "server verification failed: certificate signer not trusted.",
+                Failure::Tls,
+            ),
+            (
+                "SSL: certificate subject name 'x' does not match target hostname 'h'",
+                Failure::Tls,
+            ),
+            (
+                "Failed to connect to h port 443 after 1 ms: Could not connect to server",
+                Failure::Connect,
+            ),
+            (
+                "ssh: connect to host h port 22: Connection refused",
+                Failure::Connect,
+            ),
+            (
+                "ssh: connect to host h port 22: Connection timed out",
+                Failure::Connect,
+            ),
+            ("Recv failure: Connection reset by peer", Failure::Connect),
+            ("Connection closed by 192.0.2.1 port 22", Failure::Connect),
+            (
+                "ssh: connect to host h port 22: No route to host",
+                Failure::Connect,
+            ),
+            (
+                "ssh: connect to host h port 22: Network is unreachable",
+                Failure::Connect,
+            ),
+            (
+                "fatal: unable to access 'https://remote:1/r/': Failed to connect to remote port 1",
+                Failure::Connect,
+            ),
+            ("fatal: protocol error: unexpected 'x'", Failure::Protocol),
+            ("fatal: bad line length character: HTTP", Failure::Protocol),
+            ("fatal: invalid server response; got 'x'", Failure::Protocol),
+            (
+                "fatal: https://h/r/info/refs not valid: is this a git repository?",
+                Failure::Protocol,
+            ),
+            ("fatal: something else", Failure::Other),
+        ] {
+            let stderr = format!("warning: x\n{line}\nfatal: Could not read\n");
+            assert_eq!(classify(stderr.as_bytes()), failure, "{line}");
+            // The remote controls these lines.
+            let stderr = format!("remote: {line}\n");
+            assert_eq!(classify(stderr.as_bytes()), Failure::Other, "{line}");
+        }
+        // A closed connection is the effect, and the host key is the cause.
+        let both = b"Connection closed by h\nHost key verification failed.\n";
+        assert_eq!(classify(both), Failure::HostKey);
+        assert_eq!(classify(b""), Failure::Other);
+        assert_eq!(classify(b"\xff\xfe"), Failure::Other);
+    }
+
+    #[tokio::test]
+    async fn a_cut_stderr_starts_at_a_complete_line() {
+        let line = b"remote: Authentication failed\n";
+        let text = line.repeat(8 * STDERR_KEEP / line.len());
+        let tail = read_tail(text.as_slice()).await.unwrap();
+        assert!(tail.len() <= 2 * STDERR_KEEP && tail.starts_with(b"remote: "));
+        assert_eq!(classify(&tail), Failure::Other);
+        assert_eq!(read_tail(&b"short"[..]).await.unwrap(), b"short");
+    }
+
+    #[tokio::test]
+    async fn the_output_has_a_limit() {
+        assert_eq!(read_limited(&b"1234"[..], 4).await.unwrap(), b"1234");
+        let long = read_limited(&b"12345"[..], 4).await;
+        assert!(matches!(long, Err(RemoteError::Limit(Limit::Bytes))));
+    }
+
+    const ID: &str = "1111111111111111111111111111111111111111";
+    const PEELED: &str = "2222222222222222222222222222222222222222";
+
+    #[test]
+    fn the_list_has_only_branches_and_tags() {
+        let out = format!(
+            "ref: refs/heads/main\tHEAD\n{ID}\tHEAD\n\
+             ref: refs/remotes/origin/x\trefs/remotes/origin/HEAD\n\
+             ref: refs/heads/x\tHEADS\n{ID}\trefs/heads/main\n\
+             {ID}\trefs/pull/1/head\n{ID}\trefs/remotes/origin/HEAD\n\
+             {ID}\trefs/x/refs/heads/a\n{ID}\trefs/x/refs/tags/a\n\
+             {ID}\trefs/tags/v1\n{PEELED}\trefs/tags/v1^{{}}\n"
+        );
+        let (list, skipped) = parse_refs(out.as_bytes()).unwrap();
+        assert_eq!(list.head.as_deref(), Some("refs/heads/main"));
+        assert_eq!(skipped, 0);
+        let refs: Vec<_> = list
+            .refs
+            .iter()
+            .map(|r| (r.name.as_str(), r.sha.as_str(), r.peeled.as_deref()))
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                ("refs/heads/main", ID, None),
+                ("refs/tags/v1", ID, Some(PEELED))
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_remote_and_a_detached_head_have_no_head() {
+        let (list, _) = parse_refs(b"").unwrap();
+        assert!(list.head.is_none() && list.refs.is_empty());
+        let out = format!("{ID}\tHEAD\n{ID}\trefs/heads/main\n");
+        let (list, _) = parse_refs(out.as_bytes()).unwrap();
+        assert!(list.head.is_none() && list.refs.len() == 1);
+        let (list, _) = parse_refs(b"ref: refs/heads/a..b\tHEAD\n").unwrap();
+        assert!(list.head.is_none());
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_stored_is_left_out() {
+        let mut out = format!("{ID}\trefs/heads/a").into_bytes();
+        out.extend_from_slice(b"\xff\n");
+        let rest = format!(
+            "{ID}\trefs/heads/d\n{ID}\trefs/tags/bb\n{PEELED}\trefs/tags/b^{{}}\n\
+             {ID}\trefs/tags/bb..c\n{PEELED}\trefs/tags/bb..c^{{}}\n"
+        );
+        out.extend_from_slice(rest.as_bytes());
+        let (list, skipped) = parse_refs(&out).unwrap();
+        assert_eq!(skipped, 2);
+        let names: Vec<&str> = list.refs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["refs/heads/d", "refs/tags/bb"]);
+        assert!(list.refs.iter().all(|r| r.peeled.is_none()));
+    }
+
+    #[test]
+    fn an_answer_that_is_not_valid_is_an_error() {
+        let long = "a".repeat(64);
+        assert!(parse_refs(format!("{long}\trefs/heads/a\n").as_bytes()).is_ok());
+        let zeros = "0".repeat(40);
+        for out in [
+            format!("{}\trefs/heads/a\n", "1".repeat(39)),
+            format!("{zeros}\trefs/heads/a\n"),
+            "\trefs/heads/a\n".to_owned(),
+            format!("{ID} refs/heads/a\n"),
+        ] {
+            let parsed = parse_refs(out.as_bytes());
+            assert!(
+                matches!(parsed, Err(RemoteError::Failed(Failure::Protocol))),
+                "{out}"
+            );
+        }
+        let many = |count: usize| {
+            let lines: Vec<String> = (0..count)
+                .map(|n| format!("{ID}\trefs/heads/{n}\n"))
+                .collect();
+            parse_refs(lines.concat().as_bytes())
+        };
+        assert_eq!(many(100_000).unwrap().0.refs.len(), 100_000);
+        assert!(matches!(
+            many(100_001),
+            Err(RemoteError::Limit(Limit::Refs))
+        ));
+    }
+
+    fn credential(fields: &[(&'static str, &'static str)]) -> Result<Credential, ValueError> {
+        Credential::deserialize(MapDeserializer::new(fields.iter().copied()))
+    }
+
+    #[test]
+    fn a_credential_has_exactly_its_fields_and_prints_only_its_kind() {
+        let none = credential(&[("kind", "none")]).unwrap();
+        let token = [
+            ("kind", "https_token"),
+            ("username", "secret-u"),
+            ("token", "secret-t"),
+        ];
+        let key = [
+            ("kind", "ssh_key"),
+            ("private_key", "secret-k"),
+            ("known_hosts", "secret-h"),
+        ];
+        let more = |fields: &[(&'static str, &'static str)]| {
+            credential(&[fields, &[("other", "x")]].concat())
+        };
+        assert_eq!(format!("{none:?}"), "none");
+        assert_eq!(format!("{:?}", credential(&token).unwrap()), "https_token");
+        assert_eq!(format!("{:?}", credential(&key).unwrap()), "ssh_key");
+        assert!(more(&token).is_err() && more(&key).is_err());
+        assert!(credential(&token[..2]).is_err() && credential(&key[..2]).is_err());
+        assert!(credential(&[("kind", "password")]).is_err());
+        assert!(matches!(Credential::default(), Credential::None));
+    }
+
+    #[test]
+    fn a_credential_must_fit_the_scheme_and_the_limits() {
+        const KEY: &str = "-----BEGIN X-----";
+        let token = |username: &str, token: &str| Credential::HttpsToken {
+            username: username.to_owned(),
+            token: token.to_owned(),
+        };
+        let key = |private_key: &str, known_hosts: &str| Credential::SshKey {
+            private_key: private_key.to_owned(),
+            known_hosts: known_hosts.to_owned(),
+        };
+        for scheme in [Scheme::Https, Scheme::Http] {
+            assert!(Credential::None.check(scheme).is_ok());
+            assert!(token("u", &"t".repeat(8192)).check(scheme).is_ok());
+            assert!(key(KEY, "h k").check(scheme).is_err());
+        }
+        assert!(Credential::None.check(Scheme::Ssh).is_err());
+        assert!(token("u", "t").check(Scheme::Ssh).is_err());
+        assert!(key(KEY, "h k").check(Scheme::Ssh).is_ok());
+
+        let long = "t".repeat(8193);
+        for (user, secret) in [
+            ("", "t"),
+            ("u", ""),
+            ("u\npassword=x", "t"),
+            ("u", "t\n"),
+            ("u", "t\0"),
+            (&long, "t"),
+            ("u", &long),
+        ] {
+            let checked = token(user, secret).check(Scheme::Https);
+            assert!(matches!(checked, Err(RemoteError::Invalid(_))));
+        }
+        let pad = |start: &str, len: usize| format!("{start}{}", "k".repeat(len - start.len()));
+        assert!(
+            key(&pad(KEY, 65_536), &pad("h", 65_536))
+                .check(Scheme::Ssh)
+                .is_ok()
+        );
+        for (private_key, known_hosts) in [
+            ("", "h k"),
+            ("key", "h k"),
+            ("x\n-----BEGIN X-----", "h k"),
+            ("-----BEGIN X-----\0", "h k"),
+            (&pad(KEY, 65_537), "h k"),
+            (KEY, ""),
+            (KEY, " \n"),
+            (KEY, "h\0k"),
+            (KEY, &pad("h", 65_537)),
+        ] {
+            let checked = key(private_key, known_hosts).check(Scheme::Ssh);
+            assert!(matches!(checked, Err(RemoteError::Invalid(_))));
+        }
+    }
+
+    #[test]
+    fn a_copy_of_the_descriptor_does_not_hold_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = open_lock(dir.path()).unwrap();
+        lock.lock_shared().unwrap();
+        let held = HeldLock(lock);
+        let copy = held.0.try_clone().unwrap();
+        assert!(open_lock(dir.path()).unwrap().try_lock().is_err());
+        drop(held);
+        open_lock(dir.path()).unwrap().try_lock().unwrap();
+        drop(copy);
+    }
+
+    #[test]
+    fn ssh_gets_one_address_and_the_name_of_the_known_hosts_entry() {
+        let v6: SocketAddr = "[2606:4700::1111]:22".parse().unwrap();
+        let v4: SocketAddr = "1.1.1.1:22".parse().unwrap();
+        let command = |raw: &str, ssh: &str, addresses: &[SocketAddr]| {
+            let url = RemoteUrl::parse(raw).unwrap();
+            ssh_command(Path::new(ssh), Path::new("/c/d"), &url, addresses)
+        };
+        let short = command("git@h.example:r", "ssh", &[v6, v4]).unwrap();
+        assert!(short.contains("'HostName=1.1.1.1'"), "{short}");
+        assert!(short.contains("'HostKeyAlias=h.example'"), "{short}");
+        let port = command("ssh://git@h.example:2222/r", "ssh", &[v6]).unwrap();
+        assert!(port.contains("'HostName=2606:4700::1111'"), "{port}");
+        assert!(port.contains("'HostKeyAlias=[h.example]:2222'"), "{port}");
+        for ssh in ["/a b/ssh", "/a'b/ssh", "/a$b/ssh"] {
+            let refused = command("git@h.example:r", ssh, &[v4]);
+            assert!(matches!(refused, Err(RemoteError::Local(_))), "{ssh}");
+        }
+    }
+
+    #[tokio::test]
+    async fn git_gets_each_checked_address_of_the_host() {
+        let cache = tempfile::tempdir().unwrap();
+        let req = OpenRemote {
+            url: &RemoteUrl::parse("https://h.example:8443/r").unwrap(),
+            credential: &Credential::None,
+            private_hosts: &[],
+            parent: &cache.path().join("access"),
+            git: Path::new("git"),
+            ssh: Path::new("ssh"),
+            deadline: Instant::now() + Duration::from_secs(20),
+        };
+        let addresses = ["1.1.1.1:8443", "[2606:4700::1111]:8443"].map(|a| a.parse().unwrap());
+        let access = RemoteAccess::prepare(&req, &addresses).await.unwrap();
+        let pins = access.config.iter();
+        let pins: Vec<&str> = pins
+            .filter(|(key, _)| *key == "http.curloptResolve")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(pins, ["h.example:8443:1.1.1.1,[2606:4700::1111]"]);
+    }
+
+    /// A test cannot set a variable of its own process, so it starts itself again.
+    #[test]
+    fn git_keeps_the_path_and_each_variable_for_certificates() {
+        const NAMES: [&str; 6] = [
+            "PATH",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "NIX_SSL_CERT_FILE",
+            "GIT_SSL_CAINFO",
+            "GIT_SSL_CAPATH",
+        ];
+        const CHILD: &str = "REMOTE_ACCESS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let command = base_command(Path::new("git"), Path::new("/c/d"));
+            let kept: Vec<_> = command.as_std().get_envs().collect();
+            for name in NAMES {
+                let pair = (name.as_ref(), Some(name.as_ref()));
+                assert!(kept.contains(&pair), "{name}");
+            }
+            assert!(kept.iter().all(|(name, _)| *name != CHILD));
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "remote_access::tests::git_keeps_the_path_and_each_variable_for_certificates",
+            ])
+            .env(CHILD, "1")
+            .envs(NAMES.map(|name| (name, name)))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
+    }
+
+    /// The name has no DNS entry, so a request proves that `git` used the given address.
+    #[tokio::test]
+    async fn git_connects_to_the_checked_address_without_a_resolver() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+            }
+            let answer =
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let url = RemoteUrl::parse(&format!("http://pinned.invalid:{}/r.git", address.port()));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let req = OpenRemote {
+            url: &url.unwrap(),
+            credential: &Credential::None,
+            private_hosts: &[],
+            parent: &cache.path().join("access"),
+            git: Path::new("git"),
+            ssh: Path::new("ssh"),
+            deadline,
+        };
+        let access = RemoteAccess::prepare(&req, &[address]).await.unwrap();
+        let listed = access.list_refs(deadline).await;
+        assert!(
+            matches!(listed, Err(RemoteError::Failed(Failure::NotFound))),
+            "{listed:?}"
+        );
+        let request = server.await.unwrap().to_ascii_lowercase();
+        let host = format!("host: pinned.invalid:{}\r\n", address.port());
+        assert!(request.contains(&host), "{request}");
+    }
+}

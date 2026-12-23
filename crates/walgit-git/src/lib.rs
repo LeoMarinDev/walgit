@@ -14,6 +14,7 @@ pub mod pack_segments;
 pub mod packfile_uri;
 pub mod pkt;
 pub mod receive;
+pub mod remote_access;
 pub mod repair;
 pub mod upload_gix;
 pub use absent_set::{AbsentMode, AbsentSet};

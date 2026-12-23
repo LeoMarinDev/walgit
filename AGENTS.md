@@ -105,6 +105,10 @@ machines whose "disk" is 20 GiB of tmpfs, next to a long tail of small repositor
 - **Host to host**: a front that forwards pushes to a broker presents `wal.push_broker_token` (or
   `WALGIT_BROKER_TOKEN`); the broker lists it in `tokens` and its principal in `trusted_forwarders`, so the end
   user travels in `X-Walgit-Principal`.
+- **A remote that a caller names** is contacted only through `walgit_git::remote_access` (D51). Each resolved address
+  must be public, or the host must be in `content_fetch.private_hosts` (host-only, empty by default; only such a host
+  can use `http`). `git` and `ssh` get the checked addresses and ask no resolver again. A redirect is an error, and a
+  proxy has no effect. A credential is never in an argument, a log line, an error or a `Debug` output.
 - Tests never write the user's global git config (private `GIT_CONFIG_GLOBAL`, `tests/lib-auth.sh`).
 
 ### 1.4 Requirements (the bar)
@@ -497,6 +501,16 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   one manifest CAS. An update carries the key it was calculated from: if the key moved, also inside one group
   commit, the request gets `AbsentConflict` and the caller calculates again. Each publish path removes from the
   record the blobs that its new pack brings. `import --direct` and `wal add-pack` refuse such a repository.
+
+- **D51 (2026-12-23): One checked way to a remote that a caller names.** `remote_access` resolves the host one
+  time, refuses it if one address is not public, and pins the checked addresses (`http.curloptResolve`, `HostName`
+  with `HostKeyAlias`). A second resolution could give another address. The child gets an empty environment plus a
+  fixed list, because a list of variables to remove misses an unknown proxy, trace or agent variable. Its stderr
+  becomes a fixed reason and goes nowhere else: the remote controls a part of it and can send a credential back.
+  Each command has its own process group, and the deadline or a dropped call kills the group; a kill of `git` alone
+  leaves the transport helper with an open connection. Key files are in a private directory that ends with the
+  access. A shared lock tells a later process if what it finds there is a leftover. `upstream.git` is
+  configuration of a repository administrator and does not use this module.
 
 ## 5. Working rules
 

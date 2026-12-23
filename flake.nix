@@ -98,11 +98,11 @@
             mkdir -p web
             cp -a ${web} web/dist
           '';
-          # `walgit serve` shells out to git and GNU sort/comm for bounded pack planning.
+          # `walgit serve` shells out to git, ssh (remotes with a deploy key) and GNU sort/comm.
           nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
           postInstall = ''
             for b in walgit walgit-server; do
-              wrapProgram "$out/bin/$b" --prefix PATH : ${lib.makeBinPath [ pkgs.git pkgs.git-lfs pkgs.coreutils ]}
+              wrapProgram "$out/bin/$b" --prefix PATH : ${lib.makeBinPath [ pkgs.git pkgs.git-lfs pkgs.openssh pkgs.coreutils ]}
             done
           '';
           meta = {
@@ -115,7 +115,7 @@
         image = pkgs.dockerTools.buildLayeredImage {
           name = "walgit";
           tag = version;
-          contents = [ walgit pkgs.git pkgs.git-lfs pkgs.cacert pkgs.tini pkgs.dockerTools.binSh pkgs.coreutils ];
+          contents = [ walgit pkgs.git pkgs.git-lfs pkgs.openssh pkgs.cacert pkgs.tini pkgs.dockerTools.binSh pkgs.coreutils ];
           extraCommands = ''
             mkdir -p etc/walgit tmp
             chmod 1777 tmp
@@ -156,6 +156,7 @@
             just
             git
             git-lfs
+            openssh
             coreutils
             jq
             ripgrep

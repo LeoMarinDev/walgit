@@ -219,3 +219,7 @@ subtract = []
 [packfile_uri]
 uri_min_bytes = "32MiB"           # at least one useful pack; smaller required companions may accompany it
 max_uris_per_fetch = 64           # complete sets only; over-cap selections fall back dynamically
+
+[content_fetch]                   # remotes that a caller names; host-only, a repository setting cannot change it
+private_hosts = []                # hosts that can have a private address or use http, for example ["git.internal", "10.0.0.5"];
+                                  # exact names in lowercase, no port, no pattern; every other host must be public
