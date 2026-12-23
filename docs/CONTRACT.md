@@ -114,6 +114,19 @@ impl LocalRepo {
 
 }
 
+pub mod content_rule {  // which blobs a history must have. The functions block: use a blocking thread.
+  pub struct PathList;  // ordered patterns, last match wins, `!` excludes, empty = every path
+  impl PathList {
+    pub fn parse(patterns: &[String]) -> Result<Self, GitError>;  // InvalidInput names the position only
+    pub fn allows(&self, path: &BStr) -> bool;
+  }
+  pub struct Selection { pub required: AbsentSet, pub excluded: AbsentSet }  // disjoint
+  /// Blobs in the tree of `content_from` and in the trees of `content_from..tip`. Reads no blob.
+  pub fn select_contents(git_dir: &Path, content_from: &ObjectId, tip: &ObjectId, paths: &PathList)
+      -> Result<Selection, GitError>;
+  /// The IDs that the repository and its alternates do not have. Never fetches.
+  pub fn missing_contents(git_dir: &Path, ids: &AbsentSet) -> Result<AbsentSet, GitError>;
+}
 pub mod pkt;      // pkt-line read/write, flush/delim/response-end, sideband encode; Protocol::{V0,V2} from
                   // GIT_PROTOCOL header; command/arg parsing for v2 (ls-refs, fetch, object-info)
 pub mod receive;  // parse receive-pack request: caps + commands ("old new refname\0caps"), push-options,

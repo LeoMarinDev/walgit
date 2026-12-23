@@ -1,0 +1,577 @@
+//! The contents that a repository must have: an ordered path list, and the blobs
+//! that it selects from the history between a start commit and a tip.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use gix::bstr::{BStr, BString, ByteSlice};
+use gix::glob::wildmatch::Mode;
+use gix_hash::ObjectId;
+
+use crate::{AbsentSet, GitError};
+
+const MAX_PATTERNS: usize = 1024;
+const MAX_PATTERN_BYTES: usize = 256;
+/// `wildmatch` gives up at 64 nested runs, and reports that as "no match".
+const MAX_STAR_RUNS: usize = 32;
+const CLASS_NAMES: [&[u8]; 12] = [
+    b"alnum", b"alpha", b"blank", b"cntrl", b"digit", b"graph", b"lower", b"print", b"punct",
+    b"space", b"upper", b"xdigit",
+];
+
+/// Ordered path patterns. The last matching pattern wins, a leading `!` excludes,
+/// and an empty list allows every path. Letters match without regard to ASCII case.
+///
+/// A pattern without `/` matches the last component of a path. Otherwise the
+/// pattern matches the full path, `*` stays inside one component, and a component
+/// `**` stands for any number of components.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathList {
+    patterns: Vec<Pattern>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pattern {
+    exclude: bool,
+    base_name: bool,
+    parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    AnyDirs,
+    Glob(BString),
+}
+
+impl PathList {
+    /// Refuses every pattern that could never match. The error names the position
+    /// of the pattern, not its text.
+    pub fn parse(patterns: &[String]) -> Result<Self, GitError> {
+        if patterns.len() > MAX_PATTERNS {
+            return Err(GitError::InvalidInput(format!(
+                "more than {MAX_PATTERNS} path patterns"
+            )));
+        }
+        let mut parsed = Vec::with_capacity(patterns.len());
+        for (n, text) in (1..).zip(patterns) {
+            let pattern = Pattern::parse(text)
+                .map_err(|reason| GitError::InvalidInput(format!("path pattern {n}: {reason}")))?;
+            parsed.push(pattern);
+        }
+        if !parsed.is_empty() && parsed.iter().all(|p| p.exclude) {
+            return Err(GitError::InvalidInput(
+                "every path pattern excludes, so the list allows no path".into(),
+            ));
+        }
+        Ok(Self { patterns: parsed })
+    }
+
+    pub fn allows(&self, path: &BStr) -> bool {
+        if self.patterns.is_empty() {
+            return true;
+        }
+        let components: Vec<&BStr> = path.split(|b| *b == b'/').map(ByteSlice::as_bstr).collect();
+        self.patterns
+            .iter()
+            .rfind(|p| p.matches(&components))
+            .is_some_and(|p| !p.exclude)
+    }
+}
+
+impl Pattern {
+    fn parse(text: &str) -> Result<Self, &'static str> {
+        if text.len() > MAX_PATTERN_BYTES {
+            return Err("longer than 256 bytes");
+        }
+        if text.chars().any(char::is_control) {
+            return Err("a control character");
+        }
+        let (exclude, rest) = text
+            .strip_prefix('!')
+            .map_or((false, text), |rest| (true, rest));
+        if rest.is_empty() {
+            return Err("empty");
+        }
+        if rest.split('/').any(str::is_empty) {
+            return Err("a `/` at the start, at the end or next to a `/`");
+        }
+        let mut previous = b'/';
+        let star_runs = rest
+            .bytes()
+            .filter(|b| std::mem::replace(&mut previous, *b) != b'*' && *b == b'*')
+            .count();
+        if star_runs > MAX_STAR_RUNS {
+            return Err("more than 32 runs of `*`");
+        }
+
+        let base_name = !rest.contains('/');
+        let mut parts = Vec::new();
+        for part in rest.split('/') {
+            if !base_name && part.len() > 1 && part.bytes().all(|b| b == b'*') {
+                if parts.last() != Some(&Part::AnyDirs) {
+                    parts.push(Part::AnyDirs);
+                }
+            } else {
+                check_glob(part.as_bytes())?;
+                parts.push(Part::Glob(part.into()));
+            }
+        }
+        if parts.last() == Some(&Part::AnyDirs) {
+            // `docs/**` needs something below `docs`.
+            parts.push(Part::Glob("*".into()));
+        }
+        Ok(Self {
+            exclude,
+            base_name,
+            parts,
+        })
+    }
+
+    /// One component at a time, and back only to the last `**`. The work is thus
+    /// at most parts times components; `wildmatch` on a full path is exponential
+    /// in the number of `**`.
+    fn matches(&self, components: &[&BStr]) -> bool {
+        let components = if self.base_name {
+            components.last().map_or(&[][..], std::slice::from_ref)
+        } else {
+            components
+        };
+        let (mut part, mut component) = (0, 0);
+        let mut last_any: Option<(usize, usize)> = None;
+        loop {
+            match (self.parts.get(part), components.get(component)) {
+                (None, None) => return true,
+                (Some(Part::AnyDirs), _) => {
+                    part += 1;
+                    last_any = Some((part, component));
+                    continue;
+                }
+                // A longer `**` leaves even fewer components.
+                (Some(Part::Glob(_)), None) => return false,
+                (Some(Part::Glob(glob)), Some(name))
+                    if gix::glob::wildmatch(
+                        glob.as_bstr(),
+                        name,
+                        Mode::NO_MATCH_SLASH_LITERAL | Mode::IGNORE_CASE,
+                    ) =>
+                {
+                    part += 1;
+                    component += 1;
+                    continue;
+                }
+                (Some(Part::Glob(_)) | None, Some(_)) => {}
+            }
+            let Some((after_any, taken)) = last_any else {
+                return false;
+            };
+            part = after_any;
+            component = taken + 1;
+            last_any = Some((part, component));
+        }
+    }
+}
+
+/// `wildmatch` reports a malformed component as "no match", so find it here.
+fn check_glob(part: &[u8]) -> Result<(), &'static str> {
+    let mut rest = part;
+    while let Some((byte, tail)) = rest.split_first() {
+        rest = match byte {
+            b'\\' => tail.get(1..).ok_or("a `\\` at the end of a component")?,
+            b'[' => check_set(tail)?,
+            _ => tail,
+        };
+    }
+    Ok(())
+}
+
+/// Checks a set from the byte after its `[`, and returns the bytes after its `]`.
+fn check_set(set: &[u8]) -> Result<&[u8], &'static str> {
+    const OPEN: &str = "a `[` without `]` in the same component";
+    let mut rest = set
+        .strip_prefix(b"!")
+        .or_else(|| set.strip_prefix(b"^"))
+        .unwrap_or(set);
+    let mut first = true;
+    loop {
+        if let Some(class) = rest.strip_prefix(b"[:") {
+            let end = class.iter().position(|b| *b == b']').ok_or(OPEN)?;
+            let (name, tail) = class.split_at(end);
+            if !name
+                .strip_suffix(b":")
+                .is_some_and(|name| CLASS_NAMES.contains(&name))
+            {
+                return Err("an unknown class name");
+            }
+            rest = tail.get(1..).ok_or(OPEN)?;
+        } else if !first && rest.starts_with(b"-[:") {
+            // `wildmatch` reads this `[` as the end of a range, not as a class.
+            return Err("a range that ends at a class");
+        } else {
+            let (byte, tail) = rest.split_first().ok_or(OPEN)?;
+            rest = match byte {
+                b']' if !first => return Ok(tail),
+                b'\\' => tail.get(1..).ok_or(OPEN)?,
+                _ => tail,
+            };
+        }
+        first = false;
+    }
+}
+
+/// The blobs of a history. The sets are disjoint: a blob with one allowed path is
+/// in `required`, whatever its other paths are.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub required: AbsentSet,
+    pub excluded: AbsentSet,
+}
+
+/// The blobs in the tree of `content_from` and in the trees of the commits that
+/// `tip` has and `content_from` does not have. Reads commits and trees only, so
+/// the blobs can be absent. Blocks: call it on a blocking thread.
+pub fn select_contents(
+    git_dir: &Path,
+    content_from: &ObjectId,
+    tip: &ObjectId,
+    paths: &PathList,
+) -> Result<Selection, GitError> {
+    let content_from = peel_to_commit(git_dir, content_from)?;
+    let tip = peel_to_commit(git_dir, tip)?;
+    let input = diff_input(git_dir, &content_from, &tip)?;
+
+    // Whether the blob has an allowed path.
+    let mut contents: HashMap<ObjectId, bool> = HashMap::new();
+    let mut note = |id: ObjectId, path: &[u8]| {
+        let allowed = contents.entry(id).or_insert(false);
+        *allowed = *allowed || paths.allows(path.as_bstr());
+    };
+
+    let start = content_from.to_string();
+    let args = ["ls-tree", "-r", "-z", "--full-tree", &start];
+    git_records(git_dir, &args, b"", 0, |record| {
+        // `<mode> <type> <id>\t<path>`
+        let (entry, path) = record
+            .split_once_str("\t")
+            .ok_or_else(|| unexpected("ls-tree"))?;
+        let mut fields = entry.split(|b| *b == b' ').skip(1);
+        if fields.next() != Some(b"commit") {
+            note(parse_id(fields.next(), "ls-tree")?, path);
+        }
+        Ok(())
+    })?;
+
+    if !input.is_empty() {
+        let args = [
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "-m",
+            "--root",
+            "--no-commit-id",
+            "--raw",
+            "--no-renames",
+            "--no-abbrev",
+            "-z",
+        ];
+        // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
+        let mut path_follows = false;
+        let mut content = None;
+        git_records(git_dir, &args, input.as_bytes(), 0, |record| {
+            path_follows = !path_follows;
+            if !path_follows {
+                if let Some(id) = content.take() {
+                    note(id, record);
+                }
+                return Ok(());
+            }
+            let entry = record
+                .strip_prefix(b":")
+                .ok_or_else(|| unexpected("diff-tree"))?;
+            let mut fields = entry.split(|b| *b == b' ').skip(1);
+            // A deletion and a submodule have no content here.
+            if !matches!(fields.next(), Some(b"000000" | b"160000")) {
+                content = Some(parse_id(fields.nth(1), "diff-tree")?);
+            }
+            Ok(())
+        })?;
+        if path_follows {
+            return Err(unexpected("diff-tree"));
+        }
+    }
+
+    let (required, excluded): (Vec<_>, Vec<_>) =
+        contents.into_iter().partition(|(_, allowed)| *allowed);
+    let set = |ids: Vec<(ObjectId, bool)>| {
+        AbsentSet::from_unsorted(ids.into_iter().map(|(id, _)| id).collect())
+    };
+    Ok(Selection {
+        required: set(required),
+        excluded: set(excluded),
+    })
+}
+
+/// The input of `diff-tree`: one line for each commit of the range, and a second
+/// line that compares with `content_from` where the parents do not lead to it. A
+/// side branch that forked earlier, or a tip that is not in the range, otherwise
+/// has paths that no comparison shows.
+fn diff_input(git_dir: &Path, content_from: &ObjectId, tip: &ObjectId) -> Result<String, GitError> {
+    let mut range: Vec<(ObjectId, Vec<ObjectId>)> = Vec::new();
+    let span = format!("{content_from}..{tip}");
+    let args = ["rev-list", "--parents", &span];
+    git_records(git_dir, &args, b"", b'\n', |record| {
+        let mut ids = record.split(|b| *b == b' ');
+        let commit = parse_id(ids.next(), "rev-list")?;
+        let parents = ids
+            .map(|id| parse_id(Some(id), "rev-list"))
+            .collect::<Result<_, _>>()?;
+        range.push((commit, parents));
+        Ok(())
+    })?;
+
+    let commits: HashSet<ObjectId> = range.iter().map(|(commit, _)| *commit).collect();
+    let covered = |id: &ObjectId| id == content_from || commits.contains(id);
+    let mut lines = Vec::with_capacity(range.len() + 1);
+    for (commit, parents) in &range {
+        lines.push(format!("{commit}\n"));
+        if !parents.iter().all(covered) {
+            lines.push(format!("{commit} {content_from}\n"));
+        }
+    }
+    if !covered(tip) {
+        lines.push(format!("{tip} {content_from}\n"));
+    }
+    Ok(lines.concat())
+}
+
+/// The IDs of `ids` that the repository and its alternates do not have. An object
+/// that is not a blob is an error. Blocks: call it on a blocking thread.
+pub fn missing_contents(git_dir: &Path, ids: &AbsentSet) -> Result<AbsentSet, GitError> {
+    if ids.is_empty() {
+        return Ok(AbsentSet::default());
+    }
+    let lines: Vec<String> = ids.as_slice().iter().map(ToString::to_string).collect();
+    let input = lines.join("\n") + "\n";
+    let mut expected = ids.as_slice().iter();
+    let mut missing = Vec::new();
+    let args = ["cat-file", "--batch-check", "--buffer"];
+    git_records(git_dir, &args, input.as_bytes(), b'\n', |record| {
+        let id = expected
+            .next()
+            .ok_or_else(|| GitError::Fsck("more answers than objects".into()))?;
+        let mut fields = record.split(|b| *b == b' ');
+        let same_id = fields.next() == Some(id.to_string().as_bytes());
+        match fields.next() {
+            Some(b"missing") if same_id => missing.push(*id),
+            Some(b"blob") if same_id => {}
+            _ => return Err(GitError::Fsck(format!("object {id} is not a blob"))),
+        }
+        Ok(())
+    })?;
+    if let Some(id) = expected.next() {
+        return Err(GitError::Fsck(format!("no answer for object {id}")));
+    }
+    Ok(AbsentSet::from_unsorted(missing))
+}
+
+fn peel_to_commit(git_dir: &Path, id: &ObjectId) -> Result<ObjectId, GitError> {
+    let mut commit = None;
+    let args = ["rev-parse", "--verify", &format!("{id}^{{commit}}")];
+    git_records(git_dir, &args, b"", b'\n', |record| {
+        commit = Some(parse_id(Some(record), "rev-parse")?);
+        Ok(())
+    })?;
+    commit.ok_or_else(|| unexpected("rev-parse"))
+}
+
+fn parse_id(field: Option<&[u8]>, command: &str) -> Result<ObjectId, GitError> {
+    field
+        .and_then(|hex| ObjectId::from_hex(hex).ok())
+        .ok_or_else(|| unexpected(command))
+}
+
+fn unexpected(command: &str) -> GitError {
+    GitError::Protocol(format!("unexpected output of git {command}"))
+}
+
+/// Runs `git` and gives each record of its output to `each`. The objects are
+/// those of the repository: no replacement and no fetch on demand. An error means
+/// that `each` can have seen a part of the output only.
+fn git_records(
+    git_dir: &Path,
+    args: &[&str],
+    input: &[u8],
+    separator: u8,
+    each: impl FnMut(&[u8]) -> Result<(), GitError>,
+) -> Result<(), GitError> {
+    let mut child = Command::new("git")
+        .current_dir(git_dir)
+        .env("GIT_DIR", git_dir)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (Some(mut stdin), Some(stdout), Some(mut stderr)) = pipes else {
+        return Err(std::io::Error::other("git pipes unavailable").into());
+    };
+
+    // A full pipe blocks `git`, so all three pipes move at the same time.
+    let (read, written, message) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let messages = scope.spawn(move || {
+            let mut text = Vec::new();
+            stderr.read_to_end(&mut text).map(|_| text)
+        });
+        let read = read_records(stdout, separator, each);
+        if read.is_err() {
+            // The other pipes end with the process.
+            let _ = child.kill();
+        }
+        (read, writer.join(), messages.join())
+    });
+    let status = child.wait()?;
+    let complete = read?;
+    let stopped = |_| GitError::Protocol("git pipe thread stopped".into());
+    let message = message.map_err(stopped)??;
+    if !status.success() {
+        return Err(GitError::Subprocess {
+            cmd: format!("git {}", args.join(" ")),
+            status: status.code(),
+            stderr: String::from_utf8_lossy(&message).into_owned(),
+        });
+    }
+    // After the exit code: a `git` that failed early also closes its input.
+    written.map_err(stopped)??;
+    if !complete {
+        return Err(unexpected(args.first().unwrap_or(&"")));
+    }
+    Ok(())
+}
+
+/// Returns whether the last record was complete.
+fn read_records(
+    output: impl Read,
+    separator: u8,
+    mut each: impl FnMut(&[u8]) -> Result<(), GitError>,
+) -> Result<bool, GitError> {
+    let mut output = BufReader::new(output);
+    let mut record = Vec::new();
+    loop {
+        record.clear();
+        if output.read_until(separator, &mut record)? == 0 {
+            return Ok(true);
+        }
+        let Some(content) = record.strip_suffix(&[separator]) else {
+            return Ok(false);
+        };
+        each(content)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(patterns: &[&str]) -> PathList {
+        let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+        PathList::parse(&patterns).unwrap()
+    }
+
+    fn refusal(patterns: &[String]) -> String {
+        match PathList::parse(patterns) {
+            Err(GitError::InvalidInput(text)) => text,
+            other => panic!("{patterns:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn patterns_match_whole_components() {
+        let cases: [(&str, &[&str], &[&str]); 9] = [
+            ("*.png", &["LOGO.PNG", "a/b/x.png"], &["x.png/readme"]),
+            ("docs/*", &["docs/a"], &["docs/a/b", "x/docs/a"]),
+            ("docs/**", &["docs/a", "docs/a/b"], &["docs", "x/docs/a"]),
+            (
+                "**/gen/*.rs",
+                &["gen/a.rs", "x/y/gen/a.rs", "gen/gen/a.rs"],
+                &["gen/x/a.rs"],
+            ),
+            ("docs", &["docs", "a/b/docs"], &["docs/a"]),
+            ("a/**/**/z", &["a/z", "a/b/c/z"], &["a/b", "z"]),
+            ("a/***/z", &["a/z", "a/b/c/z"], &["az"]),
+            ("\\!x", &["!x", "a/!x"], &["x"]),
+            (
+                "v[[:digit:]]/[]a-c!]",
+                &["v1/]", "v2/B", "v3/!"],
+                &["va/a", "v1/d"],
+            ),
+        ];
+        for (pattern, matching, other) in cases {
+            let list = list(&[pattern]);
+            for path in matching {
+                assert!(list.allows(path.as_bytes().as_bstr()), "{pattern}: {path}");
+            }
+            for path in other {
+                assert!(!list.allows(path.as_bytes().as_bstr()), "{pattern}: {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn last_match_wins_and_an_empty_list_allows_all() {
+        assert!(list(&[]).allows(b"a/b".as_bstr()));
+        let list = list(&["*.txt", "!docs/**", "docs/keep.txt"]);
+        assert!(list.allows(b"a.txt".as_bstr()));
+        assert!(!list.allows(b"docs/a.txt".as_bstr()));
+        assert!(list.allows(b"docs/keep.txt".as_bstr()));
+        assert!(!list.allows(b"a.rs".as_bstr()));
+        assert!(list.allows(b"dir\xff/\xfe.txt".as_bstr()));
+    }
+
+    #[test]
+    fn patterns_that_cannot_match_are_refused_by_position() {
+        let long = "x".repeat(257);
+        let runs = "*a".repeat(33);
+        for (pattern, reason) in [
+            ("", "empty"),
+            ("!", "empty"),
+            (long.as_str(), "longer than 256 bytes"),
+            ("secret\n", "control character"),
+            ("/secret", "a `/` at the start"),
+            ("secret/", "a `/` at the start"),
+            ("secret//x", "a `/` at the start"),
+            ("secret\\", "a `\\` at the end"),
+            ("secret\\/x", "a `\\` at the end"),
+            ("secret[a", "a `[` without `]`"),
+            ("secret[]", "a `[` without `]`"),
+            ("secret[a/b]", "a `[` without `]`"),
+            ("secret[[:alpha:]", "a `[` without `]`"),
+            ("secret[[:word:]]", "unknown class name"),
+            ("secret[[:alpha]]", "unknown class name"),
+            ("secret[a-[:alpha:][]", "a range that ends at a class"),
+            (runs.as_str(), "more than 32 runs"),
+        ] {
+            let text = refusal(&["*".to_owned(), pattern.to_owned()]);
+            assert!(text.starts_with("path pattern 2: "), "{pattern:?}: {text}");
+            assert!(text.contains(reason), "{pattern:?}: {text}");
+            assert!(!text.contains("secret"), "{pattern:?}: {text}");
+        }
+        assert!(refusal(&vec!["x".to_owned(); 1025]).starts_with("more than 1024"));
+        assert!(refusal(&["!x".to_owned(), "!y".to_owned()]).starts_with("every path pattern"));
+        let limits = vec![format!("!{}", "x".repeat(255)), "*a".repeat(32)];
+        assert!(PathList::parse(&limits).is_ok());
+    }
+
+    #[test]
+    fn many_any_dirs_do_not_multiply_the_work() {
+        let pattern = format!("{}/zz", ["**/a"; 30].join("/"));
+        let path = format!("{}b", "a/".repeat(200));
+        assert!(!list(&[&pattern]).allows(path.as_bytes().as_bstr()));
+        let path = format!("{}zz", "a/".repeat(200));
+        assert!(list(&[&pattern]).allows(path.as_bytes().as_bstr()));
+    }
+}
