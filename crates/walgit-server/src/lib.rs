@@ -31,6 +31,7 @@
 )]
 
 pub mod admin;
+pub mod audit_view;
 pub mod auth;
 pub mod bridge;
 pub mod cache;
@@ -131,6 +132,10 @@ impl AppState {
         let push_dir = guarded_push::push_dir(&cfg);
         if let Err(e) = clear_leftovers(&push_dir, PUSH_PREFIX).await {
             tracing::warn!(error = %e, dir = %push_dir.display(), "old push files stay");
+        }
+        let audit_dir = audit_view::audit_dir(&cfg);
+        if let Err(e) = clear_leftovers(&audit_dir, audit_view::AUDIT_PREFIX).await {
+            tracing::warn!(error = %e, dir = %audit_dir.display(), "old audit files stay");
         }
         let registry = walgit_wal::Registry::new(store.clone(), cfg.clone());
         let bridge = bridge::Bridge::new(&cfg, registry.clone());

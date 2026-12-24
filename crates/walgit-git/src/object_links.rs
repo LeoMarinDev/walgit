@@ -239,32 +239,6 @@ mod tests {
         Ok(checksum)
     }
 
-    #[test]
-    fn an_indexed_object_counts_one_time_over_all_packs() -> anyhow::Result<()> {
-        for format in [crate::ObjectFormat::Sha1, crate::ObjectFormat::Sha256] {
-            let root = tempfile::tempdir()?;
-            let repo = LocalRepo::init(root.path(), &crate::RepoId::new("o", "count")?, format)?;
-            let blob = |text: &str| git(&repo, &["hash-object", "-w", "--stdin"], text);
-            let (both, one, other) = (blob("both")?, blob("one")?, blob("other")?);
-            let absent = "1".repeat(format.kind().len_in_hex());
-            let packs = [
-                ObjectId::from_hex(pack_of(&repo, &[&both, &one])?.as_bytes())?,
-                ObjectId::from_hex(pack_of(&repo, &[&both, &other])?.as_bytes())?,
-            ];
-            let set = AbsentSet::from_unsorted(vec![
-                ObjectId::from_hex(both.as_bytes())?,
-                ObjectId::from_hex(one.as_bytes())?,
-                ObjectId::from_hex(absent.as_bytes())?,
-            ]);
-            assert_eq!(repo.count_indexed(&packs, &set)?, 2);
-            assert_eq!(repo.count_indexed(&packs[1..], &set)?, 1);
-            assert_eq!(repo.count_indexed(&packs, &AbsentSet::default())?, 0);
-            let unknown = [ObjectId::from_hex(absent.as_bytes())?];
-            assert!(repo.count_indexed(&unknown, &set).is_err());
-        }
-        Ok(())
-    }
-
     /// Pack one object alone and check its links.
     fn check_links_of(repo: &LocalRepo, id: &str, absent: &AbsentSet) -> anyhow::Result<()> {
         let pack = PackRef {

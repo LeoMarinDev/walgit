@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tracing::Instrument;
 
 use prost::Message;
@@ -19,6 +19,7 @@ use walgit_store::ObjectStoreExt;
 use walgit_wal::{AbsentRecord, RepoHandle};
 
 use crate::AppState;
+use crate::audit_view::AuditView;
 use crate::fsck_findings::Findings;
 
 /// Callback that receives human-readable progress lines.
@@ -207,13 +208,13 @@ pub(crate) fn audit_predates_record(
     fsck.repaired_seq == 0 && record.is_some_and(|r| r.seq > fsck.seq)
 }
 
-/// What the absent-blob record says about the audited copy.
+/// What the absent-blob record says about the live packs.
 #[derive(Default)]
 struct ContentCheck {
     permitted: Arc<AbsentSet>,
     /// Blobs that the content ranges need. The record cannot excuse them.
     required: AbsentSet,
-    /// The part of `required` that this copy does not have.
+    /// The part of `required` that no live pack has.
     lost: AbsentSet,
     /// Checks without an answer. Each one is a problem of the audit.
     failures: Vec<String>,
@@ -221,19 +222,14 @@ struct ContentCheck {
 }
 
 impl ContentCheck {
-    /// Blocking.
-    fn run(
-        local: &LocalRepo,
-        manifest: &Manifest,
-        record: &AbsentRecord,
-        stop: &StopSignal,
-    ) -> Result<Self, GitError> {
+    /// `repo` has only the live packs. Blocking.
+    fn run(repo: &LocalRepo, record: &AbsentRecord, stop: &StopSignal) -> Result<Self, GitError> {
         let mut check = Self {
             permitted: record.blobs.clone(),
             ..Self::default()
         };
         let paths = PathList::parse(&record.paths)?;
-        let refs = RefView::new(local.refs_arc()?);
+        let refs = RefView::new(repo.refs_arc()?);
         let id = |hex: &str| {
             gix_hash::ObjectId::from_hex(hex.as_bytes()).map_err(|e| GitError::Gix(Box::new(e)))
         };
@@ -243,7 +239,7 @@ impl ContentCheck {
                 continue;
             };
             let selected = id(&range.content_from)
-                .and_then(|from| select_contents(local.path(), &from, &id(&tip)?, &paths, stop));
+                .and_then(|from| select_contents(repo.path(), &from, &id(&tip)?, &paths, stop));
             match selected {
                 Ok(selection) => required.extend_from_slice(selection.required.as_slice()),
                 Err(e) => check.failures.push(format!(
@@ -253,50 +249,23 @@ impl ContentCheck {
             }
         }
         check.required = AbsentSet::from_unsorted(required);
-        match missing_contents(local.path(), &check.required, stop) {
+        match missing_contents(repo.path(), &check.required, stop) {
             Ok(lost) => check.lost = lost,
             Err(e) => check
                 .failures
                 .push(format!("cannot look up the required contents: {e}")),
         }
         // Not a problem: a returned blob that the record still names.
-        let packs = manifest.packs.iter().map(|p| id(&p.checksum));
-        let present = packs
-            .collect::<Result<Vec<_>, _>>()
-            .and_then(|packs| local.count_indexed(&packs, &record.blobs));
-        check.notes.push(match present {
-            Ok(n) => format!("{n} blob(s) of the absent-blob record are present in live packs"),
+        let absent = missing_contents(repo.path(), &record.blobs, stop);
+        check.notes.push(match absent {
+            Ok(absent) => format!(
+                "{} blob(s) of the absent-blob record are present in live packs",
+                record.blobs.len() - absent.len()
+            ),
             Err(e) => format!("cannot count the present blobs of the absent-blob record: {e}"),
         });
         Ok(check)
     }
-}
-
-/// The check of the content ranges, or `None` without a record. A push can change
-/// the record and the refs while `git fsck` runs, so this reads both again. `limit` is
-/// for the walks through all ranges.
-async fn check_contents(
-    handle: &RepoHandle,
-    limit: Duration,
-) -> Result<Option<ContentCheck>, String> {
-    if handle.manifest().absent_blobs.is_none() {
-        return Ok(None);
-    }
-    let guard = handle.sync().await.map_err(|e| format!("fsck: {e}"))?;
-    let manifest = guard.manifest();
-    let loaded = handle.load_absent(&manifest).await;
-    let Some(record) = loaded.map_err(|e| format!("fsck: {e}"))? else {
-        return Ok(None);
-    };
-    let local = handle.local().clone();
-    // `guard` keeps the packs until the work is done.
-    let deadline = Instant::now().checked_add(limit);
-    let work = stoppable(deadline, move |stop| {
-        ContentCheck::run(&local, &manifest, &record, stop)
-    });
-    let check = work.await;
-    drop(guard);
-    check.map(Some).map_err(|e| format!("fsck: {e}"))
 }
 
 fn flag(params: &HashMap<String, String>, key: &str) -> bool {
@@ -317,10 +286,17 @@ async fn run(
         "fsck" => {
             let connectivity = flag(params, "connectivity");
             let guard = handle.sync().await.map_err(|e| e.to_string())?;
-            let seq = handle.applied_seq();
             // Without a readable record nobody knows which blobs can be absent.
-            let record = handle.load_absent(&guard.manifest()).await;
-            let record = record.map_err(|e| format!("fsck: {e}"))?;
+            let (view, guard) = if guard.manifest().absent_blobs.is_some() {
+                let view = AuditView::create(&state.cfg, &handle, guard).await;
+                (Some(view.map_err(|e| format!("fsck: {e}"))?), None)
+            } else {
+                (None, Some(guard))
+            };
+            let (repo, seq, hide) = match &view {
+                Some(view) => (&view.repo, view.seq, view.record.blobs.clone()),
+                None => (handle.local(), handle.applied_seq(), Arc::default()),
+            };
             log(format!(
                 "local copy at seq {} (manifest head {}), running git fsck{}",
                 seq,
@@ -333,10 +309,8 @@ async fn run(
             ));
             let t0 = Instant::now();
             let mut lines = 0u64;
-            let hide = record.map_or_else(Arc::default, |r| r.blobs.clone());
             let mut findings = Findings::new(hide);
-            let report = handle
-                .local()
+            let report = repo
                 .fsck_streaming(connectivity, |l| {
                     lines += 1;
                     findings.push(l, log);
@@ -344,9 +318,25 @@ async fn run(
                 .await
                 .map_err(|e| e.to_string())?;
             drop(guard);
-            let checked = check_contents(&handle, state.cfg.content_fetch.timeout).await?;
-            let recorded = checked.is_some();
-            let check = checked.unwrap_or_default();
+            // The first record can come while `git fsck` reads the serving copy.
+            let view = if view.is_none() && handle.manifest().absent_blobs.is_some() {
+                let guard = handle.sync().await.map_err(|e| format!("fsck: {e}"))?;
+                let view = AuditView::create(&state.cfg, &handle, guard).await;
+                Some(view.map_err(|e| format!("fsck: {e}"))?)
+            } else {
+                view
+            };
+            let recorded = view.is_some();
+            let check = if let Some(view) = view {
+                // The limit is for the walks through all ranges.
+                let deadline = Instant::now().checked_add(state.cfg.content_fetch.timeout);
+                let work = stoppable(deadline, move |stop| {
+                    ContentCheck::run(&view.repo, &view.record, stop)
+                });
+                work.await.map_err(|e| format!("fsck: {e}"))?
+            } else {
+                ContentCheck::default()
+            };
             let mut verdict =
                 findings.finish(&report, &check.permitted, &check.required, &check.lost, log);
             verdict.problems += check.failures.len() as u64;

@@ -737,47 +737,343 @@ async fn the_audit_finds_a_required_blob_that_no_ref_reaches() {
     assert_eq!(found.problems, 1);
 }
 
-/// `git fsck` can run for hours. The record at its end decides, also if another
-/// instance published it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_record_that_lands_during_the_audit_counts() {
-    let src = source();
-    let server = start().await;
-    let old = [src.a1.as_str(), &src.a2, &src.old1];
-    let handle = store_with(&server, &src, "during", &old).await;
-    permit(&handle, MAIN, &src.c3, &old[..2], &[]).await;
+/// The flags of a complete audit and of the audit that the maintenance loop runs.
+const BOTH_MODES: [&[&str]; 2] = [&[], &["connectivity"]];
 
-    let link = FaultStore::new(server.store.clone(), "auditor", 1);
+/// Makes a pack with only `ids` in `dir`, and returns its checksum.
+fn pack_files(src: &Source, dir: &Path, ids: &[&str]) -> (String, PathBuf) {
+    let prefix = dir.join("pack");
+    let args = ["pack-objects", "-q", prefix.to_str().unwrap()];
+    let checksum = git(src.dir.path(), &args, &(ids.join("\n") + "\n"));
+    let pack = dir.join(format!("pack-{checksum}.pack"));
+    (checksum, pack)
+}
+
+/// Puts a pack with only `ids` into the serving copy, as a push that lost its publish.
+async fn leave_pack(handle: &RepoHandle, src: &Source, ids: &[&str]) {
+    let packs = tempfile::tempdir().unwrap();
+    let (checksum, pack) = pack_files(src, packs.path(), ids);
+    let idx = pack.with_extension("idx");
+    let installed = handle.local().install_pack(&pack, &idx, &[]);
+    step("install pack", installed).await.unwrap();
+    for id in ids {
+        assert!(handle.local().has_object(&oid(id)), "{id}");
+    }
+    let manifest = handle.manifest();
+    assert!(manifest.packs.iter().all(|p| p.checksum != checksum));
+}
+
+/// A second host with its own cache, and its link to the store of `server`.
+async fn second_host(server: &Server) -> (tempfile::TempDir, Arc<FaultStore>, Arc<AppState>) {
     let cache = tempfile::tempdir().unwrap();
     let mut cfg = (*server.state.cfg).clone();
     cfg.cache.dir = cache.path().to_owned();
-    let auditor = step("state", AppState::new(Arc::new(cfg), link.clone())).await;
-    let auditor = auditor.unwrap();
+    let link = FaultStore::new(server.store.clone(), "second", 1);
+    let state = step("state", AppState::new(Arc::new(cfg), link.clone())).await;
+    (cache, link, state.unwrap())
+}
 
-    // The start of the op opens the repository, so open it before the first gate.
-    let opened = auditor.registry.open(handle.id());
-    drop(step("open", opened).await.unwrap());
-
-    // Hold each read of the manifest until the one after `git fsck`.
-    let mut gate = link.gate_next("get", keys::MANIFEST);
-    let task = begin(&auditor, "during", "fsck", &[]).await;
-    loop {
-        step("read of the manifest", gate.entered()).await;
-        let log = task.record().log_tail;
-        if log.iter().any(|l| l.contains("running git fsck")) {
-            break;
-        }
-        let next = link.gate_next("get", keys::MANIFEST);
-        gate.release();
-        gate = next;
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pack_that_no_manifest_names_hides_no_lost_blob() {
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let omit = [&old[..], &[src.b3.as_str()]].concat();
+    let handle = store_with(&server, &src, "lost-blob", &omit).await;
+    permit(&handle, MAIN, &src.c3, &old, &[]).await;
+    leave_pack(&handle, &src, &[&src.b3]).await;
+    for flags in BOTH_MODES {
+        let (found, log) = audit(&server.state, &handle, flags).await;
+        assert_eq!(found.problems, 2, "{flags:?}: {log:#?}");
+        assert_eq!(found.missing, [src.b3.as_str()], "{flags:?}");
+        let line = format!("missing blob {}", src.b3);
+        assert!(log.iter().any(|l| l.contains(&line)), "{log:#?}");
     }
+}
+
+/// `git fsck` cannot see this blob, so only the lookup of the required contents finds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pack_that_no_manifest_names_hides_no_blob_without_a_ref() {
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "lost-range", &[&src.b3]).await;
+    permit(&handle, MAIN, &src.c3, &[&src.b3], &[]).await;
+    let txn = ref_update(MAIN, &src.c3, &src.c2);
+    let moved = handle.publish_push_synced(None, txn, HashMap::new());
+    step("move", moved).await.unwrap();
+    leave_pack(&handle, &src, &[&src.b3]).await;
+    for flags in BOTH_MODES {
+        let (found, log) = audit(&server.state, &handle, flags).await;
+        assert_eq!(found.problems, 1, "{flags:?}: {log:#?}");
+        assert_eq!(found.missing, [src.b3.as_str()], "{flags:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pack_that_no_manifest_names_hides_no_lost_commit_or_tree() {
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let mut problems = Vec::new();
+    // Without the tree, nobody can list the required blobs: one more problem.
+    for (name, lost) in [("lost-commit", &src.c2), ("lost-tree", &src.subtree)] {
+        let omit = [&old[..], &[lost.as_str()]].concat();
+        let handle = store_with(&server, &src, name, &omit).await;
+        permit(&handle, MAIN, &src.c3, &old, &[]).await;
+        leave_pack(&handle, &src, &[lost]).await;
+        for flags in BOTH_MODES {
+            let (found, _) = audit(&server.state, &handle, flags).await;
+            problems.push((found.problems, found.missing == [lost.as_str()]));
+        }
+    }
+    assert_eq!(problems, [(2, true), (2, true), (3, true), (3, true)]);
+}
+
+/// `git fsck` can run for hours. A record that lands before the report does not change it,
+/// also if the record permits the blob that the report names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_describes_one_state() {
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "one-state", &old).await;
+    permit(&handle, MAIN, &src.c3, &old[..2], &[]).await;
+    let (_cache, link, second) = second_host(&server).await;
+
+    let gate = link.gate_next("put", keys::FSCK);
+    let task = begin(&second, "one-state", "fsck", &[]).await;
+    step("write of the report", gate.entered()).await;
     permit(&handle, "refs/heads/next", &src.c3, &old, &[]).await;
     gate.release();
-
     let (value, log) = finish(&task).await;
-    assert_eq!(value.unwrap()["problems"], 0, "{log:#?}");
+    assert_eq!(value.unwrap()["problems"], 2, "{log:#?}");
     let found = step("read finding", ops::read_fsck(&handle)).await;
-    assert!(found.unwrap().unwrap().missing.is_empty(), "{log:#?}");
+    let found = found.unwrap().unwrap();
+    assert_eq!(found.missing, [src.old1.as_str()]);
+    let record = handle.manifest().absent_blobs.clone().unwrap();
+    assert!(found.seq < record.seq, "{} {}", found.seq, record.seq);
+
+    let (found, log) = audit(&second, &handle, &[]).await;
+    assert_eq!(found.problems, 0, "{log:#?}");
+    assert_eq!(found.seq, handle.manifest().head_seq);
+}
+
+/// A push on another host lands between the sync of the audit and its view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_gets_the_packs_of_a_newer_manifest() {
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "newer", &old).await;
+    permit(&handle, MAIN, &src.c3, &old, &[]).await;
+    let (_cache, link, second) = second_host(&server).await;
+    // The start of the op opens the repository, so open it before the first gate.
+    let copy = step("open", second.registry.open(handle.id())).await;
+    drop(step("sync", copy.unwrap().sync()).await.unwrap());
+
+    let first = link.gate_next("get", keys::MANIFEST);
+    let task = begin(&second, "newer", "fsck", &[]).await;
+    step("read of the sync", first.entered()).await;
+    let view = link.gate_next("get", keys::MANIFEST);
+    first.release();
+    step("read of the view", view.entered()).await;
+    publish_commit(&handle, &src, "refs/heads/next", &src.c4).await;
+    view.release();
+    let (value, log) = finish(&task).await;
+    let value = value.unwrap();
+    assert_eq!(value["problems"], 0, "{log:#?}");
+    assert_eq!(value["seq"], handle.manifest().head_seq);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_absent_derived_history_pack_is_no_problem() {
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "history", &old).await;
+    permit(&handle, MAIN, &src.c3, &old, &[]).await;
+    let base = handle.manifest().packs[0].checksum.clone();
+    let id = oid(&base);
+    let history = handle.local().write_history_pack(&id);
+    let history = step("write history pack", history).await.unwrap();
+    let pack = handle.local().pack_path(&history.checksum);
+    let idx = pack.with_extension("idx");
+    let added = handle.add_pack(&pack, &idx, 2, Some(base));
+    step("add history pack", added).await.unwrap();
+
+    let (_cache, link, second) = second_host(&server).await;
+    let gate = link.gate_next("get", &history.checksum.to_string());
+    let copy = step("open", second.registry.open(handle.id())).await;
+    let copy = copy.unwrap();
+    drop(step("sync", copy.sync()).await.unwrap());
+    step("download", gate.entered()).await;
+    for flags in BOTH_MODES {
+        let (found, log) = audit(&second, &handle, flags).await;
+        assert_eq!(found.problems, 0, "{flags:?}: {log:#?}");
+        let note = "0 blob(s) of the absent-blob record are present in live packs";
+        assert!(log.iter().any(|l| l == note), "{log:#?}");
+    }
+    assert!(!copy.local().pack_path(&history.checksum).exists());
+    gate.release();
+}
+
+/// `git fsck --connectivity-only` accepts an entry for a file that names a tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_required_entry_that_names_a_tree_is_a_problem() {
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "wrong-kind", &old).await;
+    let line = format!("100644 blob {}\tonly-here.txt\n", src.a3);
+    let named = git(src.dir.path(), &["mktree"], &line);
+    let packs = tempfile::tempdir().unwrap();
+    let raw = packs.path().join("tree");
+    let entry = [b"100644 a.txt\0".as_slice(), oid(&named).as_slice()].concat();
+    std::fs::write(&raw, entry).unwrap();
+    let args = ["hash-object", "-w", "-t", "tree", "--literally"];
+    let args = [&args[..], &[raw.to_str().unwrap()]].concat();
+    let tree = git(src.dir.path(), &args, "");
+    let tip = commit_tree(&src, &tree, Some(&src.c3));
+    let (_, pack) = pack_files(&src, packs.path(), &[&tip, &tree, &named]);
+    let idx = pack.with_extension("idx");
+    let added = handle.add_pack(&pack, &idx, 0, None);
+    step("add pack", added).await.unwrap();
+    permit(&handle, MAIN, &tip, &old, &[]).await;
+
+    for flags in BOTH_MODES {
+        let (value, log) = op(&server.state, "wrong-kind", "fsck", flags).await;
+        // No object is missing, so the problem is a failure of the task.
+        assert!(value.is_err(), "{flags:?}: {log:#?}");
+        let found = step("read finding", ops::read_fsck(&handle)).await;
+        let found = found.unwrap().unwrap();
+        assert!(found.missing.is_empty(), "{flags:?}: {log:#?}");
+        let more = flags.is_empty();
+        assert_eq!(found.problems > 1, more, "{flags:?}: {log:#?}");
+        let text = format!("object {named} is not a blob");
+        assert!(log.iter().any(|l| l.contains(&text)), "{log:#?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_finds_a_damaged_reverse_index_of_a_live_pack() {
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "damaged-rev", &old).await;
+    permit(&handle, MAIN, &src.c3, &old, &[]).await;
+    let pack = oid(&handle.manifest().packs[0].checksum);
+    let rev = handle.local().write_rev_index(&pack);
+    let rev = step("write reverse index", rev).await.unwrap();
+    let (found, log) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.problems, 0, "{log:#?}");
+
+    let mut bytes = std::fs::read(&rev).unwrap();
+    // The first entry comes after a header of 12 bytes.
+    bytes[12] ^= 1;
+    std::fs::remove_file(&rev).unwrap();
+    std::fs::write(&rev, bytes).unwrap();
+    for flags in BOTH_MODES {
+        let (value, log) = op(&server.state, "damaged-rev", "fsck", flags).await;
+        assert!(value.is_err(), "{flags:?}: {log:#?}");
+        let found = step("read finding", ops::read_fsck(&handle)).await;
+        assert!(found.unwrap().unwrap().problems > 0, "{flags:?}: {log:#?}");
+        assert!(log.iter().any(|l| l.contains("rev-index")), "{log:#?}");
+    }
+}
+
+/// The names in the parent of the private directories of the audits.
+fn audit_files(cfg: &Config) -> Vec<String> {
+    let entries = std::fs::read_dir(walgit_server::audit_view::audit_dir(cfg)).unwrap();
+    let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+    names.collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_deletes_the_audit_directories_of_a_crashed_process() {
+    let server = front_with(|cfg| {
+        let old = walgit_server::audit_view::audit_dir(cfg).join("audit-old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("pack"), "old").unwrap();
+    })
+    .await;
+    let cfg = &server.state.cfg;
+    assert_eq!(audit_files(cfg), [".lock"]);
+
+    // The end of an audit deletes its own directory.
+    let src = source();
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "crashed", &old).await;
+    permit(&handle, MAIN, &src.c3, &old, &[]).await;
+    let (found, log) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.problems, 0, "{log:#?}");
+    let deleted = wait_until("delete", || audit_files(cfg) == [".lock"]);
+    deleted.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_needs_few_requests_to_the_store() {
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "requests", &old).await;
+    permit(&handle, MAIN, &src.c3, &old, &[]).await;
+    let (_cache, link, second) = second_host(&server).await;
+    // The first audit downloads the packs and the record.
+    audit(&second, &handle, &[]).await;
+    let before = link.stats().ops.load(Ordering::Relaxed);
+    let (found, log) = audit(&second, &handle, &[]).await;
+    let used = link.stats().ops.load(Ordering::Relaxed) - before;
+    assert_eq!(found.problems, 0, "{log:#?}");
+    // The sync, the manifest of the view and the report.
+    assert_eq!(used, 3);
+}
+
+/// The first record of a repository applies to the audit that already runs, because
+/// `git fsck` then reports the permitted blobs. A later record applies to the next audit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_can_come_during_git_fsck_of_an_audit() {
+    let path = std::env::var("PATH").unwrap();
+    let tools = PathBuf::from(path.split(':').next().unwrap());
+    if !tools.join("holds-fsck").exists() {
+        let tools = tempfile::tempdir().unwrap();
+        let dir = tools.path().display();
+        std::fs::write(tools.path().join("holds-fsck"), "").unwrap();
+        // It ends also if the test fails before it writes `go`.
+        let text = format!(
+            "PATH=\"${{PATH#*:}}\"\nif [ \"$1\" = fsck ]; then\n  : > '{dir}/started'\n  n=0\n  \
+             while [ ! -e '{dir}/go' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\nfi\n\
+             exec git \"$@\""
+        );
+        script(&tools.path().join("git"), &text);
+        let test = "a_record_can_come_during_git_fsck_of_an_audit";
+        run_in_own_process(test, "PATH", &format!("{dir}:{path}"));
+        return;
+    }
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    for name in ["first", "later"] {
+        let handle = store_with(&server, &src, name, &old).await;
+        if name == "first" {
+            point(&handle, MAIN, &src.c3).await;
+        } else {
+            permit(&handle, MAIN, &src.c3, &old[..2], &[]).await;
+        }
+        let before = handle.manifest().head_seq;
+        let task = begin(&server.state, name, "fsck", &[]).await;
+        wait_until("git fsck", || tools.join("started").exists()).await;
+        permit(&handle, "refs/heads/next", &src.c3, &old, &[]).await;
+        std::fs::write(tools.join("go"), "").unwrap();
+        let (value, log) = finish(&task).await;
+        let value = value.unwrap();
+        // The blob `old1` has a line of `git fsck`, and the range of `c3` needs it.
+        let problems = if name == "first" { 0 } else { 2 };
+        assert_eq!(value["problems"], problems, "{name}: {log:#?}");
+        assert_eq!(value["seq"], before, "{name}");
+        for file in ["started", "go"] {
+            std::fs::remove_file(tools.join(file)).unwrap();
+        }
+    }
 }
 
 /// A server for the route. It can contact the servers of the tests.

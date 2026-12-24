@@ -36,16 +36,27 @@ objects a failure. Gauge `walgit_repo_missing_objects{repo}` is set from the rep
 audited, older than the interval, or a repair landed since (`repaired_seq > 0` → re-verify). Manual: `POST
 /{o}/{r}/api/ops/fsck` with `connectivity=1` (WAL page) writes the same report. the monorepo on the SSD host: ~10 min.
 
-With an absent-blob record (D50) the audit does four more things:
+With an absent-blob record (D50) the audit reads a private repository and not the serving copy (`audit_view.rs`). It is
+`cache.dir/.audit/audit-<random>`, with links to the live packs and with the refs of the same manifest. The serving copy
+can have more packs, for example the pack of a push that lost its publish. Such a pack is not in the manifest, so it
+must not hide a lost object. The end of the audit deletes the directory, and a start deletes the directories of a
+crashed process.
+- **Absent pack**: the audit leaves out a derived history pack that is not on the host. For another live pack it syncs
+  again, with 3 attempts in total. Then the task fails with `pack <checksum> is not on this host`, and `fsck.pb` stays as
+  it is, because an absent local file does not prove a loss.
+- **Not checked**: the commit-graph, the multi-pack index and the loose objects of the serving copy. The audit still
+  finds a damaged `.pack`, `.idx` or `.rev` of a live pack.
 - **Filter** (`fsck_findings.rs`): `git fsck` does not know the record, so the lines about a permitted blob are neither
   a problem nor in `missing`. The exit code is excused only for the bits that these lines explain.
 - **Content ranges**: it lists the blobs that each range needs (`content_rule::select_contents`) and looks up each one
-  in the copy. An absent one is a finding, also if the record names it or no ref reaches it. A range that cannot be
-  listed is a problem of its own.
+  in the live packs. An absent one is a finding, also if the record names it or no ref reaches it. An object that is not
+  a blob is a problem, and so is a range that cannot be listed.
 - **Count**: the task log has the number of permitted blobs that `git fsck` reported, and the number of blobs of the record that live
   packs have. The second number is not a problem.
-- **Order**: it reads the record before `git fsck`, and the record and the refs again after it, because a push can
-  change them. An unreadable record stops the audit, and `fsck.pb` stays as it is.
+- **One state**: the packs, the refs and the record come from one manifest, and `seq` of the report names it. A push
+  during the audit does not change the report. An unreadable record stops the audit, and `fsck.pb` stays as it is. If the
+  first record comes while `git fsck` reads the serving copy, the audit makes the private repository after it, for the
+  content ranges.
 
 If the repository has `upstream.git`, an audit with missing objects from before the current record (`seq` below the
 `seq` of the record) is due again at once, because its list can have blobs that are permitted now. With
