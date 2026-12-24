@@ -274,11 +274,12 @@ no_child() {
 	fail "processes stay: $left"
 }
 
-# No secret is in the text on stdin.
+# No secret is in the text on stdin. Line 2 of a key file is equal in all keys of this
+# type, and line 5 has the secret part.
 no_secret() {
 	local text; text=$(cat)
-	! grep -qF -f <(printf '%s\n' "$RULE_REMOTE_TOKEN" "$(printf 'reader:%s' "$RULE_REMOTE_TOKEN" | base64 -w0)" \
-		"$(in_service remote sed -n 2p /run/keys/user)") <<<"$text" || fail "$1: a secret in the text"
+	! grep -qF -f <(printf '%s\n' wrong-value "$RULE_REMOTE_TOKEN" "$(printf 'reader:%s' "$RULE_REMOTE_TOKEN" | base64 -w0)" \
+		"$(in_service remote awk 'FNR == 2 || FNR == 5' /run/keys/user /run/keys/wrong)") <<<"$text" || fail "$1: a secret in the text"
 }
 
 HTTP=http://remote:8080 TLS=https://remote:8443
@@ -417,6 +418,15 @@ refused() {
 	[[ $out = "$3"* ]] || fail "remote refs: $1: $out"
 	echo "ok   remote refs: $1: $out"
 }
+# The access log of the remote. It is up to 4 s late, so the line of a last request marks its end.
+access() {
+	in_service remote sh -c 'mark=/mark-$(cat /proc/sys/kernel/random/uuid)
+		wget -q -O /dev/null "http://127.0.0.1:8080$mark" 2>/dev/null
+		for i in $(seq 100); do
+			! grep -qF "$mark" /srv/log/access || exec grep -v "GET /mark-" /srv/log/access
+			sleep 0.1
+		done; exit 1' || fail "access log of the remote"
+}
 token() { python3 -c 'import json, sys; print(json.dumps(dict(kind="https_token", username="reader", token=sys.argv[1])))' "$1"; }
 key() { python3 -c 'import json, sys; print(json.dumps(dict(kind="ssh_key", private_key=sys.argv[1] + "\n", known_hosts=sys.argv[2] + "\n")))' "$1" "$2"; }
 
@@ -446,10 +456,10 @@ remote_refs() {
 	refused "only a public address, no route" https://public/git/plain.git "502 remote_failed"
 	refused "HTTP to another host" http://other:8080/git/plain.git "422 remote_refused"
 	refused "file URL" file:///srv/git/plain.git "422 remote_refused"
-	sleep 3; n=$(in_service remote grep -vc /moved/ /srv/log/access)
+	n=$(access | grep -vc /moved/)
 	refused "redirect" $HTTP/moved/plain.git "502 remote_failed"
-	sleep 3; check "remote refs: second host" "$(in_service remote grep -vc /moved/ /srv/log/access)" "$n"
-	in_service remote grep -q /moved/ /srv/log/access || fail "remote refs: no request for the redirect"
+	out=$(access); check "remote refs: second host" "$(grep -vc /moved/ <<<"$out")" "$n"
+	grep -q /moved/ <<<"$out" || fail "remote refs: no request for the redirect"
 
 	compose pause remote >/dev/null 2>&1
 	out=$(list $HTTP/git/plain.git 5)
@@ -459,6 +469,61 @@ remote_refs() {
 	compose logs --no-color walgit 2>&1 | no_secret "remote refs: log"
 	get /o/plain/api/tasks | no_secret "remote refs: tasks"
 	echo "ok   remote refs: no secret, no process, no file"
+}
+
+# accepted <token|key>: how many times the remote accepted this credential for contents or a connection.
+accepted() {
+	if [ "$1" = token ]; then
+		access | { grep -cE ' reader \[[^]]*\] "POST /private/plain\.git/git-upload-pack [^"]*" 200 ' || true; }
+	else
+		compose logs --no-color remote 2>&1 | grep -F 'Accepted publickey for git from ' |
+			grep -cF "$(in_service remote ssh-keygen -lf /run/keys/user.pub | cut -d' ' -f2)" || true
+	fi
+}
+
+# A fetch of contents with a token and with a key. The wrong credential comes first.
+credential_fetch() {
+	local n r url good wrong user other known before count now out log
+	user=$(in_service remote cat /run/keys/user); other=$(in_service remote cat /run/keys/wrong)
+	known="[remote]:2222 $(in_service remote cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"
+	for n in token key; do
+		r=o/with-$n
+		if [ $n = token ]; then
+			url=$TLS/private/plain.git; good=$(token "$RULE_REMOTE_TOKEN"); wrong=$(token wrong-value)
+		else
+			url=ssh://git@remote:2222/srv/git/plain.git; good=$(key "$user" "$known"); wrong=$(key "$other" "$known")
+		fi
+		create $r; before=$(digest $r); count=$(accepted $n)
+		# The complete stream, because each packet of it must be without a secret.
+		out=$(CRED=$wrong body $url refs/heads/main "${ID[c3]}" "" "${ID[c3]}" | call POST "/$r/api/content-fetch" --data-binary @-)
+		no_secret "fetch with a $n: refusal" <<<"$out"
+		check "fetch with a $n: wrong $n" "$(last_packet <<<"$out" | sed 's/^error //' | json '(d["status"], d["message"])')" \
+			"(502, 'remote_failed: authentication failed')"
+		check "fetch with a $n: manifest after the wrong $n" "$(digest $r)" "$before"
+		now=$(accepted $n); check "fetch with a $n: the remote refused the wrong $n" "$now" "$count"
+
+		out=$(CRED=$good body $url refs/heads/main "${ID[c3]}" "" "${ID[c3]}" | call POST "/$r/api/content-fetch" --data-binary @-)
+		no_secret "fetch with a $n: answer" <<<"$out"
+		check "fetch with a $n: result" "$(last_packet <<<"$out" | pick "$one")" "('updated', 3, 3)"
+		now=$(accepted $n); [ "$now" -gt "$count" ] || fail "fetch with a $n: the remote did not accept the $n"
+		echo "ok   fetch with a $n: the remote accepted the $n"
+		check "fetch with a $n: ref" "$(refs $r | tr '\t' ' ')" "${ID[c3]} HEAD"$'\n'"${ID[c3]} refs/heads/main"
+		check "fetch with a $n: file contents" "$(blobs $r)" "$(ids =a3 =b3 =x1)"
+		check "fetch with a $n: commits and trees" "$(in_cache $r | sed -n '/^blob/!s/.* //p' | sort | xargs)" \
+			"$(from_remote plain rev-list --objects --no-object-names --filter=blob:none "${ID[c3]}" | sort | xargs)"
+		check "fetch with a $n: bucket" "$(in_bucket $r)" "$(in_cache $r | cut -d' ' -f2 | sort -u)"
+		check "fetch with a $n: record" "$(absent $r)" "$(ids =a1 =a2 =old1)"
+		audit $r
+
+		out=$(get "/$r/api/tasks"); no_secret "fetch with a $n: tasks" <<<"$out"
+		check "fetch with a $n: task records" "$(sed '$d' <<<"$out" | json 'sorted(t["ok"] for t in d["recent"] if t["kind"] == "content-fetch")')" "[False, True]"
+	done
+	no_child; clean_cache
+	log=$(compose logs --no-color walgit 2>&1); no_secret "fetch with a credential: log" <<<"$log"
+	for r in o/with-token o/with-key; do
+		check "fetch with a credential: log of $r" "$(grep -F '"content fetch"' <<<"$log" | grep -cF "\"$r\"")" 2
+	done
+	echo "ok   fetch with a credential: no secret, no process, no file"
 }
 
 rewritten_ref() {
@@ -504,7 +569,7 @@ git_behavior() { compose exec -T client bash -s <"$HERE/git-behavior.sh"; }
 
 run_tests() {
 	fixture; git_behavior
-	first_fetch; maintenance; new_server; filtered_push; remote_refs; rewritten_ref
+	first_fetch; maintenance; new_server; filtered_push; remote_refs; credential_fetch; rewritten_ref
 	echo "ok   all tests"
 }
 
