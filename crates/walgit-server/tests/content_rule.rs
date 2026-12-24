@@ -976,7 +976,8 @@ async fn an_audit_finds_a_head_that_names_no_branch() {
         let found = found.unwrap().unwrap();
         assert!(found.problems > 0, "{flags:?}: {log:#?}");
         assert!(found.missing.is_empty(), "{flags:?}: {log:#?}");
-        let named = |l: &String| l.contains("badHeadTarget") && l.contains("refs/tags/v1");
+        // The text of this error depends on the version of Git.
+        let named = |l: &String| l.contains("HEAD") && l.contains("refs/tags/v1");
         assert!(log.iter().any(named), "{flags:?}: {log:#?}");
     }
 }
