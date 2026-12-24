@@ -12,6 +12,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::glob::wildmatch::Mode;
 use gix_hash::ObjectId;
 
+use crate::special_files::{self, SpecialFiles};
 use crate::stop::StopSignal;
 use crate::{AbsentSet, GitError};
 
@@ -232,6 +233,8 @@ fn check_set(set: &[u8]) -> Result<&[u8], &'static str> {
 pub struct Selection {
     pub required: AbsentSet,
     pub excluded: AbsentSet,
+    /// The special files of both sets.
+    pub special: SpecialFiles,
 }
 
 /// The blobs in the tree of `content_from` and in the trees of the commits that
@@ -252,9 +255,14 @@ pub fn select_contents(
 
     // Whether the blob has an allowed path.
     let mut contents: HashMap<ObjectId, bool> = HashMap::new();
-    let mut note = |id: ObjectId, path: &[u8]| {
+    let mut special = SpecialFiles::new();
+    let mut note = |mode: &[u8], id: ObjectId, path: &[u8]| {
         let allowed = contents.entry(id).or_insert(false);
         *allowed = *allowed || paths.allows(path.as_bstr());
+        // `git` does not read the content of a symlink.
+        if mode != b"120000" {
+            special_files::note(&mut special, id, path);
+        }
     };
 
     let start = content_from.to_string();
@@ -264,9 +272,10 @@ pub fn select_contents(
         let (entry, path) = record
             .split_once_str("\t")
             .ok_or_else(|| unexpected("ls-tree"))?;
-        let mut fields = entry.split(|b| *b == b' ').skip(1);
+        let mut fields = entry.split(|b| *b == b' ');
+        let mode = fields.next().unwrap_or_default();
         if fields.next() != Some(b"commit") {
-            note(parse_id(fields.next(), "ls-tree")?, path);
+            note(mode, parse_id(fields.next(), "ls-tree")?, path);
         }
         Ok(())
     })?;
@@ -286,12 +295,12 @@ pub fn select_contents(
         ];
         // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
         let mut path_follows = false;
-        let mut content = None;
+        let mut content: Option<(Vec<u8>, ObjectId)> = None;
         git_records(git_dir, &args, input.as_bytes(), 0, stop, |record| {
             path_follows = !path_follows;
             if !path_follows {
-                if let Some(id) = content.take() {
-                    note(id, record);
+                if let Some((mode, id)) = content.take() {
+                    note(&mode, id, record);
                 }
                 return Ok(());
             }
@@ -299,9 +308,10 @@ pub fn select_contents(
                 .strip_prefix(b":")
                 .ok_or_else(|| unexpected("diff-tree"))?;
             let mut fields = entry.split(|b| *b == b' ').skip(1);
+            let mode = fields.next().unwrap_or_default();
             // A deletion and a submodule have no content here.
-            if !matches!(fields.next(), Some(b"000000" | b"160000")) {
-                content = Some(parse_id(fields.nth(1), "diff-tree")?);
+            if !matches!(mode, b"000000" | b"160000") {
+                content = Some((mode.to_vec(), parse_id(fields.nth(1), "diff-tree")?));
             }
             Ok(())
         })?;
@@ -318,6 +328,7 @@ pub fn select_contents(
     Ok(Selection {
         required: set(required),
         excluded: set(excluded),
+        special,
     })
 }
 

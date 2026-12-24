@@ -18,6 +18,7 @@ use crate::content_fetch::{IndexPackOptions, index_pack_with_absent};
 use crate::content_rule::PathList;
 use crate::live_packs::{LivePack, empty_dir, link_live_packs};
 use crate::remote_access::{PrivateDir, base_command};
+use crate::special_files::{self, SpecialFiles};
 use crate::stop::{StopSignal, stoppable};
 use crate::{
     AbsentSet, GitError, IngestOptions, IngestedPack, Inner, LocalRepo, RefSnapshotData,
@@ -262,9 +263,22 @@ pub struct PushSelection {
     pub required: AbsentSet,
     /// Blobs with only excluded paths, also those that the client did not send.
     pub excluded: AbsentSet,
+    /// The special files of the new entries, also those that the client did not send.
+    pub special: SpecialFiles,
 }
 
 impl PushScratch {
+    /// Checks `files`, which `received` must have. `Some` is the refusal of `git`.
+    /// [`receive`](Self::receive) checks a special file only beside its tree.
+    pub async fn check_special(
+        self: &Arc<Self>,
+        received: &ReceivedPack,
+        files: &SpecialFiles,
+    ) -> Result<Option<GitError>, GitError> {
+        let dir = self.root.join("check.git");
+        special_files::check(&self.git, &dir, self, &received.view, files).await
+    }
+
     /// Walks the commits that `tips` add to the refs of the serving copy. An absent
     /// commit or tree is an error. An absent blob is not: the caller judges it. The walk
     /// is by path, so a few objects can need any time: it ends at `deadline`.
@@ -299,6 +313,7 @@ fn select(
         stop,
         visited: HashSet::new(),
         contents: HashMap::new(),
+        special: SpecialFiles::new(),
     };
     let mut buf = Vec::new();
     let mut commits = Vec::new();
@@ -347,6 +362,7 @@ fn select(
         keep,
         required: AbsentSet::from_unsorted(required),
         excluded: AbsentSet::from_unsorted(excluded),
+        special: walk.special,
     })
 }
 
@@ -379,6 +395,7 @@ struct Walk<'a> {
     visited: HashSet<ObjectId>,
     /// Each blob of a new entry, and whether one of its paths is allowed.
     contents: HashMap<ObjectId, bool>,
+    special: SpecialFiles,
 }
 
 struct TreeAt {
@@ -425,6 +442,9 @@ impl Walk<'_> {
                 path.extend_from_slice(entry.filename);
                 let id = entry.oid.to_owned();
                 if !entry.mode.is_tree() {
+                    if !entry.mode.is_link() {
+                        special_files::note(&mut self.special, id, &path);
+                    }
                     let allowed = self.contents.entry(id).or_insert(false);
                     *allowed = *allowed || self.paths.allows(path.as_ref());
                     continue;

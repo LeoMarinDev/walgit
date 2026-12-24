@@ -19,6 +19,7 @@ pub mod push_filter;
 pub mod receive;
 pub mod remote_access;
 pub mod repair;
+pub mod special_files;
 pub mod stop;
 pub mod upload_gix;
 pub use absent_set::{AbsentMode, AbsentSet};

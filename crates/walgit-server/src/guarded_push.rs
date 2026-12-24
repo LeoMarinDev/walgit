@@ -185,6 +185,12 @@ impl<'a> Push<'a> {
                 .select(&scratch, &received, &record, &txn, deadline)
                 .instrument(tracing::info_span!("receive.select"))
                 .await?;
+            if cfg.wal.fsck_objects {
+                let refusal = scratch.check_special(&received, &selected.special).await;
+                if let Some(e) = refusal.map_err(internal)? {
+                    return Err(Stop::Refused("unpack", format!("unpack failed: {e}")));
+                }
+            }
             let next = self.next_record(checksums, &record, &selected);
             let next = next.await?;
             let excluded = selected.excluded.len();
@@ -342,6 +348,7 @@ impl<'a> Push<'a> {
         let mut keep = selected.keep;
         let mut required = selected.required.as_slice().to_vec();
         let mut excluded = selected.excluded.as_slice().to_vec();
+        let mut special = selected.special;
 
         // A range needs the contents of all its commits, also of those that are not new.
         for u in txn.updates.iter().filter(|u| !u.new_oid.is_empty()) {
@@ -373,15 +380,18 @@ impl<'a> Push<'a> {
             keep.extend(sent.filter(|id| range.required.contains(id)));
             required.extend(range.required.as_slice());
             excluded.extend(range.excluded.as_slice());
+            special.extend(range.special);
         }
         keep.sort_unstable();
         keep.dedup();
+        special.retain(|(id, _)| keep.binary_search(id).is_ok());
         let required = AbsentSet::from_unsorted(required);
         excluded.retain(|id| !required.contains(id));
         Ok(PushSelection {
             keep,
             required,
             excluded: AbsentSet::from_unsorted(excluded),
+            special,
         })
     }
 

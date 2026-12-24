@@ -123,7 +123,8 @@ pub mod content_rule {  // which blobs a history must have. The functions block:
     pub fn parse(patterns: &[String]) -> Result<Self, GitError>;  // InvalidInput names the position only
     pub fn allows(&self, path: &BStr) -> bool;
   }
-  pub struct Selection { pub required: AbsentSet, pub excluded: AbsentSet }  // disjoint
+  /// `required` and `excluded` are disjoint. `special` has the special files of both.
+  pub struct Selection { pub required: AbsentSet, pub excluded: AbsentSet, pub special: SpecialFiles }
   /// Blobs in the tree of `content_from` and in the trees of `content_from..tip`. Reads no blob.
   /// The walk is by path, and a few objects can have more paths than any walk can read: only `stop` limits it.
   pub fn select_contents(git_dir: &Path, content_from: &ObjectId, tip: &ObjectId, paths: &PathList, stop: &StopSignal)
@@ -131,6 +132,9 @@ pub mod content_rule {  // which blobs a history must have. The functions block:
   /// The IDs that the repository and its alternates do not have. Never fetches.
   pub fn missing_contents(git_dir: &Path, ids: &AbsentSet, stop: &StopSignal) -> Result<AbsentSet, GitError>;
 }
+/// `index-pack` checks a `.gitmodules` or `.gitattributes` blob only beside its tree. This checks the blobs that
+/// arrive later.
+pub mod special_files { pub type SpecialFiles = BTreeSet<(ObjectId, BString)>; }  // a blob and its name in a tree
 pub mod stop {  // the end of blocking work. The drop of a future does not end its `spawn_blocking` closure
   pub struct StopSignal;  // never(); check(): GitError::TimeLimit after the deadline or the drop of the future
   /// Runs `work` on a blocking thread. `work` must examine its signal.
@@ -182,6 +186,9 @@ pub mod content_fetch {  // a history without contents, then the named contents.
     /// name stays out. None = nothing is new. The caller walks this repository before it publishes the pack.
     pub async fn join(self: &Arc<Self>, required: &AbsentSet, present: &[ObjectId], fsck: bool, watch)
         -> Result<(LocalRepo, Option<IngestedPack>), FetchError>;
+    /// Checks the `files` that `pack` has. `repo` and `pack` are the result of `join`. InvalidPack = a bad file.
+    pub async fn check_special(self: &Arc<Self>, repo: &LocalRepo, pack: &IngestedPack, files: SpecialFiles, watch)
+        -> Result<(), FetchError>;
   }
   pub struct IndexPackOptions { pub fsck: bool, pub thin: bool }
   /// `index-pack` in a private repository. An absent `.gitattributes` or `.gitmodules` blob is not a defect.
@@ -207,6 +214,9 @@ pub mod push_filter {  // a pushed pack without the contents that a path list ex
     /// The walk ends at `deadline` and when the caller drops the future.
     pub async fn select(self: &Arc<Self>, received: &ReceivedPack, tips: Vec<ObjectId>, paths: PathList,
         deadline: Option<Instant>) -> Result<PushSelection, GitError>;
+    /// Checks `files`, which `received` must have. Some = the refusal of `git`. Err = a defect on this side.
+    pub async fn check_special(self: &Arc<Self>, received: &ReceivedPack, files: &SpecialFiles)
+        -> Result<Option<GitError>, GitError>;
     /// A pack with exactly the objects of `keep`. Uses the files of `last` again if its list is equal.
     pub async fn filter(self: &Arc<Self>, received: &ReceivedPack, keep: Vec<ObjectId>, last: Option<FilteredPack>)
         -> Result<FilteredPack, GitError>;
@@ -214,8 +224,9 @@ pub mod push_filter {  // a pushed pack without the contents that a path list ex
     pub async fn install(self: &Arc<Self>, result: &FilteredPack) -> Result<Option<IngestedPack>, GitError>;
   }
   pub struct ReceivedPack { pub view: LocalRepo, pub received_bytes: u64, .. }  // sent(): without the bases of a thin pack
-  /// `excluded` also has blobs that the client did not send.
-  pub struct PushSelection { pub keep: Vec<ObjectId>, pub required: AbsentSet, pub excluded: AbsentSet }
+  /// `excluded` and `special` also have blobs that the client did not send.
+  pub struct PushSelection { pub keep: Vec<ObjectId>, pub required: AbsentSet, pub excluded: AbsentSet,
+                             pub special: SpecialFiles }
   pub struct FilteredPack { pub view: LocalRepo, .. }  // pack(): None = the push brings no object
   /// The IDs that the local indexes of the packs `live` have. An absent index is an error.
   pub async fn in_live_packs(repo: &LocalRepo, live: Vec<ObjectId>, ids: Vec<ObjectId>) -> Result<AbsentSet, GitError>;

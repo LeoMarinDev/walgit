@@ -5789,3 +5789,200 @@ fn an_audit_stops_its_walk_at_the_time_limit() {
     });
     walks.check_end(runtime, ended);
 }
+
+// ---------------------------------------------------------------------------
+// Special files that arrive after their tree
+// ---------------------------------------------------------------------------
+
+/// `git` refuses the name of this submodule. All tests write to one log, so each content
+/// has its own `note` and thus its own ID.
+fn bad_modules(note: &str) -> String {
+    format!("# {note}\n[submodule \"../../x\"]\n\tpath = x\n\turl = https://example.invalid/x\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_special_file_of_a_remote_is_refused() {
+    let src = source();
+    let dir = tempfile::tempdir().unwrap();
+    let url = bare_remote(&src, dir.path(), false);
+    let bare = dir.path().join("r.git");
+    let (ssh, _) = ssh_scripts(dir.path());
+    let logs = Logs::get();
+    let (modules, unchecked) = (bad_modules("late"), bad_modules("without the check"));
+    let twice = bad_modules("with a second name");
+    let good = "[submodule \"x\"]\n\tpath = x\n\turl = https://example.invalid/x\n";
+    let long = format!("*.txt {}\n", "a".repeat(3000));
+
+    let (all, no_modules) = (&["*"][..], &["*", "!.gitmodules"][..]);
+    let no_attributes = &["*", "!.gitattributes"][..];
+    let name_error = Some("gitmodulesName");
+    for (n, (files, first, second, fsck, error)) in [
+        (
+            &[(".gitmodules", &*modules)][..],
+            no_modules,
+            all,
+            true,
+            name_error,
+        ),
+        (
+            &[(".gitattributes", &*long)],
+            no_attributes,
+            all,
+            true,
+            Some("gitattributesLineLength"),
+        ),
+        // The list permits only the other name of the content.
+        (
+            &[(".gitmodules", &*twice), ("x.txt", &*twice)],
+            &["a.txt"],
+            no_modules,
+            true,
+            name_error,
+        ),
+        (&[(".gitmodules", good)], no_modules, all, true, None),
+        (
+            &[(".gitmodules", &*unchecked)],
+            no_modules,
+            all,
+            false,
+            None,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let files: Vec<_> = files
+            .iter()
+            .map(|(name, text)| (*name, Some(*text)))
+            .collect();
+        let tip = commit_files(&src, &src.c3, &files);
+        let file = blob(&src, &tip, files[0].0);
+        let spec = format!("{tip}:refs/heads/late-{n}");
+        git(
+            src.dir.path(),
+            &["push", "-q", bare.to_str().unwrap(), &spec],
+            "",
+        );
+        let (server, handle) = empty_front(|c| c.wal.fsck_objects = fsck).await;
+        let task = begin_fetch(&handle);
+        let reporter = task.reporter();
+        let go = |old: &str, paths: &[&str]| {
+            let mut req = direct_request(&url, &ssh, fetch_ref(MAIN, &tip, old, &tip));
+            req.paths = Some(paths.iter().map(ToString::to_string).collect());
+            let run = content_fetch::run(&server.state, &handle, req, &reporter);
+            step("run", Box::pin(run))
+        };
+        go("", first).await.unwrap();
+        assert!(!has(&objects(&handle), &file), "{n}");
+        let before = manifest_bytes(&handle).await;
+        let result = go(&tip, second).await;
+        assert_eq!(has(&objects(&handle), &file), error.is_none(), "{n}");
+        let Some(error) = error else {
+            result.unwrap();
+            continue;
+        };
+        let e = result.err().unwrap();
+        assert_eq!((e.code, e.status), ("remote_failed", 502), "{n}: {e}");
+        assert_eq!(manifest_bytes(&handle).await, before, "{n}");
+        let text = logs.text();
+        let cause = text
+            .lines()
+            .find(|l| l.contains(&format!("{file}: {error}")));
+        let event = "content fetch: the received objects are not valid";
+        assert!(cause.is_some_and(|l| l.contains(event)), "{n}: {cause:?}");
+    }
+}
+
+/// Pushes `command` with the content `bad`, which the record names. The tree that has the
+/// name of this content is live, and the pack does not have it.
+async fn push_late_file(src: &Source, bad: &str, command: (&str, &str, &str), pack: &[u8]) {
+    for fsck in [true, false] {
+        let server = front_with(|c| c.wal.fsck_objects = fsck).await;
+        let handle = store_with(&server, src, "r", &[bad]).await;
+        permit(&handle, MAIN, &src.c3, &[bad], &["**"]).await;
+        let before = manifest_bytes(&handle).await;
+        let report = send_push(&server.base_url, "r", push_body(&[command], pack)).await;
+        assert_eq!(has(&objects(&handle), bad), !fsck, "{report}");
+        if fsck {
+            let refused = format!("ng {} unpack failed: ", command.0);
+            let line = report.lines().find(|l| l.contains(&refused));
+            let error = format!("{bad}: gitmodulesName");
+            assert!(line.is_some_and(|l| l.contains(&error)), "{report}");
+            assert_eq!(manifest_bytes(&handle).await, before);
+        } else {
+            assert!(report.contains(&format!("ok {}", command.0)), "{report}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_with_a_late_special_file_is_refused() {
+    let mut src = source();
+    let text = bad_modules("push to a range");
+    src.c3 = commit_files(&src, &src.c3, &[(".gitmodules", Some(&text))]);
+    let bad = blob(&src, &src.c3, ".gitmodules");
+    let tree = tree_of(&src, &src.c3);
+    let tip = commit_tree(&src, &tree, Some(&src.c3));
+    let pack = pack_for(&src, &[], &format!("{tip}\n{bad}\n"));
+    Box::pin(push_late_file(&src, &bad, (MAIN, &src.c3, &tip), &pack)).await;
+}
+
+/// The new root tree names a live directory, and only this directory names the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_branch_with_a_late_special_file_is_refused() {
+    let mut src = source();
+    let text = bad_modules("push of a branch");
+    src.c3 = commit_files(&src, &src.c3, &[("dir/.gitmodules", Some(&text))]);
+    let bad = blob(&src, &src.c3, "dir/.gitmodules");
+    let live = blob(&src, &src.c3, "dir");
+    let entry = format!("040000 tree {live}\tmoved\n");
+    let root = git(src.dir.path(), &["mktree"], &entry);
+    let tip = commit_tree(&src, &root, None);
+    let pack = pack_for(&src, &[], &format!("{tip}\n{root}\n{bad}\n"));
+    Box::pin(push_late_file(&src, &bad, (NEXT, "", &tip), &pack)).await;
+}
+
+/// `git` does not read the content of a symlink. The range names the first link, and only
+/// the new entries of the branch name the second path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_symlink_with_the_name_of_a_special_file_is_stored() {
+    let mut src = source();
+    let long = format!("*.txt {}", "b".repeat(3000));
+    let link = git(src.dir.path(), &["hash-object", "-w", "--stdin"], &long);
+    let make = |entries: &str| git(src.dir.path(), &["mktree"], entries);
+    let entry = format!("120000 blob {link}\t.gitattributes\n");
+    let dir = make(&entry);
+    let tree = make(&format!("{entry}040000 tree {dir}\tdir\n"));
+    let root = make(&format!("040000 tree {dir}\tmoved\n"));
+    src.c3 = commit_tree(&src, &tree, Some(&src.c3));
+    let tip = commit_tree(&src, &tree, Some(&src.c3));
+    let branch = commit_tree(&src, &root, None);
+
+    let server = front_with(|c| c.wal.fsck_objects = true).await;
+    let handle = store_with(&server, &src, "r", &[&link]).await;
+    permit(&handle, MAIN, &src.c3, &[&link], &["**"]).await;
+    let sent = format!("{tip}\n{branch}\n{root}\n{link}\n");
+    let commands = [(MAIN, &*src.c3, &*tip), (NEXT, "", &*branch)];
+    let body = push_body(&commands, &pack_for(&src, &[], &sent));
+    let report = send_push(&server.base_url, "r", body).await;
+    for name in [MAIN, NEXT] {
+        assert!(report.contains(&format!("ok {name}\n")), "{report}");
+    }
+    assert!(has(&objects(&handle), &link));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_can_leave_out_an_excluded_special_file() {
+    let src = source();
+    let server = front_with(|c| c.wal.fsck_objects = true).await;
+    let handle = store_with(&server, &src, "r", &[]).await;
+    permit(&handle, MAIN, &src.c3, &[], &["**", "!.gitmodules"]).await;
+    let text = bad_modules("not sent");
+    let tip = commit_files(&src, &src.c3, &[(".gitmodules", Some(&text))]);
+    let file = blob(&src, &tip, ".gitmodules");
+    let pack = pack_without(&src, &tip, &src.c3, &[&file]);
+    let body = push_body(&[(MAIN, &src.c3, &tip)], &pack);
+    let report = send_push(&server.base_url, "r", body).await;
+    assert!(report.contains(&format!("ok {MAIN}\n")), "{report}");
+    assert_eq!(record(&handle).await.absent, [file]);
+}

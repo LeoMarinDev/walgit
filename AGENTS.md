@@ -534,6 +534,12 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   refuses a new fetch with 503 from the start of a drain, before it refuses a push, because a fetch can take
   longer than the grace of the drain.
 
+- **D53 (2026-12-24): A late special file gets the check of its tree.** `index-pack --fsck-objects` reads
+  `.gitmodules` and `.gitattributes` only if the same pack has a tree that names them. With an absent-blob record,
+  the blob can arrive later. The fetch and the filtered push then make one tree for each such blob in a private
+  repository and index these trees. The made trees are never in a repository that a walk reads, because they can
+  hide an absent tree.
+
 ## 5. Working rules
 
 - **No backwards compatibility (pre-1.0, banner at top):** change the shape and delete the old one in the same

@@ -28,6 +28,7 @@ use walgit_git::live_packs::live_packs;
 use walgit_git::remote_access::{
     Credential, Limit, OpenRemote, RemoteAccess, RemoteError, RemoteUrl, base_command,
 };
+use walgit_git::special_files::SpecialFiles;
 use walgit_git::stop::{StopSignal, stoppable};
 use walgit_git::{AbsentMode, AbsentSet, GitError, IngestedPack, ObjectId, RepoId};
 use walgit_proto::v1::{ContentRange, Manifest, RefTransaction, RefUpdate};
@@ -952,12 +953,12 @@ impl Fetch<'_> {
         let (dir, rule) = (self.scratch.fetch_dir(), list.clone());
         let deadline = Some(watch.deadline.into_std());
         let (required, missing) = stoppable(deadline, move |stop| {
-            let mut required = required_contents(&dir, &wanted, &rule, stop)?;
+            let (mut required, _) = required_contents(&dir, &wanted, &rule, stop)?;
             // The remote learns no private ID, so a range that stays asks only for the
             // contents of its last fetch. After a rewrite, this can be the old history.
             for [fetched, present] in others {
-                let fetched = required_contents(&dir, &[fetched], &rule, stop)?;
-                let present = required_contents(&dir, &[present], &rule, stop)?;
+                let (fetched, _) = required_contents(&dir, &[fetched], &rule, stop)?;
+                let (present, _) = required_contents(&dir, &[present], &rule, stop)?;
                 let both = fetched.as_slice().iter().filter(|id| present.contains(id));
                 let ids = both.chain(required.as_slice()).copied();
                 required = AbsentSet::from_unsorted(ids.collect());
@@ -985,15 +986,15 @@ impl Fetch<'_> {
         })?;
 
         let (dir, old) = (result.path().to_path_buf(), Arc::clone(&base.absent));
-        let blobs = stoppable(deadline, move |stop| {
+        let (blobs, special) = stoppable(deadline, move |stop| {
             let names = old.as_slice().iter().chain(collected.as_slice());
             let names = AbsentSet::from_unsorted(names.copied().collect());
             let blobs = missing_contents(&dir, &names, stop)?;
-            let required = required_contents(&dir, &checked, &list, stop)?;
+            let (required, special) = required_contents(&dir, &checked, &list, stop)?;
             let absent = required.as_slice().iter().filter(|id| blobs.contains(id));
             let absent: Vec<_> = absent.take(10).map(ToString::to_string).collect();
             if absent.is_empty() {
-                return Ok(blobs);
+                return Ok((blobs, special));
             }
             let text = absent.join(" ");
             Err(Stop::from(FetchFailure::new(
@@ -1003,6 +1004,10 @@ impl Fetch<'_> {
             )))
         })
         .await?;
+        if let Some(pack) = pack.as_ref().filter(|_| fsck) {
+            let checked = self.scratch.check_special(&result, pack, special, watch);
+            checked.await?;
+        }
         totals.absent_count = blobs.len();
         totals.bytes = pack.as_ref().map_or(0, |p| p.pack_size);
 
@@ -1137,18 +1142,21 @@ fn parse_id(hex: &str) -> Result<ObjectId, FetchFailure> {
     ObjectId::from_hex(hex.as_bytes()).map_err(|e| FetchFailure::internal(&e))
 }
 
+/// The required contents of all spans, and the special files of their trees.
 fn required_contents(
     git_dir: &std::path::Path,
     spans: &[Span],
     paths: &PathList,
     stop: &StopSignal,
-) -> Result<AbsentSet, GitError> {
+) -> Result<(AbsentSet, SpecialFiles), GitError> {
     let mut required = Vec::new();
+    let mut special = SpecialFiles::new();
     for (from, tip) in spans {
         let selection = select_contents(git_dir, from, tip, paths, stop)?;
         required.extend_from_slice(selection.required.as_slice());
+        special.extend(selection.special);
     }
-    Ok(AbsentSet::from_unsorted(required))
+    Ok((AbsentSet::from_unsorted(required), special))
 }
 
 #[cfg(test)]

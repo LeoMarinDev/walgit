@@ -18,6 +18,7 @@ use crate::live_packs::{LivePack, link_live_packs};
 use crate::remote_access::{
     Limit, PrivateDir, RemoteAccess, RemoteCommand, RemoteError, base_command,
 };
+use crate::special_files::{self, SpecialFiles};
 use crate::{AbsentSet, GitError, IngestedPack, LocalRepo, ObjectId, RepoId};
 
 /// Name prefix of the directories of [`Scratch`], for
@@ -168,7 +169,7 @@ impl Scratch {
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, GitError> + Send + 'static,
 ) -> Result<T, GitError> {
     tokio::task::spawn_blocking(work)
@@ -177,7 +178,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// Runs a local command to its end and returns its stdout.
-async fn output(command: Command, name: &str) -> Result<Vec<u8>, GitError> {
+pub(crate) async fn output(command: Command, name: &str) -> Result<Vec<u8>, GitError> {
     run(command, name, Stdio::null()).await
 }
 
@@ -187,7 +188,7 @@ async fn run(mut command: Command, name: &str, stdin: Stdio) -> Result<Vec<u8>, 
 }
 
 /// As [`output`], with `input` on stdin.
-async fn filter(
+pub(crate) async fn filter(
     mut command: Command,
     name: &str,
     input: Vec<u8>,
@@ -585,6 +586,32 @@ impl Scratch {
             Ok((repo, pack))
         };
         watched(&self.fetch_dir().join("objects"), watch, work).await
+    }
+
+    /// Checks the special files that `pack` has. `index-pack` checks such a file only
+    /// beside its tree, which can be in a live pack. `repo` and `pack` are the result of
+    /// [`join`](Self::join).
+    pub async fn check_special(
+        self: &Arc<Self>,
+        repo: &LocalRepo,
+        pack: &IngestedPack,
+        mut files: SpecialFiles,
+        watch: &Watch<'_>,
+    ) -> Result<(), FetchError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let dir = self.root.join("check.git");
+        let work = async {
+            let ids = self.pack_ids(&pack.pack_path).await?;
+            let ids: HashSet<ObjectId> = ids.into_iter().collect();
+            files.retain(|(id, _)| ids.contains(id));
+            match special_files::check(&self.git, &dir, self, repo, &files).await? {
+                Some(e) => Err(FetchError::InvalidPack(e)),
+                None => Ok(()),
+            }
+        };
+        watched(&dir, watch, work).await
     }
 
     /// Writes one pack with the received objects that no live pack has. Returns their
