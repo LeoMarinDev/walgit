@@ -86,7 +86,7 @@ impl LocalRepo {
   /// Returns the accepted blobs. With `Permit` the walk does not look for them, so they can be present.
   pub fn check_connectivity_with(&self, tips: &[gix_hash::ObjectId], stop_at_existing_refs: bool, mode: AbsentMode)
       -> Result<AbsentSet, GitError>;
-  /// On a blocking thread, with `tips: Vec<gix_hash::ObjectId>`.
+  /// On a blocking thread, with `tips: Vec<gix_hash::ObjectId>` and `deadline: Option<Instant>` (see `stop`).
   pub async fn check_connectivity_with_async(..) -> Result<AbsentSet, GitError>;
 
   // ---- protocol, server side
@@ -125,10 +125,17 @@ pub mod content_rule {  // which blobs a history must have. The functions block:
   }
   pub struct Selection { pub required: AbsentSet, pub excluded: AbsentSet }  // disjoint
   /// Blobs in the tree of `content_from` and in the trees of `content_from..tip`. Reads no blob.
-  pub fn select_contents(git_dir: &Path, content_from: &ObjectId, tip: &ObjectId, paths: &PathList)
+  /// The walk is by path, and a few objects can have more paths than any walk can read: only `stop` limits it.
+  pub fn select_contents(git_dir: &Path, content_from: &ObjectId, tip: &ObjectId, paths: &PathList, stop: &StopSignal)
       -> Result<Selection, GitError>;
   /// The IDs that the repository and its alternates do not have. Never fetches.
-  pub fn missing_contents(git_dir: &Path, ids: &AbsentSet) -> Result<AbsentSet, GitError>;
+  pub fn missing_contents(git_dir: &Path, ids: &AbsentSet, stop: &StopSignal) -> Result<AbsentSet, GitError>;
+}
+pub mod stop {  // the end of blocking work. The drop of a future does not end its `spawn_blocking` closure
+  pub struct StopSignal;  // never(); check(): GitError::TimeLimit after the deadline or the drop of the future
+  /// Runs `work` on a blocking thread. `work` must examine its signal.
+  pub async fn stoppable<T, E: From<GitError>>(deadline: Option<Instant>,
+      work: impl FnOnce(&StopSignal) -> Result<T, E>) -> Result<T, E>;
 }
 pub mod remote_access {  // the one way to contact a remote that a caller names (D51)
   pub enum Credential { None, HttpsToken{username,token}, SshKey{private_key,known_hosts} }  // Debug prints the kind
@@ -187,8 +194,9 @@ pub mod push_filter {  // a pushed pack without the contents that a path list ex
     /// Gives `received` the present refs of the serving copy, for a new attempt.
     pub async fn reopen(self: &Arc<Self>, received: &mut ReceivedPack) -> Result<(), GitError>;
     /// Walks what `tips` add to the refs. An absent commit or tree is an error, an absent blob is not.
-    pub async fn select(self: &Arc<Self>, received: &ReceivedPack, tips: Vec<ObjectId>, paths: PathList)
-        -> Result<PushSelection, GitError>;
+    /// The walk ends at `deadline` and when the caller drops the future.
+    pub async fn select(self: &Arc<Self>, received: &ReceivedPack, tips: Vec<ObjectId>, paths: PathList,
+        deadline: Option<Instant>) -> Result<PushSelection, GitError>;
     /// A pack with exactly the objects of `keep`. Uses the files of `last` again if its list is equal.
     pub async fn filter(self: &Arc<Self>, received: &ReceivedPack, keep: Vec<ObjectId>, last: Option<FilteredPack>)
         -> Result<FilteredPack, GitError>;
@@ -210,7 +218,7 @@ pub mod receive;  // parse receive-pack request: caps + commands ("old new refna
                   // `report_status(caps, unpack: Result, per_ref: &[(name, Result<(),String>)], out)` writer
                   // producing report-status(-v2), sideband-framed when requested.
 pub enum GitError { Io, Gix(Box<dyn Error+Send+Sync>), Pack, RefConflict{name,expected,actual}, MissingObject{oid},
-                    Fsck(String), Subprocess{cmd,status,stderr}, InvalidInput(String), Protocol(String) }
+                    Fsck(String), Subprocess{cmd,status,stderr}, InvalidInput(String), Protocol(String), TimeLimit }
 ```
 
 ## walgit-store::coord (owner: StoreCoord)

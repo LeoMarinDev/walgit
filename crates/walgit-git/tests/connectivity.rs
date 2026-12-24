@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use walgit_git::{
     AbsentMode, AbsentSet, GitError, IngestOptions, LocalRepo, ObjectFormat, RepoId, gix_hash,
@@ -261,7 +262,7 @@ async fn collect_returns_exactly_the_absent_blobs() {
 
     let (_root, repo) = h.store(&[]).await;
     let collected = repo
-        .check_connectivity_with_async(tip.to_vec(), false, AbsentMode::Collect)
+        .check_connectivity_with_async(tip.to_vec(), false, AbsentMode::Collect, None)
         .await
         .unwrap();
     assert_eq!(collected, expected);
@@ -305,4 +306,67 @@ async fn absent_blob_does_not_vouch_for_a_tree() {
             "{label}: {result:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_walk_ends_at_its_time_limit() {
+    let src = cm::SourceRepo::new();
+    let head = src.head();
+    let blob = src.rev("HEAD:file1.txt");
+    let empty = src.wide_tree(0, "");
+    let blobs = src.wide_tree(300_000, &format!("100644 blob {blob}"));
+    let blobs = cm::run_git(&src.dir, &["commit-tree", "-m", "wide", &blobs]);
+    let trees = src.wide_tree(300_000, &format!("040000 tree {empty}"));
+
+    // No limit can be shorter than the lookup of one tip.
+    let short = Duration::from_millis(10);
+    for (case, tip, limit) in [
+        ("one tip", blob.as_str(), Duration::ZERO),
+        ("commits", &src.many_commits(&head), short),
+        ("blobs of a commit", blobs.trim(), short),
+        ("subtrees of a tree", &trees, short),
+    ] {
+        let mut ids = vec![tip.to_owned()];
+        if case != "one tip" {
+            ids = src.reachable(tip);
+        }
+        let (_root, repo) = cm::store_of(ObjectFormat::Sha1, src.pack_ids(&ids)).await;
+        let deadline = Some(Instant::now() + limit);
+        let tips = vec![cm::oid(tip)];
+        let walk = repo.check_connectivity_with_async(tips, false, AbsentMode::Collect, deadline);
+        let result = walk.await;
+        assert!(
+            matches!(result, Err(GitError::TimeLimit)),
+            "{case}: {result:?}"
+        );
+    }
+}
+
+/// The refs hide the tip, so no commit remains that could see the limit after them.
+#[tokio::test]
+async fn the_walk_through_many_refs_ends_at_its_time_limit() {
+    let src = cm::SourceRepo::new();
+    let tip = src.many_commits(&src.head());
+    let ids = src.reachable(&tip);
+    let (_root, repo) = cm::store_of(ObjectFormat::Sha1, src.pack_ids(&ids)).await;
+    let commits = cm::run_git(&src.dir, &["rev-list", &tip]);
+    let updates = commits.lines().enumerate();
+    let updates = updates.map(|(n, id)| walgit_proto::v1::RefUpdate {
+        name: format!("refs/heads/n{n:06}"),
+        new_oid: id.to_owned(),
+        ..Default::default()
+    });
+    let txn = walgit_proto::v1::RefTransaction {
+        updates: updates.collect(),
+        ..Default::default()
+    };
+    repo.apply_ref_txn(&txn, false).unwrap();
+    let check = |deadline| {
+        let tips = vec![cm::oid(&tip)];
+        repo.check_connectivity_with_async(tips, true, AbsentMode::Collect, deadline)
+    };
+    assert!(check(None).await.unwrap().is_empty());
+    let deadline = Instant::now() + Duration::from_millis(10);
+    let result = check(Some(deadline)).await;
+    assert!(matches!(result, Err(GitError::TimeLimit)), "{result:?}");
 }

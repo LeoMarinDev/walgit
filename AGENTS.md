@@ -509,6 +509,9 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   one manifest CAS. An update carries the key it was calculated from: if the key moved, also inside one group
   commit, the request gets `AbsentConflict` and the caller calculates again. Each publish path removes from the
   record the blobs that its new pack brings. `import --direct` and `wal add-pack` refuse such a repository.
+  A walk by path has no limit in the size of its input: ten trees can have a billion paths. Each such walk gets a
+  `walgit_git::stop::StopSignal`, because the drop of a future does not end its `spawn_blocking` closure or the `git`
+  that the closure started.
 
 - **D51 (2026-12-23): One checked way to a remote that a caller names.** `remote_access` resolves the host one
   time, refuses it if one address is not public, and pins the checked addresses (`http.curloptResolve`, `HostName`

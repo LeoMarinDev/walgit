@@ -284,7 +284,10 @@ async fn selection_is_exact(format: &str) {
     let received = receive(&scratch, src.pack_ids(&ids)).await;
     assert_eq!(received.sent(), sorted(&sent));
     let tips = [&outer_tag, &root, &tip].map(|id| oid(id)).to_vec();
-    let selection = scratch.select(&received, tips, no_png()).await.unwrap();
+    let selection = scratch
+        .select(&received, tips, no_png(), None)
+        .await
+        .unwrap();
     assert_eq!(selection.required.as_slice(), sorted(&required));
     assert_eq!(selection.excluded.as_slice(), sorted(&excluded));
     assert_eq!(selection.keep, sorted(&kept));
@@ -321,7 +324,7 @@ async fn a_list_cannot_judge_a_blob_without_a_path() {
     let received = receive(&scratch, src.pack_ids(std::slice::from_ref(&tip))).await;
     for (paths, keep) in [(no_png(), vec![]), (PathList::default(), vec![&tip])] {
         let selection = scratch
-            .select(&received, vec![oid(&tip)], paths)
+            .select(&received, vec![oid(&tip)], paths, None)
             .await
             .unwrap();
         assert_eq!(selection.keep, sorted(&keep));
@@ -353,7 +356,9 @@ async fn a_tree_can_have_2048_levels_below_its_root() {
         let all: Vec<String> = all.lines().map(str::to_owned).collect();
         let scratch = store.scratch().await;
         let received = receive(&scratch, src.pack_ids(&all)).await;
-        let selection = scratch.select(&received, vec![oid(&tip)], no_png()).await;
+        let selection = scratch
+            .select(&received, vec![oid(&tip)], no_png(), None)
+            .await;
         match selection {
             Ok(selection) => {
                 assert!(permitted);
@@ -371,7 +376,7 @@ async fn filtered(
 ) -> (ReceivedPack, PushSelection, FilteredPack) {
     let received = receive(scratch, pack).await;
     let selection = scratch
-        .select(&received, vec![oid(tip)], no_png())
+        .select(&received, vec![oid(tip)], no_png(), None)
         .await
         .unwrap();
     let result = scratch
@@ -480,7 +485,9 @@ async fn an_absent_commit_or_tree_is_always_an_error() {
         ids.retain(|id| id != hole);
         let scratch = store.scratch().await;
         let received = receive(&scratch, src.pack_ids(&ids)).await;
-        let selection = scratch.select(&received, vec![oid(&tip)], no_png()).await;
+        let selection = scratch
+            .select(&received, vec![oid(&tip)], no_png(), None)
+            .await;
         let error = selection.err().unwrap().to_string();
         assert!(error.contains(hole.as_str()), "{error}");
         let record = Arc::new(AbsentSet::from_unsorted(vec![oid(hole)]));
@@ -507,7 +514,9 @@ async fn an_entry_for_a_tree_must_name_a_tree() {
     let scratch = store.scratch().await;
     let pack = src.pack_ids(&[tip.clone(), root, empty.clone()]);
     let received = scratch.receive(cursor(pack), options).await.unwrap();
-    let selection = scratch.select(&received, vec![oid(&tip)], no_png()).await;
+    let selection = scratch
+        .select(&received, vec![oid(&tip)], no_png(), None)
+        .await;
     let error = selection.err().unwrap().to_string();
     assert!(error.contains(&format!("{empty} is not a tree")), "{error}");
 }
@@ -869,4 +878,59 @@ async fn an_advertisement_can_have_more_capabilities() {
         expected[0] = format!("{} no-thin\n", expected[0].trim_end());
         assert_eq!(lines(&["no-thin"]), expected);
     }
+}
+
+/// The walk needs much more time than its limit, also on a fast host.
+async fn check_limit(store: &Store, pack: Vec<u8>, tip: &str, paths: PathList) {
+    let scratch = store.scratch().await;
+    let received = receive(&scratch, pack).await;
+    let deadline = std::time::Instant::now() + Duration::from_millis(20);
+    let selection = scratch
+        .select(&received, vec![oid(tip)], paths, Some(deadline))
+        .await;
+    assert!(
+        matches!(selection, Err(GitError::TimeLimit)),
+        "{:?}",
+        selection.map(|s| s.keep.len())
+    );
+}
+
+/// A blob has no walk, and a selection without a tip reads only the refs.
+#[tokio::test]
+async fn the_tips_and_the_refs_also_have_the_time_limit() {
+    let (src, base, with_ref) = small_store().await;
+    let tip = blob(&src, "a one\n");
+    let pack = src.pack(&[&base], &[], false);
+    let (cache, repo) = store_of(ObjectFormat::Sha1, pack).await;
+    let without_ref = Store { cache, repo };
+    for (store, tips) in [(&without_ref, vec![oid(&tip)]), (&with_ref, vec![])] {
+        let scratch = store.scratch().await;
+        let received = receive(&scratch, Vec::new()).await;
+        for (deadline, ended) in [(None, false), (Some(std::time::Instant::now()), true)] {
+            let selection = scratch
+                .select(&received, tips.clone(), no_png(), deadline)
+                .await;
+            assert_eq!(matches!(selection, Err(GitError::TimeLimit)), ended);
+            assert_eq!(selection.is_ok(), !ended);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_walk_through_many_commits_ends_at_its_time_limit() {
+    let (src, base, store) = small_store().await;
+    let tip = src.many_commits(&base);
+    let pack = src.pack(&[&tip], &[&base], false);
+    check_limit(&store, pack, &tip, no_png()).await;
+}
+
+#[tokio::test]
+async fn a_walk_through_one_large_tree_ends_at_its_time_limit() {
+    let (src, base, store) = small_store().await;
+    let file = blob(&src, "many names");
+    let root = src.wide_tree(20_000, &format!("100644 blob {file}"));
+    let tip = commit(&src, &root, &[&base]);
+    let pack = src.pack(&[&tip], &[&base], false);
+    let patterns: Vec<_> = (0..1000).map(|n| format!("no/{n}/*")).collect();
+    check_limit(&store, pack, &tip, PathList::parse(&patterns).unwrap()).await;
 }

@@ -4,9 +4,11 @@
 mod common;
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use common::{History, oid, run_git};
 use walgit_git::content_rule::{PathList, missing_contents, select_contents};
+use walgit_git::stop::{StopSignal, stoppable};
 use walgit_git::{AbsentSet, GitError};
 
 fn set(ids: &[&String]) -> AbsentSet {
@@ -24,7 +26,14 @@ fn git_dir(h: &History) -> PathBuf {
 
 /// The blobs that every path list must see between two revisions.
 fn all_contents(h: &History, from: &str, tip: &str) -> AbsentSet {
-    let selection = select_contents(&git_dir(h), &oid(from), &oid(tip), &list(&[])).unwrap();
+    let selection = select_contents(
+        &git_dir(h),
+        &oid(from),
+        &oid(tip),
+        &list(&[]),
+        &StopSignal::never(),
+    )
+    .unwrap();
     assert!(selection.excluded.is_empty());
     selection.required
 }
@@ -76,7 +85,14 @@ fn selection_covers_side_branches_and_old_tips() {
 
         let paths = list(&["*.txt", "!dir/**"]);
         for (from, tip) in [(&m, &tip), (&tip, &tip)] {
-            let selection = select_contents(&git_dir(&h), &oid(from), &oid(tip), &paths).unwrap();
+            let selection = select_contents(
+                &git_dir(&h),
+                &oid(from),
+                &oid(tip),
+                &paths,
+                &StopSignal::never(),
+            )
+            .unwrap();
             assert_eq!(
                 selection.required,
                 set(&[&h.a3, &h.b3, &side, &shared]),
@@ -138,14 +154,16 @@ async fn required_contents_find_a_real_hole() {
         ("blob", vec![h.b3.as_str()], set(&[&h.b3])),
     ] {
         let (_root, repo) = h.store(&without).await;
-        let selection = select_contents(repo.path(), &c3, &c3, &list(&[])).unwrap();
+        let selection =
+            select_contents(repo.path(), &c3, &c3, &list(&[]), &StopSignal::never()).unwrap();
         assert_eq!(selection.required, set(&[&h.a3, &h.b3, &h.x1]), "{case}");
-        let missing = missing_contents(repo.path(), &selection.required).unwrap();
+        let missing =
+            missing_contents(repo.path(), &selection.required, &StopSignal::never()).unwrap();
         assert_eq!(missing, expected, "{case}");
     }
 
     let (_root, repo) = h.store(&[&dir_tree]).await;
-    let result = select_contents(repo.path(), &c3, &c3, &list(&[]));
+    let result = select_contents(repo.path(), &c3, &c3, &list(&[]), &StopSignal::never());
     assert!(
         matches!(&result, Err(GitError::Subprocess { stderr, .. }) if stderr.contains(&dir_tree)),
         "{result:?}"
@@ -153,12 +171,12 @@ async fn required_contents_find_a_real_hole() {
 
     let (_root, repo) = h.store(&[]).await;
     let absent = oid(&h.a1);
-    let result = select_contents(repo.path(), &c3, &absent, &list(&[]));
+    let result = select_contents(repo.path(), &c3, &absent, &list(&[]), &StopSignal::never());
     assert!(
         matches!(&result, Err(GitError::Subprocess { cmd, .. }) if cmd.contains(&h.a1)),
         "{result:?}"
     );
-    let result = missing_contents(repo.path(), &set(&[&h.a3, &h.c3]));
+    let result = missing_contents(repo.path(), &set(&[&h.a3, &h.c3]), &StopSignal::never());
     assert!(
         matches!(&result, Err(GitError::Fsck(text)) if text.contains(&h.c3)),
         "{result:?}"
@@ -167,7 +185,10 @@ async fn required_contents_find_a_real_hole() {
     // More input and more output than a pipe holds.
     let many = (1..=20_000).map(|n| oid(&format!("{n:040x}"))).collect();
     let many = AbsentSet::from_unsorted(many);
-    assert_eq!(missing_contents(repo.path(), &many).unwrap(), many);
+    assert_eq!(
+        missing_contents(repo.path(), &many, &StopSignal::never()).unwrap(),
+        many
+    );
 }
 
 #[tokio::test]
@@ -178,7 +199,10 @@ async fn selection_ignores_replacements_and_promisors() {
     run_git(repo.path(), &["config", "remote.origin.url", source]);
     run_git(repo.path(), &["config", "remote.origin.promisor", "true"]);
     let absent = set(&[&h.a1]);
-    assert_eq!(missing_contents(repo.path(), &absent).unwrap(), absent);
+    assert_eq!(
+        missing_contents(repo.path(), &absent, &StopSignal::never()).unwrap(),
+        absent
+    );
     repo.refresh().unwrap();
     assert!(!repo.has_object(&oid(&h.a1)), "nothing fetched the blob");
 
@@ -188,4 +212,23 @@ async fn selection_ignores_replacements_and_promisors() {
         set(&[&h.a3, &h.b3, &h.x1]),
         "the replacement has other blobs"
     );
+}
+
+/// Each `git` ends here before the first look at the signal while it writes nothing.
+#[tokio::test]
+async fn a_short_walk_also_sees_its_time_limit() {
+    let h = History::new("sha1");
+    let (dir, c3) = (git_dir(&h), oid(&h.c3));
+    let selected = stoppable(Some(Instant::now()), move |stop| {
+        select_contents(&dir, &c3, &c3, &list(&[]), stop)
+    });
+    let selected = selected.await;
+    assert!(matches!(selected, Err(GitError::TimeLimit)), "{selected:?}");
+
+    let (dir, ids) = (git_dir(&h), set(&[&h.a1]));
+    let missing = stoppable(Some(Instant::now()), move |stop| {
+        missing_contents(&dir, &ids, stop)
+    });
+    let missing = missing.await;
+    assert!(matches!(missing, Err(GitError::TimeLimit)), "{missing:?}");
 }

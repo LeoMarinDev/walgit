@@ -15,6 +15,7 @@ use walgit_config::Config;
 use walgit_git::content_rule::{PathList, select_contents};
 use walgit_git::push_filter::{PushScratch, PushSelection, ReceivedPack, in_live_packs};
 use walgit_git::receive::ReceiveCaps;
+use walgit_git::stop::stoppable;
 use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, LocalRepo};
 use walgit_proto::v1::{Manifest, PackKind, RefTransaction};
 use walgit_store::util::backoff;
@@ -32,6 +33,8 @@ const MAX_ATTEMPTS: u32 = 10;
 const MAX_NAMED: usize = 20;
 
 pub(crate) const CHANGED: &str = "the repository changed during the push; push again";
+
+const WALK_LIMIT: &str = "the walk through the trees of the push reached the time limit";
 
 /// Parent of the private directories. No owner name can start with a dot.
 pub fn push_dir(cfg: &Config) -> PathBuf {
@@ -56,7 +59,10 @@ fn internal(e: GitError) -> Stop {
 }
 
 fn disconnected(e: GitError) -> Stop {
-    Stop::Refused("connectivity", format!("connectivity: {e}"))
+    match e {
+        GitError::TimeLimit => Stop::Refused("time_limit", WALK_LIMIT.into()),
+        e => Stop::Refused("connectivity", format!("connectivity: {e}")),
+    }
 }
 
 fn object_id(hex: &str) -> Result<ObjectId, Stop> {
@@ -131,6 +137,8 @@ impl Push<'_> {
             .await
             .map_err(|e| Stop::Refused("unpack", format!("unpack failed: {e}")))?;
 
+        // One limit for the walks of all attempts. A limit without an end is no limit.
+        let deadline = Instant::now().checked_add(cfg.content_fetch.timeout);
         let mut first = Some(guard);
         let mut last = None;
         for attempt in 1..=MAX_ATTEMPTS {
@@ -157,7 +165,7 @@ impl Push<'_> {
                 return Ok(build_report(self.caps, Ok(()), &per_ref).await);
             }
             let selected = self
-                .select(&scratch, &received, &record, &txn)
+                .select(&scratch, &received, &record, &txn, deadline)
                 .instrument(tracing::info_span!("receive.select"))
                 .await?;
             let next = self.next_record(&manifest, &record, &selected);
@@ -176,6 +184,7 @@ impl Push<'_> {
                     new_tips(&txn)?,
                     true,
                     AbsentMode::Permit(Arc::clone(&next.blobs)),
+                    deadline,
                 )
                 .instrument(tracing::info_span!("receive.connectivity"))
                 .await
@@ -274,9 +283,10 @@ impl Push<'_> {
         received: &ReceivedPack,
         record: &AbsentRecord,
         txn: &RefTransaction,
+        deadline: Option<Instant>,
     ) -> Result<PushSelection, Stop> {
         let paths = PathList::parse(&record.paths).map_err(internal)?;
-        let selected = scratch.select(received, new_tips(txn)?, paths.clone());
+        let selected = scratch.select(received, new_tips(txn)?, paths.clone(), deadline);
         let selected = selected.await.map_err(disconnected)?;
         let mut keep = selected.keep;
         let mut required = selected.required.as_slice().to_vec();
@@ -301,12 +311,11 @@ impl Push<'_> {
             let tip = object_id(&u.new_oid)?;
             let (directory, git_dir) = (Arc::clone(scratch), view.path().to_path_buf());
             let paths = paths.clone();
-            let range = tokio::task::spawn_blocking(move || {
+            let range = stoppable(deadline, move |stop| {
                 let _directory = directory;
-                select_contents(&git_dir, &from, &tip, &paths)
+                select_contents(&git_dir, &from, &tip, &paths, stop)
             })
             .await
-            .map_err(|e| ApiError::Internal(format!("select contents: {e}")))?
             .map_err(disconnected)?;
             // The new entries of the push do not have to name such a content.
             let sent = received.sent().iter();

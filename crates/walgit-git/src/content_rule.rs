@@ -5,12 +5,18 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::glob::wildmatch::Mode;
 use gix_hash::ObjectId;
 
+use crate::stop::StopSignal;
 use crate::{AbsentSet, GitError};
+
+/// Time between two looks at the stop signal while `git` writes nothing.
+const STOP_POLL: Duration = Duration::from_millis(50);
 
 const MAX_PATTERNS: usize = 1024;
 const MAX_PATTERN_BYTES: usize = 256;
@@ -230,16 +236,19 @@ pub struct Selection {
 
 /// The blobs in the tree of `content_from` and in the trees of the commits that
 /// `tip` has and `content_from` does not have. Reads commits and trees only, so
-/// the blobs can be absent. Blocks: call it on a blocking thread.
+/// the blobs can be absent. A tree can name one subtree many times, so a few objects can
+/// have more paths than any walk can read: only `stop` limits the time.
+/// Blocks: call it on a blocking thread.
 pub fn select_contents(
     git_dir: &Path,
     content_from: &ObjectId,
     tip: &ObjectId,
     paths: &PathList,
+    stop: &StopSignal,
 ) -> Result<Selection, GitError> {
-    let content_from = peel_to_commit(git_dir, content_from)?;
-    let tip = peel_to_commit(git_dir, tip)?;
-    let input = diff_input(git_dir, &content_from, &tip)?;
+    let content_from = peel_to_commit(git_dir, content_from, stop)?;
+    let tip = peel_to_commit(git_dir, tip, stop)?;
+    let input = diff_input(git_dir, &content_from, &tip, stop)?;
 
     // Whether the blob has an allowed path.
     let mut contents: HashMap<ObjectId, bool> = HashMap::new();
@@ -250,7 +259,7 @@ pub fn select_contents(
 
     let start = content_from.to_string();
     let args = ["ls-tree", "-r", "-z", "--full-tree", &start];
-    git_records(git_dir, &args, b"", 0, |record| {
+    git_records(git_dir, &args, b"", 0, stop, |record| {
         // `<mode> <type> <id>\t<path>`
         let (entry, path) = record
             .split_once_str("\t")
@@ -278,7 +287,7 @@ pub fn select_contents(
         // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
         let mut path_follows = false;
         let mut content = None;
-        git_records(git_dir, &args, input.as_bytes(), 0, |record| {
+        git_records(git_dir, &args, input.as_bytes(), 0, stop, |record| {
             path_follows = !path_follows;
             if !path_follows {
                 if let Some(id) = content.take() {
@@ -316,11 +325,16 @@ pub fn select_contents(
 /// line that compares with `content_from` where the parents do not lead to it. A
 /// side branch that forked earlier, or a tip that is not in the range, otherwise
 /// has paths that no comparison shows.
-fn diff_input(git_dir: &Path, content_from: &ObjectId, tip: &ObjectId) -> Result<String, GitError> {
+fn diff_input(
+    git_dir: &Path,
+    content_from: &ObjectId,
+    tip: &ObjectId,
+    stop: &StopSignal,
+) -> Result<String, GitError> {
     let mut range: Vec<(ObjectId, Vec<ObjectId>)> = Vec::new();
     let span = format!("{content_from}..{tip}");
     let args = ["rev-list", "--parents", &span];
-    git_records(git_dir, &args, b"", b'\n', |record| {
+    git_records(git_dir, &args, b"", b'\n', stop, |record| {
         let mut ids = record.split(|b| *b == b' ');
         let commit = parse_id(ids.next(), "rev-list")?;
         let parents = ids
@@ -347,7 +361,11 @@ fn diff_input(git_dir: &Path, content_from: &ObjectId, tip: &ObjectId) -> Result
 
 /// The IDs of `ids` that the repository and its alternates do not have. An object
 /// that is not a blob is an error. Blocks: call it on a blocking thread.
-pub fn missing_contents(git_dir: &Path, ids: &AbsentSet) -> Result<AbsentSet, GitError> {
+pub fn missing_contents(
+    git_dir: &Path,
+    ids: &AbsentSet,
+    stop: &StopSignal,
+) -> Result<AbsentSet, GitError> {
     if ids.is_empty() {
         return Ok(AbsentSet::default());
     }
@@ -356,7 +374,7 @@ pub fn missing_contents(git_dir: &Path, ids: &AbsentSet) -> Result<AbsentSet, Gi
     let mut expected = ids.as_slice().iter();
     let mut missing = Vec::new();
     let args = ["cat-file", "--batch-check", "--buffer"];
-    git_records(git_dir, &args, input.as_bytes(), b'\n', |record| {
+    git_records(git_dir, &args, input.as_bytes(), b'\n', stop, |record| {
         let id = expected
             .next()
             .ok_or_else(|| GitError::Fsck("more answers than objects".into()))?;
@@ -375,10 +393,10 @@ pub fn missing_contents(git_dir: &Path, ids: &AbsentSet) -> Result<AbsentSet, Gi
     Ok(AbsentSet::from_unsorted(missing))
 }
 
-fn peel_to_commit(git_dir: &Path, id: &ObjectId) -> Result<ObjectId, GitError> {
+fn peel_to_commit(git_dir: &Path, id: &ObjectId, stop: &StopSignal) -> Result<ObjectId, GitError> {
     let mut commit = None;
     let args = ["rev-parse", "--verify", &format!("{id}^{{commit}}")];
-    git_records(git_dir, &args, b"", b'\n', |record| {
+    git_records(git_dir, &args, b"", b'\n', stop, |record| {
         commit = Some(parse_id(Some(record), "rev-parse")?);
         Ok(())
     })?;
@@ -397,12 +415,14 @@ fn unexpected(command: &str) -> GitError {
 
 /// Runs `git` and gives each record of its output to `each`. The objects are
 /// those of the repository: no replacement and no fetch on demand. An error means
-/// that `each` can have seen a part of the output only.
+/// that `each` can have seen a part of the output only. `stop` ends `git` also while it
+/// writes nothing.
 fn git_records(
     git_dir: &Path,
     args: &[&str],
     input: &[u8],
     separator: u8,
+    stop: &StopSignal,
     each: impl FnMut(&[u8]) -> Result<(), GitError>,
 ) -> Result<(), GitError> {
     let mut child = Command::new("git")
@@ -421,22 +441,42 @@ fn git_records(
     };
 
     // A full pipe blocks `git`, so all three pipes move at the same time.
-    let (read, written, message) = std::thread::scope(|scope| {
+    let (read, written, message, ended) = std::thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(input));
         let messages = scope.spawn(move || {
             let mut text = Vec::new();
             stderr.read_to_end(&mut text).map(|_| text)
         });
-        let read = read_records(stdout, separator, each);
-        if read.is_err() {
-            // The other pipes end with the process.
+        let (failed, failure) = mpsc::channel::<()>();
+        let child = &mut child;
+        let watcher = scope.spawn(move || {
+            let result = loop {
+                match failure.recv_timeout(STOP_POLL) {
+                    Ok(()) => break Ok(()),
+                    Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                if let Err(e) = stop.check() {
+                    break Err(e);
+                }
+            };
+            // The pipes end with the process.
             let _ = child.kill();
+            result
+        });
+        let read = read_records(stdout, separator, stop, each);
+        if read.is_err() {
+            let _ = failed.send(());
         }
-        (read, writer.join(), messages.join())
+        let (written, message) = (writer.join(), messages.join());
+        // The end of the channel ends the watcher.
+        drop(failed);
+        (read, written, message, watcher.join())
     });
     let status = child.wait()?;
     let complete = read?;
     let stopped = |_| GitError::Protocol("git pipe thread stopped".into());
+    ended.map_err(stopped)??;
     let message = message.map_err(stopped)??;
     if !status.success() {
         return Err(GitError::Subprocess {
@@ -457,6 +497,7 @@ fn git_records(
 fn read_records(
     output: impl Read,
     separator: u8,
+    stop: &StopSignal,
     mut each: impl FnMut(&[u8]) -> Result<(), GitError>,
 ) -> Result<bool, GitError> {
     let mut output = BufReader::new(output);
@@ -469,6 +510,7 @@ fn read_records(
         let Some(content) = record.strip_suffix(&[separator]) else {
             return Ok(false);
         };
+        stop.check()?;
         each(content)?;
     }
 }

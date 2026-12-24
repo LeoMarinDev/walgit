@@ -13,7 +13,10 @@ what surfaced the hole). One exception: a blob that the absent-blob record of th
 be absent (D50 in `AGENTS.md`); a commit, a tree or a ref target never is. A push with a new tip to such a
 repository always gets the connectivity walk. It can leave out a blob only if the record names it or the path list
 excludes it, and the record then names it. An absent commit, tree or required blob refuses the push. The audit below
-uses the record, and a blob that the content ranges of the record need has no exception. What can break the closure:
+uses the record, and a blob that the content ranges of the record need has no exception. The walks of such a push and
+of such an audit have the time limit `content_fetch.timeout`, because a few trees that name one subtree many times have
+more paths than any walk can read. At the limit the push is refused, and the audit has a problem. What can break the
+closure:
 - **Import**: a pack set built from one ref selection and a ref snapshot taken from another. the monorepo: the 32 GB base
   = closure of `main` + tags at `45371258`; the snapshot also carried `refs/remotes/origin/main` 479 commits
   ahead. `import --direct` now refuses this: every published tip (and by default its full closure,

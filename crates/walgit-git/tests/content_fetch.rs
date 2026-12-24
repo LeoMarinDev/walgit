@@ -21,6 +21,7 @@ use walgit_git::content_fetch::{
 };
 use walgit_git::content_rule::missing_contents;
 use walgit_git::remote_access::{Credential, OpenRemote, RemoteAccess, RemoteUrl};
+use walgit_git::stop::StopSignal;
 use walgit_git::{
     AbsentMode, AbsentSet, GitError, IngestOptions, LocalRepo, ObjectFormat, ObjectId, RepoId,
     gix_hash,
@@ -452,7 +453,7 @@ async fn each_step_has_the_limits_of_the_caller() {
 }
 
 async fn walk(repo: &LocalRepo, tip: &str) -> Result<AbsentSet, GitError> {
-    repo.check_connectivity_with_async(vec![oid(tip)], true, AbsentMode::Collect)
+    repo.check_connectivity_with_async(vec![oid(tip)], true, AbsentMode::Collect, None)
         .await
 }
 
@@ -485,7 +486,7 @@ async fn the_walk_finds_each_absent_object() {
     assert!(pack.is_some());
     let absent = walk(&repo, &f.h.c3).await.unwrap();
     assert_eq!(absent, set(&[&f.h.a1, &f.h.a2, &f.h.old1, &f.h.b3]));
-    let missing = missing_contents(repo.path(), &ids).unwrap();
+    let missing = missing_contents(repo.path(), &ids, &StopSignal::never()).unwrap();
     assert_eq!(missing, set(&[&f.h.b3]));
 }
 

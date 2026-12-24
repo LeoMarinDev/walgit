@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gix_hash::ObjectId;
 use gix_object::bstr::BString;
@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use crate::content_fetch::{IndexPackOptions, index_pack_with_absent};
 use crate::content_rule::PathList;
 use crate::remote_access::{PrivateDir, base_command};
+use crate::stop::{StopSignal, stoppable};
 use crate::{
     AbsentSet, GitError, IngestOptions, IngestedPack, Inner, LocalRepo, RefSnapshotData,
     RefsCached, ge, idx_object_count, peel_tip, refs_key,
@@ -243,19 +244,21 @@ pub struct PushSelection {
 
 impl PushScratch {
     /// Walks the commits that `tips` add to the refs of the serving copy. An absent
-    /// commit or tree is an error. An absent blob is not: the caller judges it.
+    /// commit or tree is an error. An absent blob is not: the caller judges it. The walk
+    /// is by path, so a few objects can need any time: it ends at `deadline`.
     pub async fn select(
         self: &Arc<Self>,
         received: &ReceivedPack,
         tips: Vec<ObjectId>,
         paths: PathList,
+        deadline: Option<Instant>,
     ) -> Result<PushSelection, GitError> {
         let scratch = Arc::clone(self);
         let view = received.view.clone();
         let sent = Arc::clone(&received.sent);
-        blocking(move || {
+        stoppable(deadline, move |stop| {
             let _directory = scratch;
-            select(&view, &sent, &tips, &paths)
+            select(&view, &sent, &tips, &paths, stop)
         })
         .await
     }
@@ -266,10 +269,12 @@ fn select(
     sent: &[ObjectId],
     tips: &[ObjectId],
     paths: &PathList,
+    stop: &StopSignal,
 ) -> Result<PushSelection, GitError> {
     let mut walk = Walk {
         repo: view.gix(),
         paths,
+        stop,
         visited: HashSet::new(),
         contents: HashMap::new(),
     };
@@ -277,6 +282,7 @@ fn select(
     let mut commits = Vec::new();
     let mut blob_tips = HashSet::new();
     for tip in tips {
+        stop.check()?;
         match peel_tip(&walk.repo, *tip, &mut walk.visited, &mut buf)? {
             (Kind::Commit, id) => commits.push(id),
             (Kind::Tree, id) => walk.new_entries(id, Vec::new())?,
@@ -286,7 +292,7 @@ fn select(
         }
     }
     let refs = view.refs_arc()?;
-    let hidden = ref_commits(&walk.repo, &refs);
+    let hidden = ref_commits(&walk.repo, &refs, stop)?;
     let repo = walk.repo.clone();
     let new_commits = repo.rev_walk(commits).with_hidden(hidden).all();
     for commit in new_commits.map_err(ge)? {
@@ -323,11 +329,16 @@ fn select(
 }
 
 /// The commits of the refs. A ref without a readable commit hides nothing.
-fn ref_commits(repo: &gix::Repository, refs: &RefSnapshotData) -> Vec<ObjectId> {
+fn ref_commits(
+    repo: &gix::Repository,
+    refs: &RefSnapshotData,
+    stop: &StopSignal,
+) -> Result<Vec<ObjectId>, GitError> {
     let mut buf = Vec::new();
     let mut seen = HashSet::new();
     let mut commits = Vec::new();
     for r in &refs.refs {
+        stop.check()?;
         if let Ok(id) = ObjectId::from_hex(r.oid.as_bytes())
             && seen.insert(id)
             && let Ok((Kind::Commit, commit)) = peel_tip(repo, id, &mut HashSet::new(), &mut buf)
@@ -335,12 +346,13 @@ fn ref_commits(repo: &gix::Repository, refs: &RefSnapshotData) -> Vec<ObjectId> 
             commits.push(commit);
         }
     }
-    commits
+    Ok(commits)
 }
 
 struct Walk<'a> {
     repo: gix::Repository,
     paths: &'a PathList,
+    stop: &'a StopSignal,
     /// Tags, commits and trees.
     visited: HashSet<ObjectId>,
     /// Each blob of a new entry, and whether one of its paths is allowed.
@@ -378,6 +390,7 @@ impl Walk<'_> {
                 }
             }
             for entry in TreeRefIter::from_bytes(&self.object(at.id, Kind::Tree)?, kind) {
+                self.stop.check()?;
                 let entry = entry.map_err(ge)?;
                 let before = old.get(entry.filename).map_or(&[][..], Vec::as_slice);
                 if entry.mode.is_commit() || before.iter().any(|(id, _)| *id == entry.oid) {
@@ -420,6 +433,7 @@ impl Walk<'_> {
     }
 
     fn object(&self, id: ObjectId, kind: Kind) -> Result<Vec<u8>, GitError> {
+        self.stop.check()?;
         let mut buf = Vec::new();
         let found = self.repo.objects.try_find(&id, &mut buf);
         let object = found

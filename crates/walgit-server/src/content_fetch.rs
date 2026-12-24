@@ -27,6 +27,7 @@ use walgit_git::content_rule::{PathList, missing_contents, select_contents};
 use walgit_git::remote_access::{
     Credential, Limit, OpenRemote, RemoteAccess, RemoteError, RemoteUrl, base_command,
 };
+use walgit_git::stop::{StopSignal, stoppable};
 use walgit_git::{AbsentMode, AbsentSet, GitError, IngestedPack, LocalRepo, ObjectId, RepoId};
 use walgit_proto::v1::{ContentRange, Manifest, PackKind, RefTransaction, RefUpdate};
 use walgit_store::util::backoff;
@@ -200,7 +201,11 @@ impl From<RemoteError> for Stop {
 
 impl From<GitError> for Stop {
     fn from(e: GitError) -> Self {
-        Stop::Failed(FetchFailure::internal(&e))
+        match e {
+            // The walk can see the deadline before `bounded` does.
+            GitError::TimeLimit => RemoteError::Limit(Limit::Time).into(),
+            e => Stop::Failed(FetchFailure::internal(&e)),
+        }
     }
 }
 
@@ -962,19 +967,20 @@ impl Fetch<'_> {
 
         self.reporter.notice("fetching contents");
         let (dir, rule) = (self.scratch.fetch_dir(), list.clone());
-        let (required, missing) = blocking(move || {
-            let mut required = required_contents(&dir, &wanted, &rule)?;
+        let deadline = Some(watch.deadline.into_std());
+        let (required, missing) = stoppable(deadline, move |stop| {
+            let mut required = required_contents(&dir, &wanted, &rule, stop)?;
             // The remote learns no private ID, so a range that stays asks only for the
             // contents of its last fetch. After a rewrite, this can be the old history.
             for [fetched, present] in others {
-                let fetched = required_contents(&dir, &[fetched], &rule)?;
-                let present = required_contents(&dir, &[present], &rule)?;
+                let fetched = required_contents(&dir, &[fetched], &rule, stop)?;
+                let present = required_contents(&dir, &[present], &rule, stop)?;
                 let both = fetched.as_slice().iter().filter(|id| present.contains(id));
                 let ids = both.chain(required.as_slice()).copied();
                 required = AbsentSet::from_unsorted(ids.collect());
             }
-            let missing = missing_contents(&dir, &required)?;
-            Ok((required, missing))
+            let missing = missing_contents(&dir, &required, stop)?;
+            Ok::<_, Stop>((required, missing))
         })
         .await?;
         self.scratch
@@ -988,22 +994,30 @@ impl Fetch<'_> {
             .scratch
             .join(&required, &base.refs, fsck, watch)
             .await?;
-        let walk = result.check_connectivity_with_async(tips, true, AbsentMode::Collect);
-        let collected = walk.await.map_err(|e| bad_objects(&e))?;
+        let mode = AbsentMode::Collect;
+        let walk = result.check_connectivity_with_async(tips, true, mode, deadline);
+        let collected = walk.await.map_err(|e| match e {
+            GitError::TimeLimit => Stop::from(e),
+            e => bad_objects(&e).into(),
+        })?;
 
         let (dir, old) = (result.path().to_path_buf(), Arc::clone(&base.absent));
-        let blobs = blocking(move || {
+        let blobs = stoppable(deadline, move |stop| {
             let names = old.as_slice().iter().chain(collected.as_slice());
             let names = AbsentSet::from_unsorted(names.copied().collect());
-            let blobs = missing_contents(&dir, &names)?;
-            let required = required_contents(&dir, &checked, &list)?;
+            let blobs = missing_contents(&dir, &names, stop)?;
+            let required = required_contents(&dir, &checked, &list, stop)?;
             let absent = required.as_slice().iter().filter(|id| blobs.contains(id));
             let absent: Vec<_> = absent.take(10).map(ToString::to_string).collect();
             if absent.is_empty() {
                 return Ok(blobs);
             }
             let text = absent.join(" ");
-            Err(FetchFailure::new("required_blob_absent", 502, text).into())
+            Err(Stop::from(FetchFailure::new(
+                "required_blob_absent",
+                502,
+                text,
+            )))
         })
         .await?;
         totals.absent_count = blobs.len();
@@ -1144,10 +1158,11 @@ fn required_contents(
     git_dir: &std::path::Path,
     spans: &[Span],
     paths: &PathList,
+    stop: &StopSignal,
 ) -> Result<AbsentSet, GitError> {
     let mut required = Vec::new();
     for (from, tip) in spans {
-        let selection = select_contents(git_dir, from, tip, paths)?;
+        let selection = select_contents(git_dir, from, tip, paths, stop)?;
         required.extend_from_slice(selection.required.as_slice());
     }
     Ok(AbsentSet::from_unsorted(required))
@@ -1158,6 +1173,18 @@ mod tests {
     use super::*;
     use walgit_git::ObjectFormat;
     use walgit_proto::v1::PackRef;
+
+    /// The walk can see the end of the time before the timer of the fetch does.
+    #[test]
+    fn the_time_limit_of_a_walk_is_the_limit_of_the_fetch() {
+        let answer = |e: GitError| match Stop::from(e) {
+            Stop::Failed(failure) => (failure.code, failure.status),
+            Stop::Drain | Stop::RecordChanged => ("", 0),
+        };
+        assert_eq!(answer(GitError::TimeLimit), ("limit_exceeded", 504));
+        let other = GitError::Protocol("defect".into());
+        assert_eq!(answer(other).1, 500);
+    }
 
     /// Only a history pack that repeats a live pack can be absent.
     #[test]

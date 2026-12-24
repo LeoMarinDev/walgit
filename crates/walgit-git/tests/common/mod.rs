@@ -109,6 +109,23 @@ impl SourceRepo {
         self.git_with_input(&["pack-objects", "--stdout"], &input)
     }
 
+    /// Many commits on top of `base`, all with its tree. Returns the last one.
+    pub fn many_commits(&self, base: &str) -> String {
+        let start = format!("reset refs/heads/many\nfrom {base}\n\n");
+        let commits = (0..20_000)
+            .map(|n| format!("commit refs/heads/many\ncommitter t <t@t> {n} +0000\ndata 0\n\n"));
+        let input: Vec<_> = std::iter::once(start).chain(commits).collect();
+        self.git_with_input(&["fast-import", "--quiet"], &input.concat());
+        self.rev("refs/heads/many")
+    }
+
+    /// A tree with `count` entries, all with this mode, type and ID.
+    pub fn wide_tree(&self, count: usize, entry: &str) -> String {
+        let lines: Vec<_> = (0..count).map(|n| format!("{entry}\tn{n:06}\n")).collect();
+        let tree = self.git_with_input(&["mktree"], &lines.concat());
+        String::from_utf8(tree).unwrap().trim().to_owned()
+    }
+
     /// Every object ID reachable from `rev`.
     pub fn reachable(&self, rev: &str) -> Vec<String> {
         run_git(&self.dir, &["rev-list", "--objects", rev])

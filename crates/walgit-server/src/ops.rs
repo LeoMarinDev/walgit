@@ -5,13 +5,14 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::Instrument;
 
 use prost::Message;
 use serde::Serialize;
 
 use walgit_git::content_rule::{PathList, missing_contents, select_contents};
+use walgit_git::stop::{StopSignal, stoppable};
 use walgit_git::{AbsentSet, GitError, LocalRepo, RefView, RepoId};
 use walgit_proto::v1::Manifest;
 use walgit_store::ObjectStoreExt;
@@ -225,6 +226,7 @@ impl ContentCheck {
         local: &LocalRepo,
         manifest: &Manifest,
         record: &AbsentRecord,
+        stop: &StopSignal,
     ) -> Result<Self, GitError> {
         let mut check = Self {
             permitted: record.blobs.clone(),
@@ -241,7 +243,7 @@ impl ContentCheck {
                 continue;
             };
             let selected = id(&range.content_from)
-                .and_then(|from| select_contents(local.path(), &from, &id(&tip)?, &paths));
+                .and_then(|from| select_contents(local.path(), &from, &id(&tip)?, &paths, stop));
             match selected {
                 Ok(selection) => required.extend_from_slice(selection.required.as_slice()),
                 Err(e) => check.failures.push(format!(
@@ -251,7 +253,7 @@ impl ContentCheck {
             }
         }
         check.required = AbsentSet::from_unsorted(required);
-        match missing_contents(local.path(), &check.required) {
+        match missing_contents(local.path(), &check.required, stop) {
             Ok(lost) => check.lost = lost,
             Err(e) => check
                 .failures
@@ -271,8 +273,12 @@ impl ContentCheck {
 }
 
 /// The check of the content ranges, or `None` without a record. A push can change
-/// the record and the refs while `git fsck` runs, so this reads both again.
-async fn check_contents(handle: &RepoHandle) -> Result<Option<ContentCheck>, String> {
+/// the record and the refs while `git fsck` runs, so this reads both again. `limit` is
+/// for the walks through all ranges.
+async fn check_contents(
+    handle: &RepoHandle,
+    limit: Duration,
+) -> Result<Option<ContentCheck>, String> {
     if handle.manifest().absent_blobs.is_none() {
         return Ok(None);
     }
@@ -284,10 +290,12 @@ async fn check_contents(handle: &RepoHandle) -> Result<Option<ContentCheck>, Str
     };
     let local = handle.local().clone();
     // `guard` keeps the packs until the work is done.
-    let work =
-        tokio::task::spawn_blocking(move || ContentCheck::run(&local, &manifest, &record)).await;
+    let deadline = Instant::now().checked_add(limit);
+    let work = stoppable(deadline, move |stop| {
+        ContentCheck::run(&local, &manifest, &record, stop)
+    });
+    let check = work.await;
     drop(guard);
-    let check = work.map_err(|e| format!("fsck: {e}"))?;
     check.map(Some).map_err(|e| format!("fsck: {e}"))
 }
 
@@ -336,7 +344,7 @@ async fn run(
                 .await
                 .map_err(|e| e.to_string())?;
             drop(guard);
-            let checked = check_contents(&handle).await?;
+            let checked = check_contents(&handle, state.cfg.content_fetch.timeout).await?;
             let recorded = checked.is_some();
             let check = checked.unwrap_or_default();
             let mut verdict =

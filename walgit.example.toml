@@ -226,4 +226,6 @@ private_hosts = []                # hosts that can have a private address or use
                                   # exact names in lowercase, no port, no pattern; every other host must be public
 max_bytes = "2GiB"                # upper limit for the received files of one content fetch; a request can only decrease it.
                                   # Plan disk space for 2 times this value for each of 4 fetches at the same time
-timeout = "30m"                   # upper limit for the time of one content fetch; a request can only decrease it
+timeout = "30m"                   # upper limit for the time of one content fetch; a request can only decrease it.
+                                  # Also the limit for the walks through the trees of one push, and of one audit, in a
+                                  # repository with an absent-blob record: such a push is refused, such an audit has a problem

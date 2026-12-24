@@ -1769,6 +1769,8 @@ pub struct ContentFetchConfig {
     /// Upper limit for the received files of one content fetch. A request can only decrease it.
     pub max_bytes: ByteSize,
     /// Upper limit for the time of one content fetch. A request can only decrease it.
+    /// Also the limit for the walks through the trees of one push and of one audit in a
+    /// repository with an absent-blob record.
     #[serde(with = "humantime_serde")]
     pub timeout: Duration,
 }

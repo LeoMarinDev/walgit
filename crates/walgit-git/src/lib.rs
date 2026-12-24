@@ -18,6 +18,7 @@ pub mod push_filter;
 pub mod receive;
 pub mod remote_access;
 pub mod repair;
+pub mod stop;
 pub mod upload_gix;
 pub use absent_set::{AbsentMode, AbsentSet};
 pub use upload_gix::ObjectFaulter;
@@ -27,7 +28,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Instant;
 
+use crate::stop::{StopSignal, stoppable};
 pub use gix_hash::{self, ObjectId};
 use gix_object::{FindExt, FindHeader, Kind as ObjKind};
 use gix_traverse::tree::Visit as TreeVisit;
@@ -68,6 +71,9 @@ pub enum GitError {
     InvalidInput(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// A [`stop::StopSignal`] ended the work.
+    #[error("the walk reached its time limit")]
+    TimeLimit,
 }
 
 fn ge<E: std::error::Error + Send + Sync + 'static>(e: E) -> GitError {
@@ -1629,6 +1635,16 @@ impl LocalRepo {
         stop_at_existing_refs: bool,
         mode: AbsentMode,
     ) -> Result<AbsentSet, GitError> {
+        self.connectivity(tips, stop_at_existing_refs, mode, &StopSignal::never())
+    }
+
+    fn connectivity(
+        &self,
+        tips: &[gix_hash::ObjectId],
+        stop_at_existing_refs: bool,
+        mode: AbsentMode,
+        stop: &StopSignal,
+    ) -> Result<AbsentSet, GitError> {
         let span = tracing::info_span!(
             "git.check_connectivity",
             repo = %self.inner.id,
@@ -1674,6 +1690,7 @@ impl LocalRepo {
         // check blobs directly; only commits seed the rev-walk.
         let mut commit_tips = Vec::with_capacity(unique_tips.len());
         for t in &unique_tips {
+            stop.check()?;
             match peel_tip(&repo, *t, &mut seen, &mut buf)? {
                 (gix_object::Kind::Commit, id) => commit_tips.push(id),
                 (gix_object::Kind::Tree, id) => {
@@ -1687,6 +1704,7 @@ impl LocalRepo {
                             repo: &repo,
                             absent: &mut absent,
                             missing: None,
+                            stop,
                         };
                         if let Err(e) = gix_traverse::tree::breadthfirst(
                             tree_iter,
@@ -1694,6 +1712,7 @@ impl LocalRepo {
                             &repo.objects,
                             &mut visitor,
                         ) {
+                            stop.check()?;
                             return Err(match visitor.missing {
                                 Some(oid) => GitError::MissingObject {
                                     oid: oid.to_hex().to_string(),
@@ -1716,6 +1735,7 @@ impl LocalRepo {
             let mut seen_hidden = HashSet::with_capacity(snap.refs.len());
             let mut out = Vec::with_capacity(snap.refs.len());
             for r in &snap.refs {
+                stop.check()?;
                 // Prefer the pre-peeled oid for tags; otherwise peel cheaply via the odb.
                 let candidate = if r.peeled.is_empty() {
                     r.oid.as_str()
@@ -1754,6 +1774,7 @@ impl LocalRepo {
             .map_err(|e| GitError::Gix(Box::new(e)))?;
 
         for item in walk {
+            stop.check()?;
             let info = item.map_err(|e| GitError::Gix(Box::new(e)))?;
             let cid = info.id;
             if !seen.insert(cid) {
@@ -1785,6 +1806,7 @@ impl LocalRepo {
                     repo: &repo,
                     absent: &mut absent,
                     missing: None,
+                    stop,
                 };
                 if let Err(e) = gix_traverse::tree::breadthfirst(
                     tree_iter,
@@ -1792,6 +1814,7 @@ impl LocalRepo {
                     &repo.objects,
                     &mut visitor,
                 ) {
+                    stop.check()?;
                     return Err(match visitor.missing {
                         Some(oid) => GitError::MissingObject {
                             oid: oid.to_hex().to_string(),
@@ -1819,19 +1842,20 @@ impl LocalRepo {
             .map_err(|e| GitError::Protocol(format!("connectivity task: {e}")))?
     }
 
-    /// [`Self::check_connectivity_with`] on a blocking thread.
+    /// [`Self::check_connectivity_with`] on a blocking thread. The walk ends at
+    /// `deadline` and when the caller drops the future.
     pub async fn check_connectivity_with_async(
         &self,
         tips: Vec<gix_hash::ObjectId>,
         stop_at_existing_refs: bool,
         mode: AbsentMode,
+        deadline: Option<Instant>,
     ) -> Result<AbsentSet, GitError> {
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            this.check_connectivity_with(&tips, stop_at_existing_refs, mode)
+        stoppable(deadline, move |stop| {
+            this.connectivity(&tips, stop_at_existing_refs, mode, stop)
         })
         .await
-        .map_err(|e| GitError::Protocol(format!("connectivity task: {e}")))?
     }
 
     // ---- protocol, server side ----
@@ -3346,6 +3370,7 @@ struct ConnectivityVisitor<'a> {
     absent: &'a mut AbsentBlobs,
     /// First object found missing (reported as `MissingObject`).
     missing: Option<gix_hash::ObjectId>,
+    stop: &'a StopSignal,
 }
 
 impl TreeVisit for ConnectivityVisitor<'_> {
@@ -3359,6 +3384,9 @@ impl TreeVisit for ConnectivityVisitor<'_> {
         &mut self,
         entry: &gix_object::tree::EntryRef<'_>,
     ) -> gix_traverse::tree::visit::Action {
+        if self.stop.check().is_err() {
+            return std::ops::ControlFlow::Break(());
+        }
         // Already verified (shared subtree): do not descend again. On a
         // monorepo this is the difference between "changed paths" and "4M files".
         if !self.seen.insert(entry.oid.to_owned()) {
@@ -3375,6 +3403,9 @@ impl TreeVisit for ConnectivityVisitor<'_> {
         &mut self,
         entry: &gix_object::tree::EntryRef<'_>,
     ) -> gix_traverse::tree::visit::Action {
+        if self.stop.check().is_err() {
+            return std::ops::ControlFlow::Break(());
+        }
         // Submodule entries (gitlinks) point at commits of *another* repository;
         // they are never expected to exist here (git/git: sha1collisiondetection).
         if entry.mode.is_commit() {

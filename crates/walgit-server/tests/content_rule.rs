@@ -26,6 +26,7 @@ use tokio::io::AsyncReadExt;
 use walgit_config::{AuthMode, Config, StaticToken};
 use walgit_git::content_rule::{PathList, missing_contents, select_contents};
 use walgit_git::remote_access::{Credential, RemoteUrl};
+use walgit_git::stop::stoppable;
 use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, RepoId};
 use walgit_proto::keys;
 use walgit_proto::v1::{ContentRange, FsckReport, RefTransaction, RefUpdate};
@@ -398,13 +399,13 @@ async fn check_required(handle: &RepoHandle, src: &Source, case: &Case<'_>) {
     let git_dir = handle.local().path().to_path_buf();
     let patterns: Vec<String> = case.paths.iter().map(ToString::to_string).collect();
     let tip = oid(&src.c3);
-    let work = tokio::task::spawn_blocking(move || {
+    let work = stoppable(None, move |stop| {
         let paths = PathList::parse(&patterns)?;
-        let selected = select_contents(&git_dir, &tip, &tip, &paths)?;
-        let absent = missing_contents(&git_dir, &selected.required)?;
+        let selected = select_contents(&git_dir, &tip, &tip, &paths, stop)?;
+        let absent = missing_contents(&git_dir, &selected.required, stop)?;
         Ok::<_, GitError>((selected, absent))
     });
-    let found = step("required", work).await.unwrap();
+    let found = step("required", work).await;
     let Some(required) = &case.required else {
         assert!(found.is_err(), "{}: {found:?}", case.name);
         return;
@@ -4899,4 +4900,275 @@ async fn a_push_removes_the_name_of_a_stored_content_that_it_needs() {
     let report = send_push(&server.base_url, "r", body).await;
     assert!(report.contains(&format!("ok {MAIN}\n")), "{report}");
     assert_eq!(record(&handle).await.absent, sorted(&old));
+}
+
+/// A tree with ten equal entries in each of its levels above `last`.
+fn repeated(src: &Source, levels: usize, last: &str) -> String {
+    let mut tree = last.to_owned();
+    for _ in 0..levels {
+        let entries: Vec<_> = (0..10)
+            .map(|n| format!("040000 tree {tree}\tn{n}\n"))
+            .collect();
+        tree = git(src.dir.path(), &["mktree"], &entries.concat());
+    }
+    tree
+}
+
+/// The `git` processes that work below a directory. Drop ends them, so a failed test
+/// leaves none behind, and its runtime does not wait for them.
+struct Walks(PathBuf);
+
+impl Walks {
+    fn running(&self) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for process in std::fs::read_dir("/proc").unwrap().flatten() {
+            let path = process.path();
+            let inside = std::fs::read_link(path.join("cwd")).is_ok_and(|d| d.starts_with(&self.0));
+            if inside {
+                let line = std::fs::read(path.join("cmdline")).unwrap_or_default();
+                let line = String::from_utf8_lossy(&line).replace('\0', " ");
+                found.push((process.file_name().into_string().unwrap(), line));
+            }
+        }
+        found
+    }
+
+    fn stop(&self) {
+        for (pid, _) in self.running() {
+            let _ = Command::new("kill").args(["-9", &pid]).status();
+        }
+    }
+
+    async fn started(&self, command: &str) {
+        while !self
+            .running()
+            .iter()
+            .any(|(_, line)| line.contains(command))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// No process and no blocking thread is active 1 s after `end`. The drop of a runtime
+    /// waits for its blocking threads.
+    fn check_end(&self, runtime: tokio::runtime::Runtime, end: Instant) {
+        while !self.running().is_empty() && end.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let left = self.running();
+        self.stop();
+        assert_eq!(left, []);
+        drop(runtime);
+        assert!(
+            end.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            end.elapsed()
+        );
+    }
+}
+
+impl Drop for Walks {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum End {
+    Limit,
+    Drop,
+    Drain,
+}
+
+/// Fetches `tip`, and ends the fetch while `command` walks through its trees.
+fn stop_fetch(src: &Source, from: &str, tip: &str, command: &str, end: End) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let url = bare_remote(src, dir.path(), false);
+    let bare = dir.path().join("r.git");
+    let spec = format!("{tip}:refs/heads/many");
+    let args = ["push", "-q", bare.to_str().unwrap(), &spec];
+    git(src.dir.path(), &args, "");
+    let (ssh, _) = ssh_scripts(dir.path());
+    let (server, handle) = runtime.block_on(empty_front(|_| {}));
+    let walks = Walks(server.state.cfg.cache.dir.clone());
+
+    let ended = runtime.block_on(async {
+        let task = begin_fetch(&handle);
+        let reporter = task.reporter();
+        let mut req = direct_request(&url, &ssh, fetch_ref(MAIN, tip, "", from));
+        req.timeout = Duration::from_secs(4);
+        let mut fetch = Box::pin(content_fetch::run(&server.state, &handle, req, &reporter));
+        let early = tokio::select! {
+            result = &mut fetch => Some(result.map_err(|e| (e.code, e.status, e.text))),
+            // `git` must have its objects open: the end of a fetch deletes the directory.
+            () = async {
+                walks.started(command).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            } => None,
+        };
+        assert!(early.is_none(), "{command} did not start: {early:?}");
+        assert!(
+            walks
+                .running()
+                .iter()
+                .any(|(_, line)| line.contains(command))
+        );
+        match end {
+            End::Limit => {
+                let result = step("limit", fetch).await;
+                let result = result.map_err(|e| (e.code, e.status));
+                assert_eq!(result, Err(("limit_exceeded", 504)));
+            }
+            End::Drop => drop(fetch),
+            End::Drain => {
+                walgit_wal::tasks::begin_drain();
+                let result = step("drain", fetch).await;
+                assert_eq!(result.map_err(|e| e.code), Ok(None));
+            }
+        }
+        Instant::now()
+    });
+    walks.check_end(runtime, ended);
+}
+
+/// A commit without a parent, or a child of `parent`, with this tree.
+fn commit_tree(src: &Source, tree: &str, parent: Option<&str>) -> String {
+    let mut args = vec!["commit-tree", "-m", "many", tree];
+    args.extend(parent.iter().flat_map(|id| ["-p", *id]));
+    git(src.dir.path(), &args, "")
+}
+
+fn empty_tree(src: &Source) -> String {
+    git(src.dir.path(), &["mktree"], "")
+}
+
+#[test]
+fn a_fetch_stops_its_walk_at_the_time_limit() {
+    let src = source();
+    let blobs: Vec<_> = (0..10)
+        .map(|n| format!("100644 blob {}\tn{n}\n", src.a1))
+        .collect();
+    let last = git(src.dir.path(), &["mktree"], &blobs.concat());
+    let tip = commit_tree(&src, &repeated(&src, 7, &last), None);
+    stop_fetch(&src, &tip, &tip, "ls-tree", End::Limit);
+}
+
+/// `git` writes nothing for these trees, so no record can stop the walk.
+#[test]
+fn a_fetch_stops_a_walk_without_output_at_the_time_limit() {
+    let src = source();
+    let tip = commit_tree(&src, &repeated(&src, 9, &empty_tree(&src)), None);
+    stop_fetch(&src, &tip, &tip, "ls-tree", End::Limit);
+    let tree = repeated(&src, 8, &empty_tree(&src));
+    let tip = commit_tree(&src, &tree, Some(&src.c3));
+    stop_fetch(&src, &src.c3, &tip, "diff-tree", End::Limit);
+}
+
+#[test]
+fn the_drop_of_a_fetch_stops_its_walk() {
+    let src = source();
+    let tree = repeated(&src, 8, &empty_tree(&src));
+    let tip = commit_tree(&src, &tree, Some(&src.c3));
+    stop_fetch(&src, &src.c3, &tip, "diff-tree", End::Drop);
+}
+
+/// In its own process, because a drain applies to all servers of a process.
+#[test]
+fn a_drain_stops_the_walk_of_a_fetch() {
+    const CHILD: &str = "WALGIT_TEST_DRAIN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let src = source();
+        let tree = repeated(&src, 8, &empty_tree(&src));
+        let tip = commit_tree(&src, &tree, Some(&src.c3));
+        stop_fetch(&src, &src.c3, &tip, "diff-tree", End::Drain);
+        return;
+    }
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_drain_stops_the_walk_of_a_fetch"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&child.stdout);
+    let passed = child.status.success() && text.contains("1 passed");
+    assert!(passed, "{text}{}", String::from_utf8_lossy(&child.stderr));
+}
+
+/// A push of two refs whose walk needs more time than the host permits.
+fn stop_push(src: &Source, stored: Option<&str>, name: &str, old: &str, tip: &str, pack: &[u8]) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let short = |c: &mut Config| c.content_fetch.timeout = Duration::from_secs(2);
+    let server = runtime.block_on(front_with(short));
+    let walks = Walks(server.state.cfg.cache.dir.clone());
+    let ended = runtime.block_on(async {
+        let handle = repo_without_images(&server, src, "r").await;
+        if let Some(stored) = stored {
+            publish_commit(&handle, src, stored, tip).await;
+        }
+        let before = manifest_bytes(&handle).await;
+        let refused = refusals(&server, "time_limit").await;
+        let second = "refs/heads/second";
+        let body = push_body(&[(name, old, tip), (second, "", &src.c3)], pack);
+        let started = Instant::now();
+        let report = send_push(&server.base_url, "r", body).await;
+        let ended = Instant::now();
+        // The limit is 2 s. Without it, a later check would refuse the push at the end.
+        let time = ended - started;
+        assert!(time < Duration::from_secs(4), "{time:?}");
+        for name in [name, second] {
+            let line = report.lines().find(|l| l.contains(&format!("ng {name} ")));
+            assert!(line.is_some_and(|l| l.contains("time limit")), "{report}");
+        }
+        assert_eq!(manifest_bytes(&handle).await, before);
+        assert_eq!(ref_at(&handle, second), None);
+        assert!(refusals(&server, "time_limit").await > refused);
+        ended
+    });
+    walks.check_end(runtime, ended);
+}
+
+#[test]
+fn a_push_stops_its_walk_at_the_time_limit() {
+    let src = source();
+    let tree = repeated(&src, 7, &empty_tree(&src));
+    let tip = commit_tree(&src, &tree, Some(&src.c3));
+    let pack = pack_without(&src, &tip, &src.c3, &[]);
+    stop_push(&src, None, WS, "", &tip, &pack);
+}
+
+/// The commit is not new, so only the walk through the range reads its trees.
+#[test]
+fn a_push_stops_the_walk_through_a_range_at_the_time_limit() {
+    let src = source();
+    let tree = repeated(&src, 8, &empty_tree(&src));
+    let tip = commit_tree(&src, &tree, Some(&src.c3));
+    let pack = pack_for(&src, &[], "");
+    stop_push(&src, Some(WS), MAIN, &src.c3, &tip, &pack);
+}
+
+#[test]
+fn an_audit_stops_its_walk_at_the_time_limit() {
+    let src = source();
+    let tree = repeated(&src, 8, &empty_tree(&src));
+    let tip = commit_tree(&src, &tree, Some(&src.c3));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let short = |c: &mut Config| c.content_fetch.timeout = Duration::from_secs(2);
+    let server = runtime.block_on(front_with(short));
+    let walks = Walks(server.state.cfg.cache.dir.clone());
+    let ended = runtime.block_on(async {
+        let handle = repo_without_images(&server, &src, "r").await;
+        publish_without(&handle, &src, ref_update(MAIN, &src.c3, &tip), &[]).await;
+        let (value, log) = op(&server.state, "r", "fsck", &[]).await;
+        let ended = Instant::now();
+        // No object is missing, so the problem is a failure of the task.
+        let error = value.unwrap_err();
+        assert!(error.contains("found 1 problem(s) (0 missing"), "{error}");
+        let found = step("read finding", ops::read_fsck(&handle)).await;
+        assert_eq!(found.unwrap().unwrap().problems, 1, "{log:#?}");
+        let text = format!("cannot list the required contents of {MAIN}: ");
+        let line = log.iter().find(|line| line.contains(&text));
+        assert!(line.is_some_and(|l| l.contains("time limit")), "{log:#?}");
+        ended
+    });
+    walks.check_end(runtime, ended);
 }
