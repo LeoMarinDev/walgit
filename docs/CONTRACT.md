@@ -147,6 +147,33 @@ pub mod remote_access {  // the one way to contact a remote that a caller names 
   pub async fn clear_leftovers(parent: &Path, prefix: &'static str) -> io::Result<()>;
   pub enum RemoteError { Invalid, Refused, Failed(Failure), Limit(Limit), Local }  // constant texts; code() for an API
 }
+pub mod content_fetch {  // a history without contents, then the named contents. Knows no manifest and no record
+  pub const FETCH_PREFIX: &str;  // for remote_access::clear_leftovers
+  pub struct LivePack { pub pack: PathBuf, pub idx: PathBuf }
+  pub struct Watch<'a> { deadline, max_bytes, stop: &dyn Fn() -> bool }  // max_bytes counts the received files
+  pub struct Scratch;      // one private directory. Drop deletes it when the last blocking closure ends
+  impl Scratch {
+    pub async fn create(parent: &Path, git: &Path, id: &RepoId, format: gix_hash::Kind) -> Result<Arc<Self>, GitError>;
+    pub fn fetch_dir(&self) -> PathBuf;  // the received objects plus the linked packs
+    /// Hard links, so a later unlink of a pack does no harm. `guard` drops after the last link.
+    pub async fn link_live(self: &Arc<Self>, packs: Vec<LivePack>, guard: impl Send) -> Result<(), GitError>;
+    /// Commits, trees and tags. The remote learns only the IDs of `haves`. Returns the tips that were absent.
+    pub async fn fetch_history(self: &Arc<Self>, access, haves, tips, watch) -> Result<Vec<ObjectId>, FetchError>;
+    pub async fn check_no_contents(&self) -> Result<(), FetchError>;  // FilterUnsupported
+    pub async fn fetch_contents(&self, access, ids: &AbsentSet, watch) -> Result<(), FetchError>;  // these blobs only
+    /// One pack without the objects of the linked packs, in an own repository. A blob that `required` does not
+    /// name stays out. None = nothing is new. The caller walks this repository before it publishes the pack.
+    pub async fn join(self: &Arc<Self>, required: &AbsentSet, present: &[ObjectId], fsck: bool, watch)
+        -> Result<(LocalRepo, Option<IngestedPack>), FetchError>;
+  }
+  pub struct IndexPackOptions { pub fsck: bool, pub thin: bool }
+  /// `index-pack` in a private repository. An absent `.gitattributes` or `.gitmodules` blob is not a defect.
+  pub async fn index_pack_with_absent(git: &Path, git_dir: &Path, pack: &Path, opts: IndexPackOptions)
+      -> Result<IngestedPack, GitError>;
+  /// InvalidPack = `index-pack` refused the objects of the remote. Git = a defect on this side.
+  pub enum FetchError { Remote(RemoteError), Git(GitError), InvalidPack(GitError), FilterUnsupported, TooLarge,
+                        Interrupted }
+}
 pub mod pkt;      // pkt-line read/write, flush/delim/response-end, sideband encode; Protocol::{V0,V2} from
                   // GIT_PROTOCOL header; command/arg parsing for v2 (ls-refs, fetch, object-info)
 pub mod receive;  // parse receive-pack request: caps + commands ("old new refname\0caps"), push-options,

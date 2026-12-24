@@ -4,6 +4,7 @@
 //! D2 and docs/CONTRACT.md walgit-git.
 
 mod absent_set;
+pub mod content_fetch;
 pub mod content_rule;
 pub mod follow;
 pub mod maintenance_input;
