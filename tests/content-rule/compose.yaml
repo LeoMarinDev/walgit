@@ -1,0 +1,108 @@
+# Isolated environment for run.sh: no published port, no route to the internet.
+name: wgproto
+
+x-limits: &limits
+  cpus: 4
+  mem_limit: 4g
+  networks: [net]
+  restart: "no"
+
+x-server: &server
+  <<: *limits
+  environment: &server-env
+    AWS_ACCESS_KEY_ID:
+    AWS_SECRET_ACCESS_KEY:
+    RULE_TOKEN:
+    RULE_ADMIN_TOKEN:
+    GIT_SSL_CAINFO: /trust/ca.pem
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+    interval: 2s
+    timeout: 5s
+    retries: 30
+
+services:
+  minio:
+    <<: *limits
+    image: ${RULE_STORE_IMAGE:-unset}
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${AWS_ACCESS_KEY_ID:-}
+      MINIO_ROOT_PASSWORD: ${AWS_SECRET_ACCESS_KEY:-}
+    volumes: ["store:/data"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  remote:
+    <<: *limits
+    image: wgproto/remote:local
+    pull_policy: never
+    networks:
+      net:
+        aliases: [other]
+    environment:
+      RULE_REMOTE_TOKEN:
+    volumes: ["trust:/trust"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /trust/ca.pem && nc -z 127.0.0.1 8080 && nc -z 127.0.0.1 8443 && nc -z 127.0.0.1 8444 && nc -z 127.0.0.1 2222"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  walgit:
+    <<: *server
+    image: wgproto/walgit:patched
+    pull_policy: never
+    environment:
+      <<: *server-env
+      WALGIT__CONTENT_FETCH__PRIVATE_HOSTS: '["remote"]'
+    # Two names with a public and a private address, and a control with only a public
+    # one. Compose sorts the addresses of a name as text, so 1.1.1.1 comes before
+    # 10.255.255.1, and 8.8.8.8 after it. This network has no route to any of them.
+    extra_hosts:
+      - "public-first:1.1.1.1"
+      - "public-first:10.255.255.1"
+      - "private-first:10.255.255.1"
+      - "private-first:8.8.8.8"
+      - "public:8.8.8.8"
+    volumes:
+      - ./walgit.toml:/etc/walgit/walgit.toml:ro
+      - cache:/var/lib/walgit
+      - trust:/trust:ro
+
+  walgit-base:
+    <<: *server
+    image: wgproto/walgit:base
+    pull_policy: never
+    profiles: [base]
+    volumes:
+      - ./walgit.toml:/etc/walgit/walgit.toml:ro
+      - cache-base:/var/lib/walgit
+      - trust:/trust:ro
+
+  client:
+    <<: *limits
+    image: wgproto/walgit:patched
+    pull_policy: never
+    entrypoint: ["tini", "--", "sleep", "infinity"]
+    environment:
+      RULE_TOKEN:
+      RULE_ADMIN_TOKEN:
+      RULE_REMOTE_TOKEN:
+    healthcheck:
+      disable: true
+    volumes: ["client-cache:/var/lib/walgit"]
+
+networks:
+  net:
+    internal: true
+
+volumes:
+  store:
+  trust:
+  cache:
+  cache-base:
+  client-cache:

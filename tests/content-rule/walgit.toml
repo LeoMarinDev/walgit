@@ -1,0 +1,27 @@
+# Server configuration of run.sh. Both images read this file, so it has only
+# keys that the older image knows. compose.yaml sets the others as variables.
+[server]
+listen = "0.0.0.0:8080"
+roles = ["serve"]            # only the test starts maintenance
+
+[server.tls]
+mode = "off"
+
+[server.auth]
+mode = "token"
+tokens = [
+  { principal = "writer", token_env = "RULE_TOKEN", write = true },
+  { principal = "admin", token_env = "RULE_ADMIN_TOKEN", write = true, admin = true },
+]
+
+[store]
+backend = "s3"
+bucket = "wgproto"
+
+[store.s3]
+endpoint = "http://minio:9000"
+region = "us-east-1"
+force_path_style = true
+
+[packs]
+enabled = true
