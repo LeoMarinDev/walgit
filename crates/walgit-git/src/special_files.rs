@@ -182,6 +182,17 @@ mod tests {
                     assert!(text.contains(&format!("{id}: {error}")), "{text}");
                 }
             }
+            // The content is correct with the first name and bad with the second one.
+            let write = run(&["hash-object", "-w", "--stdin"]);
+            let input = BAD.as_bytes().to_vec();
+            let id = filter(write, "hash-object", input, Stdio::piped()).await?;
+            let id = ObjectId::from_hex(id.trim_ascii())?;
+            let names = [".gitattributes", ".gitmodules"];
+            let files = SpecialFiles::from(names.map(|name| (id, name.into())));
+            let refusal = check(git, &dir, &owner, &repo, &files).await?;
+            let text = refusal.map(|e| e.to_string()).unwrap_or_default();
+            assert!(text.contains(&format!("{id}: gitmodulesName")), "{text}");
+
             let absent = Path::new("/absent/git");
             let none = SpecialFiles::new();
             assert!(check(absent, &dir, &owner, &repo, &none).await?.is_none());
