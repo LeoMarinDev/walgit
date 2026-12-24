@@ -885,6 +885,102 @@ async fn an_audit_gets_the_packs_of_a_newer_manifest() {
     assert_eq!(value["seq"], handle.manifest().head_seq);
 }
 
+/// A push on another host lands between the sync of the audit and its view, and it brings
+/// a new permitted blob. The record of the sync does not name this blob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_gets_the_record_of_the_manifest_with_its_packs() {
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "record", &old).await;
+    permit(&handle, MAIN, &src.c3, &old, &[]).await;
+    let (_cache, link, second) = second_host(&server).await;
+    // The start of the op opens the repository, so open it before the first gate.
+    let copy = step("open", second.registry.open(handle.id())).await;
+    drop(step("sync", copy.unwrap().sync()).await.unwrap());
+
+    let first = link.gate_next("get", keys::MANIFEST);
+    let task = begin(&second, "record", "fsck", &[]).await;
+    step("read of the sync", first.entered()).await;
+    let view = link.gate_next("get", keys::MANIFEST);
+    first.release();
+    step("read of the view", view.entered()).await;
+    let before = handle.manifest().absent_blobs.clone().unwrap();
+    let side = format!("{}:side.txt", src.s1);
+    let side = git(src.dir.path(), &["rev-parse", &side], "");
+    let txn = ref_update("refs/heads/next", "", &src.s1);
+    publish_without(&handle, &src, txn, &[&side]).await;
+    assert_ne!(handle.manifest().absent_blobs.clone().unwrap(), before);
+    view.release();
+    let (value, log) = finish(&task).await;
+    let value = value.unwrap();
+    assert_eq!(value["problems"], 0, "{log:#?}");
+    assert_eq!(value["seq"], handle.manifest().head_seq);
+    let permitted = "4 permitted absent blob(s)";
+    assert!(log.iter().any(|l| l == permitted), "{log:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_reads_a_repository_with_sha256() {
+    let src = source_in("sha256");
+    let sha256 = |c: &mut Config| c.git.object_format = walgit_config::ObjectFormat::Sha256;
+    let server = front_with(sha256).await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    for (name, lost) in [("whole", None), ("lost", Some(src.b3.as_str()))] {
+        let omit: Vec<&str> = old.into_iter().chain(lost).collect();
+        let handle = store_with(&server, &src, name, &omit).await;
+        assert_eq!(handle.manifest().object_format, "sha256");
+        permit(&handle, MAIN, &src.c3, &old, &[]).await;
+        for flags in BOTH_MODES {
+            let (found, log) = audit(&server.state, &handle, flags).await;
+            let missing: Vec<&str> = lost.into_iter().collect();
+            assert_eq!(found.missing, missing, "{name} {flags:?}: {log:#?}");
+            // The lost blob has a line for its link and a line for itself.
+            let problems = 2 * missing.len() as u64;
+            assert_eq!(found.problems, problems, "{name} {flags:?}: {log:#?}");
+            let permitted = "3 permitted absent blob(s)";
+            assert!(log.iter().any(|l| l == permitted), "{name}: {log:#?}");
+        }
+    }
+}
+
+/// `git fsck` checks the target of `HEAD`, so the audit must read the published one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_finds_a_head_that_names_no_branch() {
+    let src = source();
+    let server = start().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "head", &old).await;
+    permit(&handle, MAIN, &src.c3, &old, &[]).await;
+    point(&handle, "refs/tags/v1", &src.c3).await;
+    let (found, log) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.problems, 0, "{log:#?}");
+
+    let head = RefUpdate {
+        name: "HEAD".into(),
+        new_symbolic_target: "refs/tags/v1".into(),
+        ..Default::default()
+    };
+    let txn = RefTransaction {
+        updates: vec![head],
+        ..Default::default()
+    };
+    let published = handle.publish_push_synced(None, txn, HashMap::new());
+    let published = step("publish HEAD", published).await.unwrap();
+    assert!(published.per_ref.iter().all(|(_, r)| r.is_ok()));
+    for flags in BOTH_MODES {
+        let (value, log) = op(&server.state, "head", "fsck", flags).await;
+        // No object is missing, so the problem is a failure of the task.
+        assert!(value.is_err(), "{flags:?}: {log:#?}");
+        let found = step("read finding", ops::read_fsck(&handle)).await;
+        let found = found.unwrap().unwrap();
+        assert!(found.problems > 0, "{flags:?}: {log:#?}");
+        assert!(found.missing.is_empty(), "{flags:?}: {log:#?}");
+        let named = |l: &String| l.contains("badHeadTarget") && l.contains("refs/tags/v1");
+        assert!(log.iter().any(named), "{flags:?}: {log:#?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_absent_derived_history_pack_is_no_problem() {
     let src = source();
