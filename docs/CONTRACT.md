@@ -171,7 +171,7 @@ pub mod live_packs {  // links to the packs that a manifest names. The serving c
 }
 pub mod content_fetch {  // a history without contents, then the named contents. Knows no manifest and no record
   pub const FETCH_PREFIX: &str;  // for remote_access::clear_leftovers
-  pub struct Watch<'a> { deadline, max_bytes, stop: &dyn Fn() -> bool }  // max_bytes counts the received files
+  pub struct Watch<'a> { deadline, max_bytes, stop: &dyn Fn() -> bool }  // max_bytes limits the received files, the joined pack and the result, each one alone
   pub struct Scratch;      // one private directory. Drop deletes it when the last blocking closure ends
   impl Scratch {
     pub async fn create(parent: &Path, git: &Path, id: &RepoId, format: gix_hash::Kind) -> Result<Arc<Self>, GitError>;

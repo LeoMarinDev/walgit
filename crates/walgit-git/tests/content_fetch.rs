@@ -684,6 +684,63 @@ async fn a_delta_in_the_joined_pack_names_its_base_by_offset() {
     assert!(!types.contains(&7), "{types:?}");
 }
 
+/// The remote sends a small delta of a live content, and the joined pack has the complete
+/// content.
+#[tokio::test]
+async fn the_joined_pack_has_the_limit_of_the_caller() {
+    let f = Fixture::new("sha1");
+    let src = &f.h.src;
+    let mut n = 1_u64;
+    let noise = std::iter::repeat_with(|| {
+        n ^= n << 13;
+        n ^= n >> 7;
+        n ^= n << 17;
+        n.to_le_bytes()
+    });
+    let mut bytes: Vec<u8> = noise.take(125_000).flatten().collect();
+    std::fs::write(src.dir.join("r.bin"), &bytes).unwrap();
+    let one = src.commit_all_at(1_700_000_007, "one");
+    bytes.extend_from_within(..900_000);
+    std::fs::write(src.dir.join("r.bin"), &bytes).unwrap();
+    let two = src.commit_all_at(1_700_000_008, "two");
+
+    let live = f.live(&src.reachable(&one)).await;
+    let scratch = f.scratch().await;
+    scratch.link_live(vec![live], ()).await.unwrap();
+    let file = f.dir.path().join("thin.pack");
+    std::fs::write(&file, src.pack(&[&two], &[&one], true)).unwrap();
+    assert!(std::fs::metadata(&file).unwrap().len() < 10_000);
+    let opts = IndexPackOptions {
+        fsck: true,
+        thin: true,
+    };
+    let received = index_pack_with_absent(&f.git, &scratch.fetch_dir(), &file, opts).await;
+    assert!(received.unwrap().pack_size < 1_100_000);
+
+    let ids = set(&[&src.rev(&format!("{two}:r.bin"))]);
+    let present = [oid(&one)];
+    let join = async |max_bytes: u64| {
+        let watch = Watch {
+            max_bytes,
+            ..watch()
+        };
+        let joined = scratch.join(&ids, &present, true, &watch).await;
+        joined.map(|(_, pack)| pack.unwrap().pack_size)
+    };
+    let result = scratch.fetch_dir().with_file_name("result");
+    let end = join(1_500_000).await;
+    assert!(matches!(end, Err(FetchError::TooLarge)), "{end:?}");
+    assert!(!result.exists(), "the joined pack has no limit of its own");
+    // The joined pack and the result are not one sum.
+    let size = join(2_500_000).await.unwrap();
+    assert!(size > 1_800_000, "{size}");
+    // Only the result is above this limit: it also has an index.
+    std::fs::remove_dir_all(&result).unwrap();
+    let end = join(size).await;
+    assert!(matches!(end, Err(FetchError::TooLarge)), "{end:?}");
+    assert!(result.exists());
+}
+
 #[tokio::test]
 async fn a_thin_pack_needs_its_option() {
     let src = SourceRepo::empty("sha1");

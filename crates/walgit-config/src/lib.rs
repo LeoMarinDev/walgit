@@ -1766,7 +1766,8 @@ impl Default for PackfileUriConfig {
 pub struct ContentFetchConfig {
     /// Hosts that can have a private address or use `http`. Empty: none.
     pub private_hosts: Vec<String>,
-    /// Upper limit for the received files of one content fetch. A request can only decrease it.
+    /// Upper limit for the received files of one content fetch, for the pack that joins them
+    /// and for the indexed result, each one alone. A request can only decrease it.
     pub max_bytes: ByteSize,
     /// Upper limit for the time of one content fetch. A request can only decrease it.
     /// Also the limit for the walks through the trees of one push and of one audit in a

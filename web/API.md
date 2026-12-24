@@ -610,7 +610,7 @@ It never has a credential or text from the remote.
 | 409 | `ref_conflict` | The named ref is not at `expected_old` |
 | 409 | `fetch_running` | A different fetch runs for this repository |
 | 409 | `record_conflict` | Other writers changed the record in each of 10 attempts |
-| 413 | `limit_exceeded` | A body above 1 MiB, or the received files are above `max_bytes` |
+| 413 | `limit_exceeded` | A body above 1 MiB, or the received files, the joined pack or the result are above `max_bytes` |
 | 422 | `remote_refused` | As for `POST /api/v1/remote-refs` |
 | 422 | `filter_unsupported` | The remote ignores the filter and sends all contents |
 | 500 | `internal` | The cause is only in the log of the host |

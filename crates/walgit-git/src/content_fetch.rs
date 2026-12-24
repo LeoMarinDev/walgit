@@ -28,6 +28,7 @@ pub const FETCH_PREFIX: &str = "fetch-";
 /// Limits of one fetch. `stop` ends the work without a result.
 pub struct Watch<'a> {
     pub deadline: Instant,
+    /// For the received files, for the joined pack and for the result, each one alone.
     pub max_bytes: u64,
     pub stop: &'a (dyn Fn() -> bool + Send + Sync),
 }
@@ -551,11 +552,24 @@ impl Scratch {
         fsck: bool,
         watch: &Watch<'_>,
     ) -> Result<(LocalRepo, Option<IngestedPack>), FetchError> {
+        // The joined pack can be much larger than the received files: a received delta can
+        // have a live base.
+        let dir = self.root.join("joined");
+        let joined = dir.join("joined.pack");
+        let (scratch, new) = (Arc::clone(self), dir.clone());
         let work = async {
-            let joined = self.root.join("joined.pack");
-            let count = self.write_joined(required, &joined).await?;
+            blocking(move || {
+                let _scratch = scratch;
+                Ok(std::fs::create_dir_all(new)?)
+            })
+            .await?;
+            Ok(self.write_joined(required, &joined).await?)
+        };
+        let count = watched(&dir, watch, work).await?;
 
-            let root = self.root.join("result");
+        let result = self.root.join("result");
+        let root = result.clone();
+        let work = async {
             let git_dir = self.id.local_dir(&root);
             let (scratch, old) = (Arc::clone(self), root.clone());
             blocking(move || {
@@ -585,7 +599,7 @@ impl Scratch {
             })?;
             Ok((repo, pack))
         };
-        watched(&self.fetch_dir().join("objects"), watch, work).await
+        watched(&result, watch, work).await
     }
 
     /// Checks the special files that `pack` has. `index-pack` checks such a file only
