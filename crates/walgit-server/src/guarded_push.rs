@@ -191,7 +191,7 @@ impl Push<'_> {
                 .map_err(disconnected)?;
             let pack = scratch.install(&filtered).await.map_err(internal)?;
             let result_bytes = pack.as_ref().map_or(0, |pack| pack.pack_size);
-            // A publish waits for the writers of the serving copy.
+            // A guard that stays blocks no publish, but it delays the delete of replaced packs.
             drop(guard);
 
             local.fill_peeled(&mut txn);

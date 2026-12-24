@@ -317,6 +317,71 @@ async fn receive(scratch: &Arc<PushScratch>, pack: Vec<u8>) -> ReceivedPack {
 }
 
 #[tokio::test]
+async fn a_pattern_with_a_directory_matches_the_full_path() {
+    let (src, base, store) = small_store().await;
+    let new = |content: &str| blob(&src, content);
+    let (in_root, in_img) = (new("in the root"), new("in img"));
+    let (in_old, in_img_old) = (new("in old"), new("in img/old"));
+    // Each file has the same name.
+    let dir = |id: &String| tree(&src, &[("100644 x.txt", id)]);
+    let (old, img_old) = (dir(&in_old), dir(&in_img_old));
+    let img = tree(&src, &[("040000 old", &img_old), ("100644 x.txt", &in_img)]);
+    let entries = [
+        ("040000 img", &img),
+        ("040000 old", &old),
+        ("100644 x.txt", &in_root),
+    ];
+    let root = tree(&src, &entries);
+    let tip = commit(&src, &root, &[&base]);
+    let paths = PathList::parse(&["**".to_owned(), "!img/old/**".to_owned()]).unwrap();
+
+    let scratch = store.scratch().await;
+    let received = receive(&scratch, src.pack(&[&tip], &[&base], false)).await;
+    let selection = scratch
+        .select(&received, vec![oid(&tip)], paths, None)
+        .await
+        .unwrap();
+    let required = [&in_root, &in_img, &in_old];
+    assert_eq!(selection.required.as_slice(), sorted(&required));
+    assert_eq!(selection.excluded.as_slice(), sorted(&[&in_img_old]));
+    let mut kept = vec![&tip, &root, &img, &old, &img_old];
+    kept.extend(required);
+    assert_eq!(selection.keep, sorted(&kept));
+}
+
+/// The store can be without such a content, and the client does not send it.
+#[tokio::test]
+async fn a_merge_can_take_an_entry_of_each_parent() {
+    let src = SourceRepo::empty("sha1");
+    let version = |name: &str, parents: &[&String]| {
+        let a = blob(&src, &format!("a of {name}"));
+        let b = blob(&src, &format!("b of {name}"));
+        let root = tree(&src, &[("100644 a.txt", &a), ("100644 b.txt", &b)]);
+        (commit(&src, &root, parents), root, a, b)
+    };
+    let (base, ..) = version("base", &[]);
+    let (other, _, other_a, _) = version("other", &[&base]);
+    let (side, side_tree, side_a, side_b) = version("side", &[&base]);
+    let entries = [("100644 a.txt", &other_a), ("100644 b.txt", &side_b)];
+    let merge_tree = tree(&src, &entries);
+    // The store has only the second parent.
+    let merge = commit(&src, &merge_tree, &[&side, &other]);
+
+    let store = Store::full(&src, &[&other]).await;
+    let scratch = store.scratch().await;
+    let received = receive(&scratch, src.pack(&[&merge], &[&other], false)).await;
+    let selection = scratch
+        .select(&received, vec![oid(&merge)], no_png(), None)
+        .await
+        .unwrap();
+    let required = sorted(&[&side_a, &side_b]);
+    assert_eq!(selection.required.as_slice(), required);
+    assert!(selection.excluded.is_empty());
+    let kept = [&merge, &merge_tree, &side, &side_tree, &side_a, &side_b];
+    assert_eq!(selection.keep, sorted(&kept));
+}
+
+#[tokio::test]
 async fn a_list_cannot_judge_a_blob_without_a_path() {
     let (src, _, store) = small_store().await;
     let tip = blob(&src, "a tag can name it");
@@ -708,6 +773,18 @@ async fn receive_has_a_limit_and_reads_exactly_one_pack() {
     assert!(matches!(received, Err(GitError::Subprocess { .. })));
 }
 
+/// The pack can be large, and the rest of the push reads only the indexed copy.
+#[tokio::test]
+async fn receive_deletes_its_raw_copy_of_the_pack() {
+    let (src, _, store) = small_store().await;
+    let id = blob(&src, "new text");
+    let scratch = store.scratch().await;
+    let received = receive(&scratch, src.pack_ids(std::slice::from_ref(&id))).await;
+    assert_eq!(received.sent(), sorted(&[&id]));
+    let attempt = attempts(&store.parent()).pop().unwrap();
+    assert_eq!(file_names(&attempt), ["received.git", "result.git"]);
+}
+
 #[tokio::test]
 async fn a_push_without_objects_gives_no_pack() {
     let (src, base, store) = small_store().await;
@@ -723,14 +800,18 @@ async fn a_push_without_objects_gives_no_pack() {
     }
 }
 
-/// The names of the files in the pack directory of the serving copy.
-fn pack_files(repo: &LocalRepo) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(repo.path().join("objects/pack"))
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort_unstable();
     names
+}
+
+/// The names of the files in the pack directory of the serving copy.
+fn pack_files(repo: &LocalRepo) -> Vec<String> {
+    file_names(&repo.path().join("objects/pack"))
 }
 
 #[tokio::test]

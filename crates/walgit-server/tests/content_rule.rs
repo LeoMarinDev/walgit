@@ -4244,6 +4244,48 @@ async fn a_push_after_a_rewrite_starts_again_at_the_start_of_the_range() {
     assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
 }
 
+/// A rewrite can set a ref to a commit before the start of its range. The next push then
+/// starts the range again, and a commit of the range can already be in another ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_range_that_starts_again_needs_the_contents_of_commits_that_are_not_new() {
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "r", &[&src.a3]).await;
+    let range = ContentRange {
+        name: MAIN.into(),
+        content_from: src.c2.clone(),
+        ..Default::default()
+    };
+    permit_range(&handle, &src.c1, range, &[&src.a3], &[]).await;
+    point(&handle, "refs/heads/keep", &src.c3).await;
+    let old = record(&handle).await;
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+
+    // The new tip replaces `a3`, so only the commit `c3` in the range has this content.
+    let tip = commit_files(&src, &src.c3, &[("a.txt", Some("a4\n"))]);
+    let before = manifest_bytes(&handle).await;
+    let pack = pack_without(&src, &tip, &src.c3, &[]);
+    let body = push_body(&[(MAIN, &src.c1, &tip)], &pack);
+    let report = send_push(&server.base_url, "r", body).await;
+    let text = format!(
+        "ng {MAIN} missing content for permitted paths: {}\n",
+        src.a3
+    );
+    assert!(report.contains(&text), "{report}");
+    assert_eq!(manifest_bytes(&handle).await, before);
+
+    let (tree, a4) = (tree_of(&src, &tip), blob(&src, &tip, "a.txt"));
+    let pack = pack_of(&src, &[&tip, &tree, &a4, &src.a3]);
+    let body = push_body(&[(MAIN, &src.c1, &tip)], &pack);
+    let report = send_push(&server.base_url, "r", body).await;
+    assert!(report.contains(&format!("ok {MAIN}")), "{report}");
+    let saved = record(&handle).await;
+    assert!(saved.absent.is_empty(), "{:?}", saved.absent);
+    assert_eq!(saved.ranges, old.ranges);
+    assert!(has(&stored_ids(&handle).await, &src.a3));
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_content_that_a_range_needs_is_not_excluded() {
     let src = source();
