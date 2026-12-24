@@ -134,6 +134,11 @@ pub async fn run_pass(state: &Arc<AppState>) -> anyhow::Result<FollowReport> {
         if cfg.upstream.follow.is_empty() {
             continue;
         }
+        // D50: a followed pack has every content, also those that the record leaves out.
+        if handle.manifest().absent_blobs.is_some() {
+            warn!(repo = %id, "follow: the repository has an absent-blob record; skipping");
+            continue;
+        }
         report.repos += 1;
         if !handle.packs_fit() {
             warn!(repo = %id, "follow: the whole object set must be local on this host (negotiation + thin-pack bases); skipping");
@@ -295,6 +300,11 @@ pub(crate) async fn op(
     let prefetched = params.get("prefetched").is_some_and(|v| v == "1");
     let t0 = Instant::now();
     let guard = handle.sync().await.map_err(|e| format!("sync: {e}"))?;
+    if handle.manifest().absent_blobs.is_some() {
+        return Err(format!(
+            "follow: {id} has an absent-blob record; upstream follow cannot keep it"
+        ));
+    }
     let local = handle.local().clone();
     let have = current(handle, &refs).map_err(|e| format!("{e:#}"))?;
     let scratch = scratch_dir(state, id);

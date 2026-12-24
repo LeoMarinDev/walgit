@@ -3329,3 +3329,61 @@ async fn a_new_path_list_does_not_ask_for_the_replaced_history() {
     assert_eq!(saved.absent, sorted(&[&src.a2, &src.b3]));
     assert_eq!(saved.paths, ["*"]);
 }
+
+/// An upstream that ends each connection. Returns its URL and the number of
+/// connections.
+async fn closing_upstream() -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/r.git", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let opened = connections.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            opened.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (url, connections)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upstream_follow_refuses_a_repository_with_a_record() {
+    let logs = Logs::get();
+    let src = source();
+    let (url, connections) = closing_upstream().await;
+    let started = Server::start_with_tweak(|c| {
+        c.cache.mode = walgit_config::CacheMode::Disk;
+        c.upstream.git = Some(url);
+        c.upstream.follow = vec![MAIN.into()];
+    });
+    let server = step("start", started).await.unwrap();
+    let handle = store_with(&server, &src, "a-recorded-follower", &[&src.a1]).await;
+    permit(&handle, MAIN, &src.c3, &[&src.a1], &[]).await;
+    let before = manifest_bytes(&handle).await;
+
+    let round = walgit_server::follow::run_pass(&server.state);
+    let report = step("round", round).await.unwrap();
+    assert_eq!((report.repos, report.failed), (0, 0));
+    let text = logs.text();
+    let warned = text.lines().any(|line| {
+        line.contains("WARN")
+            && line.contains("o/a-recorded-follower")
+            && line.contains("absent-blob record")
+    });
+    assert!(warned, "the round gave no warning");
+    for flags in [&[][..], &["prefetched"][..]] {
+        let (result, _) = op(&server.state, "a-recorded-follower", "follow", flags).await;
+        let error = result.unwrap_err();
+        assert!(error.contains("has an absent-blob record"), "{error}");
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    assert_eq!(manifest_bytes(&handle).await, before);
+
+    // The round continues with the next repository, which has no record.
+    store_with(&server, &src, "b-plain-follower", &[]).await;
+    let round = walgit_server::follow::run_pass(&server.state);
+    let report = step("second round", round).await.unwrap();
+    assert_eq!(report.repos, 1);
+    assert!(connections.load(Ordering::SeqCst) > 0);
+    assert_eq!(manifest_bytes(&handle).await, before);
+}

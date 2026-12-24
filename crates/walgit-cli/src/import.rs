@@ -14,7 +14,7 @@ use tracing::info;
 
 use walgit_config::Config;
 use walgit_git::{IngestOptions, ObjectFormat};
-use walgit_store::open_store;
+use walgit_store::{DynStore, open_store};
 use walgit_wal::Registry;
 
 use crate::cli::parse_repo_id;
@@ -89,8 +89,20 @@ pub async fn run(
     let format = detect_object_format(&git_dir)?;
     info!(format = ?format, "object format");
 
-    // Open the store and create the repo.
     let store = open_store(cfg).await?;
+    import_into(store, id, git_dir, format, reuse_packs, refs, cfg).await
+}
+
+async fn import_into(
+    store: DynStore,
+    id: walgit_git::RepoId,
+    git_dir: PathBuf,
+    format: ObjectFormat,
+    reuse_packs: bool,
+    refs: Vec<String>,
+    cfg: &Arc<Config>,
+) -> Result<()> {
+    // Create the repo.
     std::fs::create_dir_all(&cfg.cache.dir).ok();
     let registry = Registry::new(store, cfg.clone());
 
@@ -100,6 +112,10 @@ pub async fn run(
     // writer path waiting for the local repository lock.
     let guard = handle.sync().await?;
     drop(guard);
+    // D50: the imported packs could bring blobs that the record names, or miss others.
+    if handle.manifest().absent_blobs.is_some() {
+        bail!("{id} has an absent-blob record; an import cannot keep it");
+    }
     // Collect refs from the source repo.
     let refs_output = Command::new("git")
         .args(["for-each-ref", "--format=%(objectname) %(refname)"])
@@ -547,5 +563,75 @@ mod ref_filter_tests {
         assert!(!glob_match("a*c*e", "abcdf"));
         assert!(glob_match("*", "anything/at/all"));
         assert!(glob_match("refs/heads/*", "refs/heads/x/y"));
+    }
+}
+
+#[cfg(test)]
+mod absent_record_tests {
+    use super::*;
+    use futures::TryStreamExt;
+    use walgit_proto::prost::Message;
+    use walgit_proto::{keys, v1::Manifest};
+    use walgit_store::{ObjectStoreExt, Prefixed, PutMode};
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let status = Command::new("git").args(args).current_dir(dir).status();
+        assert!(status.unwrap().success(), "git {args:?}");
+    }
+
+    async fn stored_keys(store: &DynStore) -> Vec<String> {
+        let listed = store.list("", None).map_ok(|meta| meta.key);
+        listed.try_collect().await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_refuses_a_repository_with_an_absent_record() {
+        let src = tempfile::tempdir().unwrap();
+        git(src.path(), &["init", "-q", "-b", "main", "."]);
+        git(src.path(), &["config", "user.email", "t@t"]);
+        git(src.path(), &["config", "user.name", "T"]);
+        std::fs::write(src.path().join("a.txt"), "a").unwrap();
+        git(src.path(), &["add", "."]);
+        git(src.path(), &["commit", "-q", "-m", "c1"]);
+        git(src.path(), &["repack", "-adq"]);
+
+        let store: DynStore = walgit_store::memory::MemoryStore::shared();
+        let scoped = Prefixed::new(store.clone(), "repos/t/absent/");
+        let recorded = Manifest {
+            format_version: walgit_proto::WAL_FORMAT_VERSION_ABSENT,
+            repo: "t/absent".into(),
+            object_format: "sha1".into(),
+            absent_blobs: Some(walgit_proto::v1::AbsentBlobsRef::default()),
+            ..Default::default()
+        };
+        let bytes = recorded.encode_to_vec();
+        let put = scoped.put_bytes(keys::MANIFEST, bytes.clone(), PutMode::Create);
+        put.await.unwrap();
+        let before = stored_keys(&store).await;
+
+        for reuse_packs in [false, true] {
+            let cache = tempfile::tempdir().unwrap();
+            let mut cfg = Config::default();
+            cfg.cache.dir = cache.path().to_path_buf();
+            let error = import_into(
+                store.clone(),
+                walgit_git::RepoId::new("t", "absent").unwrap(),
+                resolve_git_dir(src.path()).unwrap(),
+                ObjectFormat::Sha1,
+                reuse_packs,
+                vec![],
+                &Arc::new(cfg),
+            )
+            .await
+            .unwrap_err();
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("t/absent has an absent-blob record"),
+                "{text}"
+            );
+        }
+        let after = scoped.get_bytes(keys::MANIFEST).await.unwrap().unwrap().1;
+        assert_eq!(after.to_vec(), bytes);
+        assert_eq!(stored_keys(&store).await, before);
     }
 }
