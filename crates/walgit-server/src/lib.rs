@@ -40,6 +40,7 @@ pub mod events;
 pub mod follow;
 pub mod forward;
 mod fsck_findings;
+pub mod guarded_push;
 pub mod health;
 pub mod instance;
 pub mod lfs;
@@ -78,6 +79,7 @@ use axum::routing::get;
 use bytes::Bytes;
 use metrics_exporter_prometheus::PrometheusHandle;
 use walgit_git::content_fetch::FETCH_PREFIX;
+use walgit_git::push_filter::PUSH_PREFIX;
 use walgit_git::remote_access::{ACCESS_PREFIX, clear_leftovers};
 use walgit_store::DynStore;
 
@@ -125,6 +127,10 @@ impl AppState {
         let fetch_dir = content_fetch::fetch_dir(&cfg);
         if let Err(e) = clear_leftovers(&fetch_dir, FETCH_PREFIX).await {
             tracing::warn!(error = %e, dir = %fetch_dir.display(), "old content fetch files stay");
+        }
+        let push_dir = guarded_push::push_dir(&cfg);
+        if let Err(e) = clear_leftovers(&push_dir, PUSH_PREFIX).await {
+            tracing::warn!(error = %e, dir = %push_dir.display(), "old push files stay");
         }
         let registry = walgit_wal::Registry::new(store.clone(), cfg.clone());
         let bridge = bridge::Bridge::new(&cfg, registry.clone());

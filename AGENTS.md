@@ -158,7 +158,13 @@ sets are correct by construction; the broker is an optimization, never a depende
 ACKs. **Upstream follow** (`walgit_server::follow`, D33) is the second writer shape: refs in a repo's `[upstream]
 follow` are brought up to `upstream.git`'s by the maintaining host every `maintenance.follow_interval` through the
 same ingest → connectivity → fast-forward → `publish_push` path, `principal = upstream`. A publish with a
-changed absent-blob record (D50) uploads it beside the pack, and the same CAS names it. **Content fetch**
+changed absent-blob record (D50) uploads it beside the pack, and the same CAS names it. **Filtered push**
+(`walgit_server::guarded_push`): a push with a new tip to a repository with such a record is indexed in
+`<cache.dir>/.push/push-<random>`. Policy, selection by the path list, filter and connectivity walk run there, and
+only the filtered pack gets into the serving copy and the bucket. The walk does not depend on
+`wal.check_connectivity`. If another publish changed the record, the push calculates again from the policy step; the
+limit is 10 attempts. Receive-pack advertises `no-thin` there, because a thin delta can need an absent base. Upstream
+follow refuses such a repository. **Content fetch**
 (`walgit_server::content_fetch`, D52) is the third writer shape: it fetches from a remote of the caller in a
 private directory and publishes pack, refs and record with one CAS.
 

@@ -116,7 +116,8 @@ checkpoint_interval = "1h"        # … or when the last checkpoint is this old 
 checkpoint_tail_bytes = "8MiB"    # … or when the log tail after it exceeds this (0 = off); refs-level work
 cas_max_retries = 16              # CAS retry cap on PreconditionFailed
 fsck_objects = true               # verify pushed objects before publish
-check_connectivity = true         # require ref tips connected to existing objects
+check_connectivity = true         # require ref tips connected to existing objects; a push to a repository with an
+                                  # absent-blob record always gets this check
 freshness_ttl = "0s"              # 0 = always revalidate manifest.pb
 prefetch_packs = true             # after a refs-only sync, download packs in the background …
 prefetch_max_bytes = "1GiB"       # … only when the serving copy puts at most this on disk; bigger sets wait for a request that needs objects (0 = no bound)

@@ -105,9 +105,12 @@ pub async fn info_refs(
         } else {
             let start = buf.len();
             let cfg = handle.validated_effective_config().map_err(wal_err)?;
+            // D50: a thin pack can have a delta against a blob that is absent here.
+            let guarded = is_receive && handle.manifest().absent_blobs.is_some();
+            let extra: &[&str] = if guarded { &["no-thin"] } else { &[] };
             handle
                 .local()
-                .advertise_refs_v0(service, &mut buf, Some(&cfg.refs.advertise))
+                .advertise_refs_v0_with(service, &mut buf, Some(&cfg.refs.advertise), extra)
                 .map_err(git_err)?;
             let advert_bytes = buf[start..].to_vec();
             st.caches
@@ -1027,6 +1030,28 @@ async fn receive_pack_process(
     principal: &crate::auth::Principal,
     request_id: Option<String>,
 ) -> Result<Vec<u8>, ApiError> {
+    let guarded = _guard.manifest().absent_blobs.is_some();
+    // D50: also with `wal.check_connectivity = false`.
+    if guarded && txn.updates.iter().any(|u| !u.new_oid.is_empty()) {
+        return crate::guarded_push::process(
+            st,
+            handle,
+            _guard,
+            txn,
+            caps,
+            pack_reader,
+            principal,
+            request_id,
+        )
+        .await;
+    }
+    // A delete needs no object. A pack beside it could bring excluded contents, and
+    // `git receive-pack` does not read it either.
+    let pack_reader = if guarded {
+        Box::new(tokio::io::empty())
+    } else {
+        pack_reader
+    };
     let route_id = handle.id().clone();
     let max_bytes = Some(st.cfg.server.max_push_bytes.as_u64());
     let opts = walgit_git::IngestOptions {
@@ -1131,6 +1156,7 @@ async fn receive_pack_process(
     // Writer-side peel: replicas advertise annotated tags without objects.
     local.fill_peeled(&mut txn);
     let meta = push_meta(&caps, principal, &txn, &request_id);
+    let updates = txn.updates.clone();
     let pack_ref = match ingest {
         Ok(Some(p)) => Some(p),
         _ => None,
@@ -1147,6 +1173,17 @@ async fn receive_pack_process(
                 .map(|(n, r)| (n, r.map_err(|e| e.to_string())))
                 .collect(),
         ),
+        // D50: the repository got its first record after the start of this push.
+        Err(walgit_wal::WalError::AbsentConflict) => {
+            tracing::warn!(repo = %route_id, "receive-pack: the absent-blob record is new");
+            metrics::counter!("walgit_push_refused_total", "reason" => "absent_conflict")
+                .increment(1);
+            let txn = walgit_proto::v1::RefTransaction {
+                updates,
+                ..Default::default()
+            };
+            return Ok(refusal_report(&caps, &txn, crate::guarded_push::CHANGED).await);
+        }
         Err(e) => {
             tracing::error!(error = ?e, "receive-pack publish failed");
             return Err(ApiError::Internal(format!("publish failed: {e}")));
@@ -1166,7 +1203,7 @@ async fn receive_pack_process(
     Ok(report)
 }
 
-async fn build_report(
+pub(crate) async fn build_report(
     caps: &walgit_git::receive::ReceiveCaps,
     unpack: Result<(), String>,
     per_ref: &[(String, Result<(), String>)],
@@ -1180,7 +1217,7 @@ async fn build_report(
 /// every ref; with side-band the message goes out on band 2 first (`remote:
 /// …`). Not band 3: git treats it as a fatal transport error ("the remote end
 /// hung up unexpectedly") and never shows the per-ref `[remote rejected]`.
-async fn refusal_report(
+pub(crate) async fn refusal_report(
     caps: &walgit_git::receive::ReceiveCaps,
     txn: &walgit_proto::v1::RefTransaction,
     msg: &str,
@@ -1240,7 +1277,7 @@ fn receive_response(report: Vec<u8>) -> Response {
     resp
 }
 
-fn push_meta(
+pub(crate) fn push_meta(
     caps: &walgit_git::receive::ReceiveCaps,
     principal: &crate::auth::Principal,
     txn: &walgit_proto::v1::RefTransaction,
