@@ -103,6 +103,9 @@ impl LocalRepo {
   pub struct LsRefsArgs { pub ref_prefixes: Vec<String>, pub symrefs: bool, pub peel: bool, pub unborn: bool }
   /// v0 advertisement with capabilities.
   pub fn advertise_refs_v0(&self, service: Service, out: &mut Vec<u8>) -> Result<(), GitError>;
+  /// The same with additional capabilities, e.g. `no-thin`.
+  pub fn advertise_refs_v0_with(&self, service: Service, out: &mut Vec<u8>, selectors: Option<&[String]>,
+      extra: &[&str]) -> Result<(), GitError>;
   pub enum Service { UploadPack, ReceivePack }  // FromStr("git-upload-pack"|"git-receive-pack")
 
   // ---- upstream git helpers
@@ -173,6 +176,31 @@ pub mod content_fetch {  // a history without contents, then the named contents.
   /// InvalidPack = `index-pack` refused the objects of the remote. Git = a defect on this side.
   pub enum FetchError { Remote(RemoteError), Git(GitError), InvalidPack(GitError), FilterUnsupported, TooLarge,
                         Interrupted }
+}
+pub mod push_filter {  // a pushed pack without the contents that a path list excludes. Knows no manifest and no record
+  pub const PUSH_PREFIX: &str;  // for remote_access::clear_leftovers
+  pub struct PushScratch;  // one private directory. Drop deletes it when the last blocking closure ends
+  impl PushScratch {
+    pub async fn create(parent: &Path, git: &Path, serving: &LocalRepo) -> Result<Arc<Self>, GitError>;
+    /// Indexes the pack in the private directory. The serving copy does not change.
+    pub async fn receive(self: &Arc<Self>, pack: impl AsyncRead, opts: IngestOptions) -> Result<ReceivedPack, GitError>;
+    /// Gives `received` the present refs of the serving copy, for a new attempt.
+    pub async fn reopen(self: &Arc<Self>, received: &mut ReceivedPack) -> Result<(), GitError>;
+    /// Walks what `tips` add to the refs. An absent commit or tree is an error, an absent blob is not.
+    pub async fn select(self: &Arc<Self>, received: &ReceivedPack, tips: Vec<ObjectId>, paths: PathList)
+        -> Result<PushSelection, GitError>;
+    /// A pack with exactly the objects of `keep`. Uses the files of `last` again if its list is equal.
+    pub async fn filter(self: &Arc<Self>, received: &ReceivedPack, keep: Vec<ObjectId>, last: Option<FilteredPack>)
+        -> Result<FilteredPack, GitError>;
+    /// The only step that changes the serving copy. The caller does all checks of the push before it.
+    pub async fn install(self: &Arc<Self>, result: &FilteredPack) -> Result<Option<IngestedPack>, GitError>;
+  }
+  pub struct ReceivedPack { pub view: LocalRepo, pub received_bytes: u64, .. }  // sent(): without the bases of a thin pack
+  /// `excluded` also has blobs that the client did not send.
+  pub struct PushSelection { pub keep: Vec<ObjectId>, pub required: AbsentSet, pub excluded: AbsentSet }
+  pub struct FilteredPack { pub view: LocalRepo, .. }  // pack(): None = the push brings no object
+  /// The IDs that the local indexes of the packs `live` have. An absent index is an error.
+  pub async fn in_live_packs(repo: &LocalRepo, live: Vec<ObjectId>, ids: Vec<ObjectId>) -> Result<AbsentSet, GitError>;
 }
 pub mod pkt;      // pkt-line read/write, flush/delim/response-end, sideband encode; Protocol::{V0,V2} from
                   // GIT_PROTOCOL header; command/arg parsing for v2 (ls-refs, fetch, object-info)

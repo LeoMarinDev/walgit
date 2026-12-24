@@ -1,0 +1,667 @@
+//! The filter of a pushed pack for a repository with an absent-blob record (D50).
+//!
+//! The received pack stays in a private directory. The serving copy gets only a pack
+//! without the blobs that the path list excludes, after all checks of the push.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gix_hash::ObjectId;
+use gix_object::bstr::BString;
+use gix_object::{CommitRef, Find as _, Kind, TreeRefIter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+use crate::content_fetch::{IndexPackOptions, index_pack_with_absent};
+use crate::content_rule::PathList;
+use crate::remote_access::{PrivateDir, base_command};
+use crate::{
+    AbsentSet, GitError, IngestOptions, IngestedPack, Inner, LocalRepo, RefSnapshotData,
+    RefsCached, ge, idx_object_count, peel_tip, refs_key,
+};
+
+/// Prefix of the directory of one push.
+pub const PUSH_PREFIX: &str = "push-";
+
+/// As the default of `core.maxTreeDepth` of `git`.
+const MAX_TREE_DEPTH: usize = 2048;
+
+const DELETE_ATTEMPTS: usize = 10;
+const DELETE_PAUSE: Duration = Duration::from_millis(100);
+
+/// Private directory of one push. Drop deletes it. Each blocking closure owns a clone of
+/// the `Arc`, so the directory stays until the last of them ends.
+pub struct PushScratch {
+    /// None only during the drop.
+    dir: Option<PrivateDir>,
+    root: PathBuf,
+    git: PathBuf,
+    serving: LocalRepo,
+}
+
+impl Drop for PushScratch {
+    fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else {
+            return;
+        };
+        // The delete of a large directory must not block the async runtime.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || delete(dir));
+            }
+            Err(_) => delete(dir),
+        }
+    }
+}
+
+/// A killed `git` can still end one system call, so the first delete can fail.
+fn delete(dir: PrivateDir) {
+    for _ in 0..DELETE_ATTEMPTS {
+        match std::fs::remove_dir_all(dir.path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(DELETE_PAUSE),
+            _ => break,
+        }
+    }
+    drop(dir);
+}
+
+impl PushScratch {
+    /// Makes the directory below `parent`, and in it one repository for the received
+    /// pack and one for the filtered pack. Both see the objects of `serving`.
+    pub async fn create(
+        parent: &Path,
+        git: &Path,
+        serving: &LocalRepo,
+    ) -> Result<Arc<Self>, GitError> {
+        let parent = parent.to_path_buf();
+        let dir = blocking(move || Ok(PrivateDir::create(&parent, PUSH_PREFIX)?)).await?;
+        let scratch = Arc::new(Self {
+            root: dir.path().to_path_buf(),
+            dir: Some(dir),
+            git: git.to_path_buf(),
+            serving: serving.clone(),
+        });
+        for git_dir in [scratch.received_dir(), scratch.result_dir()] {
+            scratch.init(git_dir).await?;
+        }
+        Ok(scratch)
+    }
+
+    fn received_dir(&self) -> PathBuf {
+        self.root.join("received.git")
+    }
+
+    fn result_dir(&self) -> PathBuf {
+        self.root.join("result.git")
+    }
+
+    async fn init(self: &Arc<Self>, git_dir: PathBuf) -> Result<(), GitError> {
+        let format = self.serving.inner.format.as_str();
+        let mut command = base_command(&self.git, &self.root);
+        command
+            .args(["init", "--quiet", "--bare", "--template="])
+            .arg(format!("--object-format={format}"))
+            .arg(&git_dir)
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        checked(command.output().await?, "init")?;
+        let scratch = Arc::clone(self);
+        blocking(move || {
+            let info = git_dir.join("objects/info");
+            std::fs::create_dir_all(&info)?;
+            let objects = std::path::absolute(scratch.serving.path().join("objects"))?;
+            let mut line = objects.into_os_string();
+            line.push("\n");
+            std::fs::write(info.join("alternates"), line.as_encoded_bytes())?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// The received pack, completed with the bases that a thin pack leaves out.
+pub struct ReceivedPack {
+    /// Sees the received objects and the objects of the serving copy.
+    pub view: LocalRepo,
+    /// None for an empty body.
+    pack: Option<IngestedPack>,
+    /// Sorted. Without the bases that `--fix-thin` took from the serving copy.
+    sent: Arc<[ObjectId]>,
+    pub received_bytes: u64,
+}
+
+impl ReceivedPack {
+    pub fn sent(&self) -> &[ObjectId] {
+        &self.sent
+    }
+}
+
+impl PushScratch {
+    /// Reads and indexes the pack of a push. The serving copy does not change.
+    pub async fn receive(
+        self: &Arc<Self>,
+        pack: impl AsyncRead + Unpin + Send,
+        opts: IngestOptions,
+    ) -> Result<ReceivedPack, GitError> {
+        let raw = self.root.join("raw.pack");
+        let mut file = tokio::fs::File::create(&raw).await?;
+        let limit = opts.max_bytes.unwrap_or(u64::MAX);
+        let mut pack = pack.take(limit.saturating_add(1));
+        let received_bytes = tokio::io::copy(&mut pack, &mut file).await?;
+        if received_bytes > limit {
+            return Err(GitError::InvalidInput(format!(
+                "pack exceeds max_bytes {limit}"
+            )));
+        }
+        file.flush().await?;
+        drop(file);
+
+        let mut indexed = None;
+        if received_bytes > 0 {
+            let options = IndexPackOptions {
+                fsck: opts.fsck,
+                thin: opts.thin,
+            };
+            let git_dir = self.received_dir();
+            indexed = Some(index_pack_with_absent(&self.git, &git_dir, &raw, options).await?);
+        }
+        tokio::fs::remove_file(&raw).await?;
+
+        let scratch = Arc::clone(self);
+        blocking(move || {
+            let sent = match &indexed {
+                Some(pack) => scratch.sent_objects(&pack.idx_path, received_bytes)?,
+                None => Vec::new(),
+            }
+            .into();
+            Ok(ReceivedPack {
+                view: scratch.open_view(scratch.received_dir())?,
+                pack: indexed,
+                sent,
+                received_bytes,
+            })
+        })
+        .await
+    }
+
+    /// `index-pack` writes the appended bases over the old trailer and after it.
+    fn sent_objects(&self, idx: &Path, received_bytes: u64) -> Result<Vec<ObjectId>, GitError> {
+        let kind = self.serving.inner.format.kind();
+        let end = received_bytes.saturating_sub(kind.len_in_bytes() as u64);
+        let index = gix_pack::index::File::at(idx, kind).map_err(ge)?;
+        Ok(index
+            .iter()
+            .filter(|entry| entry.pack_offset < end)
+            .map(|entry| entry.oid)
+            .collect())
+    }
+
+    /// Gives `received` the refs that the serving copy has now.
+    pub async fn reopen(self: &Arc<Self>, received: &mut ReceivedPack) -> Result<(), GitError> {
+        let scratch = Arc::clone(self);
+        received.view = blocking(move || scratch.open_view(scratch.received_dir())).await?;
+        Ok(())
+    }
+
+    /// A repository of this directory with the refs of the serving copy.
+    fn open_view(&self, path: PathBuf) -> Result<LocalRepo, GitError> {
+        let refs = self.serving.refs_arc()?;
+        let tsr = gix::ThreadSafeRepository::open(&path).map_err(ge)?;
+        let cached = RefsCached {
+            key: refs_key(&path, 0),
+            data: refs,
+            pending: Vec::new(),
+        };
+        Ok(LocalRepo {
+            inner: Arc::new(Inner {
+                id: self.serving.inner.id.clone(),
+                path,
+                format: self.serving.inner.format,
+                tsr: parking_lot::Mutex::new(tsr),
+                ingest_lock: tokio::sync::Mutex::new(()),
+                refs_cache: parking_lot::Mutex::new(Some(cached)),
+                refs_gen: std::sync::atomic::AtomicU64::new(0),
+                refs_parses: std::sync::atomic::AtomicU64::new(0),
+                segmented_midx: std::sync::atomic::AtomicBool::new(false),
+            }),
+        })
+    }
+}
+
+/// What a push brings for its permitted tips.
+pub struct PushSelection {
+    /// Sorted: the sent tags, commits, trees and blobs that the store gets.
+    pub keep: Vec<ObjectId>,
+    /// Blobs that the store must have.
+    pub required: AbsentSet,
+    /// Blobs with only excluded paths, also those that the client did not send.
+    pub excluded: AbsentSet,
+}
+
+impl PushScratch {
+    /// Walks the commits that `tips` add to the refs of the serving copy. An absent
+    /// commit or tree is an error. An absent blob is not: the caller judges it.
+    pub async fn select(
+        self: &Arc<Self>,
+        received: &ReceivedPack,
+        tips: Vec<ObjectId>,
+        paths: PathList,
+    ) -> Result<PushSelection, GitError> {
+        let scratch = Arc::clone(self);
+        let view = received.view.clone();
+        let sent = Arc::clone(&received.sent);
+        blocking(move || {
+            let _directory = scratch;
+            select(&view, &sent, &tips, &paths)
+        })
+        .await
+    }
+}
+
+fn select(
+    view: &LocalRepo,
+    sent: &[ObjectId],
+    tips: &[ObjectId],
+    paths: &PathList,
+) -> Result<PushSelection, GitError> {
+    let mut walk = Walk {
+        repo: view.gix(),
+        paths,
+        visited: HashSet::new(),
+        contents: HashMap::new(),
+    };
+    let mut buf = Vec::new();
+    let mut commits = Vec::new();
+    let mut blob_tips = HashSet::new();
+    for tip in tips {
+        match peel_tip(&walk.repo, *tip, &mut walk.visited, &mut buf)? {
+            (Kind::Commit, id) => commits.push(id),
+            (Kind::Tree, id) => walk.new_entries(id, Vec::new())?,
+            (_, id) => {
+                blob_tips.insert(id);
+            }
+        }
+    }
+    let refs = view.refs_arc()?;
+    let hidden = ref_commits(&walk.repo, &refs);
+    let repo = walk.repo.clone();
+    let new_commits = repo.rev_walk(commits).with_hidden(hidden).all();
+    for commit in new_commits.map_err(ge)? {
+        let id = commit.map_err(ge)?.id;
+        walk.visited.insert(id);
+        let (tree, parents) = walk.commit(id)?;
+        let mut parent_trees = Vec::with_capacity(parents.len());
+        for parent in parents {
+            parent_trees.push(walk.commit(parent)?.0);
+        }
+        walk.new_entries(tree, parent_trees)?;
+    }
+
+    // A list cannot judge a content without a path, so such a tip is not kept.
+    if *paths == PathList::default() {
+        walk.contents.extend(blob_tips.iter().map(|id| (*id, true)));
+    }
+    let allowed = |id: &ObjectId| walk.contents.get(id) == Some(&true);
+    let keep = sent
+        .iter()
+        .filter(|id| walk.visited.contains(*id) || allowed(id))
+        .copied()
+        .collect();
+    let (required, excluded) = walk
+        .contents
+        .keys()
+        .chain(&blob_tips)
+        .partition(|id| allowed(id) || blob_tips.contains(*id));
+    Ok(PushSelection {
+        keep,
+        required: AbsentSet::from_unsorted(required),
+        excluded: AbsentSet::from_unsorted(excluded),
+    })
+}
+
+/// The commits of the refs. A ref without a readable commit hides nothing.
+fn ref_commits(repo: &gix::Repository, refs: &RefSnapshotData) -> Vec<ObjectId> {
+    let mut buf = Vec::new();
+    let mut seen = HashSet::new();
+    let mut commits = Vec::new();
+    for r in &refs.refs {
+        if let Ok(id) = ObjectId::from_hex(r.oid.as_bytes())
+            && seen.insert(id)
+            && let Ok((Kind::Commit, commit)) = peel_tip(repo, id, &mut HashSet::new(), &mut buf)
+        {
+            commits.push(commit);
+        }
+    }
+    commits
+}
+
+struct Walk<'a> {
+    repo: gix::Repository,
+    paths: &'a PathList,
+    /// Tags, commits and trees.
+    visited: HashSet<ObjectId>,
+    /// Each blob of a new entry, and whether one of its paths is allowed.
+    contents: HashMap<ObjectId, bool>,
+}
+
+struct TreeAt {
+    id: ObjectId,
+    path: BString,
+    depth: usize,
+    /// The trees that the parents of the commit have at this path.
+    parents: Vec<ObjectId>,
+}
+
+impl Walk<'_> {
+    /// Visits each entry that no parent has at the same path.
+    fn new_entries(&mut self, root: ObjectId, parents: Vec<ObjectId>) -> Result<(), GitError> {
+        let kind = self.repo.object_hash();
+        let mut pending = vec![TreeAt {
+            id: root,
+            path: BString::default(),
+            depth: 0,
+            parents,
+        }];
+        while let Some(at) = pending.pop() {
+            if at.parents.contains(&at.id) {
+                continue;
+            }
+            let mut old: HashMap<BString, Vec<(ObjectId, bool)>> = HashMap::new();
+            for parent in &at.parents {
+                for entry in TreeRefIter::from_bytes(&self.object(*parent, Kind::Tree)?, kind) {
+                    let entry = entry.map_err(ge)?;
+                    let same_name = old.entry(entry.filename.to_owned()).or_default();
+                    same_name.push((entry.oid.to_owned(), entry.mode.is_tree()));
+                }
+            }
+            for entry in TreeRefIter::from_bytes(&self.object(at.id, Kind::Tree)?, kind) {
+                let entry = entry.map_err(ge)?;
+                let before = old.get(entry.filename).map_or(&[][..], Vec::as_slice);
+                if entry.mode.is_commit() || before.iter().any(|(id, _)| *id == entry.oid) {
+                    continue;
+                }
+                let mut path = at.path.clone();
+                if !path.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(entry.filename);
+                let id = entry.oid.to_owned();
+                if !entry.mode.is_tree() {
+                    let allowed = self.contents.entry(id).or_insert(false);
+                    *allowed = *allowed || self.paths.allows(path.as_ref());
+                    continue;
+                }
+                if at.depth == MAX_TREE_DEPTH {
+                    return Err(GitError::InvalidInput(format!(
+                        "tree {root} has more than {MAX_TREE_DEPTH} levels"
+                    )));
+                }
+                let trees = before.iter().filter(|(_, is_tree)| *is_tree);
+                pending.push(TreeAt {
+                    id,
+                    path,
+                    depth: at.depth + 1,
+                    parents: trees.map(|(id, _)| *id).collect(),
+                });
+            }
+            self.visited.insert(at.id);
+        }
+        Ok(())
+    }
+
+    /// The tree and the parents of a commit.
+    fn commit(&self, id: ObjectId) -> Result<(ObjectId, Vec<ObjectId>), GitError> {
+        let data = self.object(id, Kind::Commit)?;
+        let commit = CommitRef::from_bytes(&data, self.repo.object_hash()).map_err(ge)?;
+        Ok((commit.tree(), commit.parents().collect()))
+    }
+
+    fn object(&self, id: ObjectId, kind: Kind) -> Result<Vec<u8>, GitError> {
+        let mut buf = Vec::new();
+        let found = self.repo.objects.try_find(&id, &mut buf);
+        let object = found
+            .map_err(GitError::Gix)?
+            .ok_or_else(|| GitError::MissingObject {
+                oid: id.to_string(),
+            })?;
+        if object.kind != kind {
+            return Err(GitError::InvalidInput(format!("{id} is not a {kind}")));
+        }
+        Ok(object.data.to_vec())
+    }
+}
+
+/// The pack that the store gets.
+pub struct FilteredPack {
+    /// Sees the filtered pack and the objects of the serving copy, but not the
+    /// received pack.
+    pub view: LocalRepo,
+    pack: Option<IngestedPack>,
+    keep: Vec<ObjectId>,
+}
+
+impl FilteredPack {
+    /// None if the push brings no object that the store gets.
+    pub fn pack(&self) -> Option<&IngestedPack> {
+        self.pack.as_ref()
+    }
+}
+
+impl PushScratch {
+    /// Makes a pack with exactly the objects of `keep`. The files of `last` stay if
+    /// their objects are the same.
+    pub async fn filter(
+        self: &Arc<Self>,
+        received: &ReceivedPack,
+        keep: Vec<ObjectId>,
+        last: Option<FilteredPack>,
+    ) -> Result<FilteredPack, GitError> {
+        let pack = match (last, &received.pack) {
+            (Some(last), _) if last.keep == keep => last.pack,
+            (_, Some(all)) if !keep.is_empty() => {
+                self.clear_result().await?;
+                if all.object_count == keep.len() as u64 {
+                    Some(self.link_result(all.clone()).await?)
+                } else {
+                    Some(self.pack_objects(&keep).await?)
+                }
+            }
+            _ => {
+                self.clear_result().await?;
+                None
+            }
+        };
+        let scratch = Arc::clone(self);
+        let view = blocking(move || scratch.open_view(scratch.result_dir())).await?;
+        Ok(FilteredPack { view, pack, keep })
+    }
+
+    /// The walk on the result must not see a pack of an earlier attempt.
+    async fn clear_result(self: &Arc<Self>) -> Result<(), GitError> {
+        let scratch = Arc::clone(self);
+        blocking(move || Ok(empty_dir(&scratch.result_dir().join("objects/pack"))?)).await
+    }
+
+    async fn link_result(self: &Arc<Self>, pack: IngestedPack) -> Result<IngestedPack, GitError> {
+        let scratch = Arc::clone(self);
+        blocking(move || link_pack(&pack, &scratch.result_dir().join("objects/pack"))).await
+    }
+
+    async fn pack_objects(self: &Arc<Self>, keep: &[ObjectId]) -> Result<IngestedPack, GitError> {
+        let list = self.root.join("keep");
+        let ids: Vec<u8> = keep
+            .iter()
+            .flat_map(|id| format!("{id}\n").into_bytes())
+            .collect();
+        tokio::fs::write(&list, ids).await?;
+        let stdin = tokio::fs::File::open(&list).await?.into_std().await;
+        let mut command = base_command(&self.git, &self.root);
+        command
+            .args(["-c", "pack.writeReverseIndex=true", "--git-dir"])
+            .arg(self.received_dir())
+            // The window memory applies to each thread.
+            .args(["pack-objects", "-q", "--threads=4", "--window-memory=64m"])
+            .arg("--delta-base-offset")
+            .arg(self.result_dir().join("objects/pack/pack"))
+            .current_dir(&self.root)
+            .stdin(stdin)
+            .kill_on_drop(true);
+        let out = checked(command.output().await?, "pack-objects")?;
+        let checksum = ObjectId::from_hex(out.trim_ascii()).map_err(ge)?;
+        let scratch = Arc::clone(self);
+        blocking(move || {
+            let pack_dir = scratch.result_dir().join("objects/pack");
+            let pack_path = pack_dir.join(format!("pack-{checksum}.pack"));
+            let idx_path = pack_path.with_extension("idx");
+            Ok(IngestedPack {
+                checksum,
+                pack_size: std::fs::metadata(&pack_path)?.len(),
+                idx_size: std::fs::metadata(&idx_path)?.len(),
+                object_count: idx_object_count(&idx_path)?,
+                pack_path,
+                idx_path,
+            })
+        })
+        .await
+    }
+
+    /// Gives the filtered pack to the serving copy. `result` stays valid.
+    pub async fn install(
+        self: &Arc<Self>,
+        result: &FilteredPack,
+    ) -> Result<Option<IngestedPack>, GitError> {
+        let Some(pack) = result.pack.clone() else {
+            return Ok(None);
+        };
+        let links = self.root.join("links");
+        let scratch = Arc::clone(self);
+        let linked = blocking(move || {
+            let _directory = scratch;
+            // A rename onto a link of the same file leaves its source behind.
+            empty_dir(&links)?;
+            link_pack(&pack, &links)
+        })
+        .await?;
+        let rev = [linked.pack_path.with_extension("rev")];
+        self.serving
+            .install_pack(&linked.pack_path, &linked.idx_path, &rev)
+            .await?;
+        let pack_path = self.serving.pack_path(&linked.checksum);
+        Ok(Some(IngestedPack {
+            idx_path: pack_path.with_extension("idx"),
+            pack_path,
+            ..linked
+        }))
+    }
+}
+
+/// The IDs of `ids` that a pack of `live` has. It asks the local indexes of these packs
+/// and not the object database, which can have packs that the store does not have.
+pub async fn in_live_packs(
+    repo: &LocalRepo,
+    live: Vec<ObjectId>,
+    ids: Vec<ObjectId>,
+) -> Result<AbsentSet, GitError> {
+    let repo = repo.clone();
+    blocking(move || {
+        let mut open = ids;
+        let mut found = Vec::new();
+        for checksum in live {
+            if open.is_empty() {
+                break;
+            }
+            let path = repo.pack_path(&checksum).with_extension("idx");
+            let index = gix_pack::index::File::at(&path, repo.inner.format.kind()).map_err(ge)?;
+            if index.pack_checksum() != checksum {
+                return Err(GitError::InvalidInput(format!(
+                    "the index of pack {checksum} is for another pack"
+                )));
+            }
+            open.retain(|id| {
+                let absent = index.lookup(id).is_none();
+                if !absent {
+                    found.push(*id);
+                }
+                absent
+            });
+        }
+        Ok(AbsentSet::from_unsorted(found))
+    })
+    .await
+}
+
+/// Links the three files of a pack into `dir`.
+fn link_pack(pack: &IngestedPack, dir: &Path) -> Result<IngestedPack, GitError> {
+    let pack_path = dir.join(format!("pack-{}.pack", pack.checksum));
+    for extension in ["pack", "idx", "rev"] {
+        std::fs::hard_link(
+            pack.pack_path.with_extension(extension),
+            pack_path.with_extension(extension),
+        )?;
+    }
+    Ok(IngestedPack {
+        idx_path: pack_path.with_extension("idx"),
+        pack_path,
+        ..pack.clone()
+    })
+}
+
+fn empty_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.try_exists()? {
+        std::fs::remove_dir_all(dir)?;
+    }
+    std::fs::create_dir_all(dir)
+}
+
+fn checked(out: std::process::Output, name: &str) -> Result<Vec<u8>, GitError> {
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    Err(GitError::Subprocess {
+        cmd: format!("git {name}"),
+        status: out.status.code(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, GitError> + Send + 'static,
+) -> Result<T, GitError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn a_failed_delete_starts_again() -> std::io::Result<()> {
+        let parent = tempfile::TempDir::new()?;
+        let dir = PrivateDir::create(parent.path(), PUSH_PREFIX)?;
+        let path = dir.path().to_path_buf();
+        let closed = path.join("closed");
+        std::fs::create_dir(&closed)?;
+        std::fs::write(closed.join("file"), "text")?;
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        };
+        set_mode(&closed, 0o500)?;
+        std::thread::scope(|scope| {
+            let opened = scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(250));
+                set_mode(&closed, 0o700)
+            });
+            delete(dir);
+            opened.join().map_err(|_| std::io::Error::other("thread"))?
+        })?;
+        assert!(!path.exists());
+        Ok(())
+    }
+}

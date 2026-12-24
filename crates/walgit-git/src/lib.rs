@@ -14,6 +14,7 @@ pub mod pack_groups;
 pub mod pack_segments;
 pub mod packfile_uri;
 pub mod pkt;
+pub mod push_filter;
 pub mod receive;
 pub mod remote_access;
 pub mod repair;
@@ -1999,6 +2000,17 @@ impl LocalRepo {
         out: &mut Vec<u8>,
         selectors: Option<&[String]>,
     ) -> Result<(), GitError> {
+        self.advertise_refs_v0_with(service, out, selectors, &[])
+    }
+
+    /// [`Self::advertise_refs_v0`] with additional capabilities.
+    pub fn advertise_refs_v0_with(
+        &self,
+        service: Service,
+        out: &mut Vec<u8>,
+        selectors: Option<&[String]>,
+        extra: &[&str],
+    ) -> Result<(), GitError> {
         let mut snap = self.refs()?;
         if service == Service::UploadPack
             && let Some(selectors) = selectors
@@ -2007,7 +2019,11 @@ impl LocalRepo {
                 walgit_config::refs::selectors_match(selectors, &r.name, &snap.head_target)
             });
         }
-        let caps = capabilities_for(service, self.inner.format);
+        let mut caps = capabilities_for(service, self.inner.format);
+        for capability in extra {
+            caps.push(' ');
+            caps.push_str(capability);
+        }
         let caps_line = format!("\0{caps}\n");
 
         if snap.refs.is_empty() {
