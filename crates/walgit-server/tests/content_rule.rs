@@ -29,7 +29,7 @@ use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, RepoId};
 use walgit_proto::keys;
 use walgit_proto::v1::{ContentRange, FsckReport, RefTransaction, RefUpdate};
 use walgit_server::AppState;
-use walgit_server::content_fetch::{self, FetchRef, FetchRequest};
+use walgit_server::content_fetch::{self, FetchRef, FetchRequest, Rewrite};
 use walgit_server::maintain::{Unit, next_unit};
 use walgit_server::ops::{self, CompactOutcome, CompactRequest, compact_repo};
 use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER, Work, plan};
@@ -915,6 +915,11 @@ async fn an_invalid_request_starts_no_task_and_contacts_no_host() {
             "not valid at line",
         ),
         (
+            "an unknown rewrite",
+            with("rewrite", json!("force")),
+            "not valid at line",
+        ),
+        (
             "an unknown limit",
             body("limits", json!({"n": 1})),
             "not valid at line",
@@ -1105,6 +1110,7 @@ async fn only_an_equal_request_joins_the_running_fetch() {
         entry("refs/heads/side", &src.s1, "", &src.s1),
     );
     let mut body = request(&url, &[main, side]);
+    body["refs"][1]["rewrite"] = json!("stage");
     body["paths"] = json!(["*"]);
     body["limits"] = json!({"max_bytes": 1000, "timeout_seconds": 60});
     let with_token = |token: &str| {
@@ -1125,6 +1131,7 @@ async fn only_an_equal_request_joins_the_running_fetch() {
         ("/refs/1/sha", json!(src.c1)),
         ("/refs/1/expected_old", json!(src.c1)),
         ("/refs/1/content_from", json!(src.c1)),
+        ("/refs/1/rewrite", json!("accept")),
         ("/paths", json!(["*", "!b.txt"])),
         ("/paths", Value::Null),
         ("/limits/max_bytes", json!(999)),
@@ -1664,6 +1671,7 @@ fn fetch_ref(name: &str, sha: &str, expected_old: &str, content_from: &str) -> F
         sha: oid(sha),
         expected_old: (!expected_old.is_empty()).then(|| oid(expected_old)),
         content_from: oid(content_from),
+        rewrite: Rewrite::Stage,
     }
 }
 
@@ -2156,14 +2164,9 @@ async fn a_request_that_does_not_agree_with_the_history_changes_nothing() {
             "refs/heads/new: content_from is not in the history of sha",
         ),
         (
-            "a rewrite",
-            entry(MAIN, &src.r1, &src.c3, &src.r1),
-            "not a fast-forward",
-        ),
-        (
-            "an older commit",
-            entry(MAIN, &src.c2, &src.c3, &src.c2),
-            "not a fast-forward",
+            "a start that the rewrite does not have",
+            accept(entry(MAIN, &src.r1, &src.c3, &src.c3)),
+            "refs/heads/main: content_from is not in the history of sha",
         ),
     ];
     for (name, wrong, reason) in cases {
@@ -2180,16 +2183,10 @@ async fn a_request_that_does_not_agree_with_the_history_changes_nothing() {
         assert_eq!(manifest_bytes(&handle).await, before, "{name}");
     }
 
-    // A tag of a commit is permitted, and it does not move.
+    // A tag of a commit is permitted.
     let new_tag = request(&url, &[entry("refs/tags/v", &commit_tag, "", &src.c3)]);
     fetch(&server, "r", &new_tag).await.unwrap();
     assert_eq!(ref_at(&handle, "refs/tags/v"), Some(commit_tag.clone()));
-    let before = manifest_bytes(&handle).await;
-    let moved = request(&url, &[entry("refs/tags/v", &src.c4, &commit_tag, &src.c4)]);
-    let (status, text) = fetch(&server, "r", &moved).await.unwrap_err();
-    assert_eq!(status, 400, "{text}");
-    assert!(text.contains("not a fast-forward"), "{text}");
-    assert_eq!(manifest_bytes(&handle).await, before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2299,6 +2296,24 @@ async fn maintenance_and_a_new_host_keep_the_fetched_state() {
         (&value["blobs_fetched"], &value["absent_count"]),
         (&json!(2), &json!(1))
     );
+
+    // The branch goes back to an older commit and then forward again.
+    let saved = record(&copy).await;
+    let back = accept(entry(MAIN, &src.c3, &src.c5, &src.c3));
+    for (body, tip) in [
+        (back, &src.c3),
+        (entry(MAIN, &src.c5, &src.c3, &src.c3), &src.c5),
+    ] {
+        let value = fetch(&sibling, "r", &request(&url, &[body])).await.unwrap();
+        assert_eq!(results(&value), ["updated"]);
+        assert_eq!(value["blobs_fetched"], 0);
+        let now = record(&copy).await;
+        assert_eq!(now.absent, saved.absent);
+        assert_eq!(ref_at(&copy, MAIN).as_ref(), Some(tip));
+        // `c5` was here before the last fetch, so the remote did not prove it.
+        let range = [MAIN, &src.c3, &src.c3, &url].map(ToOwned::to_owned);
+        assert_eq!(now.ranges[0], range);
+    }
 }
 
 /// The remote behind a token. A server offers only `Bearer`, and `git` sends a user name
@@ -2994,4 +3009,323 @@ async fn a_request_cannot_increase_the_limits_of_the_host() {
     );
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert_eq!(manifest_bytes(&handle).await, before);
+}
+
+const STAGED: &str = "refs/staging/heads/main";
+
+fn accept(mut entry: Value) -> Value {
+    entry["rewrite"] = json!("accept");
+    entry
+}
+
+fn results(value: &Value) -> Vec<&str> {
+    let refs = value["refs"].as_array().unwrap().iter();
+    refs.map(|r| r["result"].as_str().unwrap()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewritten_branch_waits_until_the_caller_accepts_it() {
+    let src = source();
+    let new_blob = blob(&src, &src.r1, "a.txt");
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    fetch_c3(&server, &src, &url).await;
+    let ranges = record(&handle).await.ranges;
+
+    let staged = request(&url, &[entry(MAIN, &src.r1, &src.c3, &src.c3)]);
+    let value = fetch(&server, "r", &staged).await.unwrap();
+    let result = json!([{"name": MAIN, "sha": src.r1, "result": "staged"}]);
+    assert_eq!(value["refs"], result);
+    assert_eq!(value["blobs_fetched"], 0);
+    assert_eq!(value["absent_count"], 4);
+    let absent = [src.a1.as_str(), &src.a2, &src.old1, &new_blob];
+    let tips = [src.c3.as_str(), &src.r1];
+    for maintained in [false, true] {
+        if maintained {
+            for flags in [&[][..], &["connectivity"]] {
+                let (found, _) = audit(&server.state, &handle, flags).await;
+                assert_eq!((found.problems, found.missing.len()), (0, 0));
+            }
+            let (compacted, _) = op(&server.state, "r", "compact", &["force", "base"]).await;
+            compacted.unwrap();
+        }
+        let saved = record(&handle).await;
+        assert_eq!(saved.absent, sorted(&absent), "{maintained}");
+        assert_eq!(saved.ranges, ranges, "{maintained}");
+        assert_eq!(objects(&handle), reachable(&src, &tips, &absent));
+        assert_eq!(ref_at(&handle, MAIN).as_ref(), Some(&src.c3));
+        assert_eq!(ref_at(&handle, STAGED).as_ref(), Some(&src.r1));
+    }
+
+    // The same request again changes nothing.
+    let before = manifest_bytes(&handle).await;
+    let value = fetch(&server, "r", &staged).await.unwrap();
+    assert_eq!(
+        (results(&value), &value["seq"]),
+        (vec!["staged"], &json!(0))
+    );
+    let wrong = entry(MAIN, &src.r1, &src.c2, &src.r1);
+    for wrong in [wrong.clone(), accept(wrong)] {
+        let failed = fetch(&server, "r", &request(&url, &[wrong])).await;
+        let (status, text) = failed.unwrap_err();
+        assert_eq!(status, 409, "{text}");
+        assert!(text.starts_with("ref_conflict: refs/heads/main "), "{text}");
+    }
+    assert_eq!(manifest_bytes(&handle).await, before);
+
+    let accepted = accept(entry(MAIN, &src.r1, &src.c3, &src.r1));
+    let accepted = request(&url, &[accepted]);
+    let value = fetch(&server, "r", &accepted).await.unwrap();
+    assert_eq!(results(&value), ["updated"]);
+    assert_eq!(value["blobs_fetched"], 1);
+    let saved = record(&handle).await;
+    assert_eq!(saved.absent, sorted(&absent[..3]));
+    // `r1` was here before this fetch, which thus does not prove that the remote has it.
+    let range = [MAIN, &src.r1, &src.c3, &url].map(ToOwned::to_owned);
+    assert_eq!(saved.ranges, [range]);
+    assert_eq!(objects(&handle), reachable(&src, &tips, &absent[..3]));
+    assert_eq!(ref_at(&handle, MAIN).as_ref(), Some(&src.r1));
+    assert_eq!(ref_at(&handle, STAGED), None);
+    let (found, _) = audit(&server.state, &handle, &["connectivity"]).await;
+    assert_eq!((found.problems, found.missing.len()), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staging_ref_ends_when_its_branch_moves() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    fetch_c3(&server, &src, &url).await;
+    let (c2, c3, c4, r1) = (&src.c2, &src.c3, &src.c4, &src.r1);
+    // An older commit is also a rewrite.
+    let steps = [
+        (entry(MAIN, r1, c3, c3), "staged", c3, Some(r1)),
+        (entry(MAIN, c3, c3, c3), "unchanged", c3, Some(r1)),
+        (entry(MAIN, c2, c3, c3), "staged", c3, Some(c2)),
+        (entry(MAIN, c4, c3, c3), "updated", c4, None),
+    ];
+    for (n, (body, result, main, staged)) in (1..).zip(steps) {
+        let value = fetch(&server, "r", &request(&url, &[body])).await.unwrap();
+        assert_eq!(results(&value), [result], "step {n}");
+        drop(step("sync", handle.sync()).await.unwrap());
+        assert_eq!(ref_at(&handle, MAIN).as_ref(), Some(main), "step {n}");
+        assert_eq!(ref_at(&handle, STAGED).as_ref(), staged, "step {n}");
+    }
+
+    // The branch goes away while a rewrite waits, and then it comes back.
+    let staged = request(&url, &[entry(MAIN, r1, c4, c4)]);
+    fetch(&server, "r", &staged).await.unwrap();
+    let deleted = handle.publish_push_synced(None, ref_update(MAIN, c4, ""), HashMap::new());
+    step("delete", deleted).await.unwrap();
+    let new = request(&url, &[entry(MAIN, c3, "", c3)]);
+    let value = fetch(&server, "r", &new).await.unwrap();
+    assert_eq!(results(&value), ["updated"]);
+    drop(step("sync", handle.sync()).await.unwrap());
+    assert_eq!(ref_at(&handle, MAIN).as_ref(), Some(c3));
+    assert_eq!(ref_at(&handle, STAGED), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tag_moves_only_with_accept() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let (tag, staging) = ("refs/tags/v", "refs/staging/tags/v");
+    let new = request(&url, &[entry(tag, &src.c3, "", &src.c3)]);
+    fetch(&server, "r", &new).await.unwrap();
+    // `c4` is a descendant of `c3`, so a branch moves here without `accept`.
+    let moved = entry(tag, &src.c4, &src.c3, &src.c4);
+    let steps = [
+        (moved.clone(), "staged", &src.c3, Some(&src.c4)),
+        (accept(moved), "updated", &src.c4, None),
+    ];
+    for (body, result, present, staged) in steps {
+        let value = fetch(&server, "r", &request(&url, &[body])).await.unwrap();
+        assert_eq!(results(&value), [result]);
+        drop(step("sync", handle.sync()).await.unwrap());
+        assert_eq!(ref_at(&handle, tag).as_ref(), Some(present), "{result}");
+        assert_eq!(ref_at(&handle, staging).as_ref(), staged, "{result}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ref_policy_applies_to_a_rewrite_and_to_its_staging_ref() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let other = "refs/heads/other";
+    let refs = [MAIN, other].map(|name| entry(name, &src.c3, "", &src.c3));
+    fetch(&server, "r", &request(&url, &refs)).await.unwrap();
+    let refused = async |refs: &[Value], name: &str| {
+        let before = manifest_bytes(&handle).await;
+        let failed = fetch(&server, "r", &request(&url, refs)).await;
+        assert_eq!(
+            failed.unwrap_err(),
+            (403, format!("policy_refused: {name}"))
+        );
+        assert_eq!(manifest_bytes(&handle).await, before);
+    };
+    let passes = async |entry: Value, result: &str| {
+        let value = fetch(&server, "r", &request(&url, &[entry])).await.unwrap();
+        assert_eq!(results(&value), [result]);
+    };
+
+    put_policy(&server, &[MAIN], &["force-push"]).await;
+    let staged = entry(MAIN, &src.r1, &src.c3, &src.c3);
+    passes(staged.clone(), "staged").await;
+    // The protected branch is the second one: each rewrite is examined.
+    let both = [other, MAIN].map(|name| accept(entry(name, &src.r1, &src.c3, &src.r1)));
+    refused(&both, MAIN).await;
+
+    // The staging ref exists now, so another commit moves it.
+    put_policy(&server, &["refs/staging/**"], &["force-push"]).await;
+    let older = entry(MAIN, &src.c2, &src.c3, &src.c3);
+    refused(std::slice::from_ref(&older), STAGED).await;
+    put_policy(&server, &["refs/staging/**"], &["delete"]).await;
+    let forward = entry(MAIN, &src.c4, &src.c3, &src.c3);
+    refused(std::slice::from_ref(&forward), STAGED).await;
+    passes(older, "staged").await;
+
+    // A fast-forward is not a force.
+    put_policy(&server, &[MAIN], &["force-push"]).await;
+    passes(forward, "updated").await;
+}
+
+struct Staging {
+    src: Source,
+    url: String,
+    /// Its drop deletes the files that `handle` reads.
+    _server: Server,
+    handle: Arc<RepoHandle>,
+    outcome: Result<Value, content_fetch::FetchFailure>,
+}
+
+/// `main` is at `c3`, and a fetch creates a branch and stages `r1`. The ref `name` moves
+/// from `old` to `c2` before the publish.
+async fn stage_while(name: &str, old: impl Fn(&Source) -> &str) -> Staging {
+    let src = source();
+    let dir = tempfile::tempdir().unwrap();
+    let url = bare_remote(&src, dir.path(), false);
+    let bare = dir.path().join("r.git");
+    let spec = format!("{}:refs/heads/rewrite", src.r1);
+    git(
+        src.dir.path(),
+        &["push", "-q", bare.to_str().unwrap(), &spec],
+        "",
+    );
+    let (plain, waits) = ssh_scripts(dir.path());
+    let (server, handle) = empty_front(|_| {}).await;
+    let task = begin_fetch(&handle);
+    let reporter = task.reporter();
+    let first = direct_request(&url, &plain, fetch_ref(MAIN, &src.c3, "", &src.c3));
+    let first = content_fetch::run(&server.state, &handle, first, &reporter);
+    step("first fetch", Box::pin(first)).await.unwrap();
+
+    // Only the first ref needs contents, and the script waits before it sends them.
+    let mut second = direct_request(&url, &waits, fetch_ref(MAIN, &src.r1, &src.c3, &src.c3));
+    let new = fetch_ref("refs/heads/new", &src.c4, "", &src.c4);
+    second.refs.insert(0, new);
+    let second = content_fetch::run(&server.state, &handle, second, &reporter);
+    let other = async {
+        wait_until("second call", || dir.path().join("waiting").exists()).await;
+        let txn = ref_update(name, old(&src), &src.c2);
+        let published = handle.publish_push_synced(None, txn, HashMap::new());
+        let published = step("move", published).await.unwrap();
+        assert!(published.per_ref.iter().all(|(_, r)| r.is_ok()));
+        std::fs::write(dir.path().join("go"), "").unwrap();
+    };
+    let (value, ()) = tokio::join!(step("second fetch", Box::pin(second)), other);
+    drop(step("sync", handle.sync()).await.unwrap());
+    task.finish_ok("done", None);
+    Staging {
+        src,
+        url,
+        _server: server,
+        handle,
+        outcome: value.map(Option::unwrap),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_that_moves_stops_the_staging_of_its_rewrite() {
+    let staging = stage_while(MAIN, |src| &src.c3).await;
+    let (src, handle) = (&staging.src, &staging.handle);
+    let refused = staging.outcome.unwrap_err();
+    assert_eq!((refused.code, refused.status), ("ref_conflict", 409));
+    assert!(refused.text.starts_with("refs/heads/main "), "{refused}");
+    assert_eq!(ref_at(handle, MAIN).as_ref(), Some(&src.c2));
+    assert_eq!(ref_at(handle, STAGED), None);
+    assert_eq!(ref_at(handle, "refs/heads/new"), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staging_ref_that_moves_during_a_fetch_is_read_again() {
+    let staging = stage_while(STAGED, |_| "").await;
+    let (src, url, handle) = (&staging.src, &staging.url, &staging.handle);
+    let value = staging.outcome.unwrap();
+    assert_eq!(results(&value), ["updated", "staged"]);
+    assert_eq!(ref_at(handle, MAIN).as_ref(), Some(&src.c3));
+    assert_eq!(ref_at(handle, STAGED).as_ref(), Some(&src.r1));
+    assert_eq!(ref_at(handle, "refs/heads/new").as_ref(), Some(&src.c4));
+    let main = [MAIN, &src.c3, &src.c3, url].map(ToOwned::to_owned);
+    let new = ["refs/heads/new", &src.c4, &src.c4, url].map(ToOwned::to_owned);
+    assert_eq!(record(handle).await.ranges, [main, new]);
+    let events = Logs::get().fetches(url);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events[1].contains(" attempts=2 "), "{events:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_path_list_does_not_ask_for_the_replaced_history() {
+    let src = source();
+    let dir = tempfile::tempdir().unwrap();
+    let url = bare_remote(&src, dir.path(), false);
+    let bare = dir.path().join("r.git");
+    let spec = format!("{}:refs/heads/rewrite", src.r1);
+    git(
+        src.dir.path(),
+        &["push", "-q", bare.to_str().unwrap(), &spec],
+        "",
+    );
+    let ssh = dir.path().join("ssh");
+    script(&ssh, SSH_SCRIPT);
+    let (server, handle) = empty_front(|_| {}).await;
+    let task = begin_fetch(&handle);
+    let reporter = task.reporter();
+    let go = |r: FetchRef, paths: &[&str]| {
+        let mut req = direct_request(&url, &ssh, r);
+        req.paths = Some(paths.iter().map(ToString::to_string).collect());
+        let run = content_fetch::run(&server.state, &handle, req, &reporter);
+        step("run", Box::pin(run))
+    };
+    let list = ["*", "!b.txt"];
+    let staged = fetch_ref(MAIN, &src.r1, &src.c3, &src.c3);
+    let mut accepted = fetch_ref(MAIN, &src.r1, &src.c3, &src.r1);
+    accepted.rewrite = Rewrite::Accept;
+    for r in [fetch_ref(MAIN, &src.c3, "", &src.c3), staged, accepted] {
+        go(r, &list).await.unwrap();
+    }
+    let range = [MAIN, &src.r1, &src.c3, &url].map(ToOwned::to_owned);
+    let saved = record(&handle).await;
+    assert_eq!(saved.ranges, [range]);
+    let absent = [src.a1.as_str(), &src.a2, &src.b3, &src.old1];
+    assert_eq!(saved.absent, sorted(&absent));
+
+    // The remote deletes the replaced history. Only `c3` has the file `b.txt`.
+    git(&bare, &["update-ref", "-d", "refs/keep/all"], "");
+    git(&bare, &["repack", "-adq"], "");
+    git(&bare, &["prune", "--expire=now"], "");
+    let present = git(
+        &bare,
+        &["cat-file", "--batch-check"],
+        &format!("{}\n", src.b3),
+    );
+    assert!(present.ends_with(" missing"), "{present}");
+
+    let side = fetch_ref("refs/heads/side", &src.s1, "", &src.s1);
+    let value = go(side, &["*"]).await.unwrap().unwrap();
+    assert_eq!(value["blobs_fetched"], 3);
+    let saved = record(&handle).await;
+    assert_eq!(saved.absent, sorted(&[&src.a2, &src.b3]));
+    assert_eq!(saved.paths, ["*"]);
 }

@@ -73,6 +73,19 @@ struct RefBody {
     /// Empty: the ref must not exist.
     expected_old: String,
     content_from: String,
+    #[serde(default)]
+    rewrite: Rewrite,
+}
+
+/// What to do with a move that is not a fast-forward.
+#[derive(Deserialize, Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Rewrite {
+    /// The ref stays. A staging ref gets the new commit without contents.
+    #[default]
+    Stage,
+    /// The ref moves.
+    Accept,
 }
 
 #[derive(Deserialize, Default)]
@@ -103,6 +116,7 @@ pub struct FetchRef {
     pub expected_old: Option<ObjectId>,
     /// The first commit with contents.
     pub content_from: ObjectId,
+    pub rewrite: Rewrite,
 }
 
 /// Why a fetch gave no result. The text is a constant, a ref name or an object ID: never
@@ -402,7 +416,7 @@ impl FetchRequest {
         let entry = |r: &FetchRef| {
             let old = r.expected_old.map(|id| id.to_string());
             let (sha, from) = (r.sha.to_string(), r.content_from.to_string());
-            json!([r.name, sha, old, from])
+            json!([r.name, sha, old, from, r.rewrite == Rewrite::Accept])
         };
         let refs: Vec<_> = self.refs.iter().map(entry).collect();
         let text = json!({
@@ -423,6 +437,7 @@ impl FetchRef {
             sha,
             expected_old,
             content_from,
+            rewrite,
         } = body;
         // `HEAD` is a valid name for `validate_ref_name`, but it is not an own ref.
         if name == "HEAD" || walgit_git::validate_ref_name(&name).is_err() {
@@ -445,7 +460,36 @@ impl FetchRef {
             sha: id(&sha, "sha is not an object ID")?,
             expected_old,
             content_from: id(&content_from, "content_from is not an object ID")?,
+            rewrite,
         })
+    }
+
+    fn staging(&self) -> String {
+        let name = self.name.strip_prefix("refs/").unwrap_or(&self.name);
+        format!("{STAGING}{name}")
+    }
+}
+
+/// What a fetch does with one ref.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Move {
+    /// Only the contents or the start can change.
+    None,
+    /// A new ref or a fast-forward.
+    Forward,
+    /// The ref leaves its history.
+    Rewrite,
+    /// The ref stays, and its staging ref gets the commit.
+    Stage,
+}
+
+impl Move {
+    fn result(self) -> &'static str {
+        match self {
+            Move::None => "unchanged",
+            Move::Forward | Move::Rewrite => "updated",
+            Move::Stage => "staged",
+        }
     }
 }
 
@@ -602,6 +646,8 @@ struct Base {
     absent: Arc<AbsentSet>,
     /// All present refs.
     refs: Vec<ObjectId>,
+    /// The present commits of the staging refs that belong to the request.
+    staging: HashMap<String, String>,
 }
 
 impl Fetch<'_> {
@@ -621,6 +667,8 @@ impl Fetch<'_> {
         let snapshot = local.refs_arc()?;
         let refs = snapshot.refs.iter();
         let refs = refs.filter_map(|r| ObjectId::from_hex(r.oid.as_bytes()).ok());
+        let staging = self.req.refs.iter().map(FetchRef::staging);
+        let staging = staging.filter_map(|name| view.get(&name).map(|id| (name, id)));
 
         let mut base = Base {
             manifest,
@@ -629,6 +677,7 @@ impl Fetch<'_> {
             paths: Vec::new(),
             absent: Arc::default(),
             refs: refs.collect(),
+            staging: staging.collect(),
         };
         if let Some(record) = record {
             base.paths.clone_from(&record.paths);
@@ -763,36 +812,73 @@ impl Fetch<'_> {
             .collect())
     }
 
-    /// The updates of the refs. Each start commit is the new commit or its ancestor.
-    async fn updates(&self, commits: &HashMap<ObjectId, ObjectId>) -> Result<Vec<RefUpdate>, Stop> {
-        let mut updates = Vec::with_capacity(self.req.refs.len());
-        for r in &self.req.refs {
-            let invalid = |reason: &str| FetchFailure::invalid(format!("{}: {reason}", r.name));
-            let Some(tip) = commits.get(&r.sha) else {
-                return Err(invalid("sha is not a commit").into());
-            };
-            if let Some(old) = r.expected_old.filter(|old| *old != r.sha) {
-                // The ref policy treats each move of a tag as a force.
-                let tag = r.name.starts_with("refs/tags/");
-                if tag || !self.is_ancestor(&old, &r.sha).await? {
-                    return Err(invalid("the move is not a fast-forward").into());
-                }
-            }
-            let inside = match commits.get(&r.content_from) {
-                Some(from) => from == tip || self.is_ancestor(from, tip).await?,
-                None => false,
+    /// An error of `git` gives a rewrite, which stays in a staging ref by default.
+    async fn movement(&self, r: &FetchRef) -> Result<Move, Stop> {
+        let Some(old) = r.expected_old else {
+            return Ok(Move::Forward);
+        };
+        if old == r.sha {
+            return Ok(Move::None);
+        }
+        // The ref policy treats each move of a tag as a force.
+        let tag = r.name.starts_with("refs/tags/");
+        if !tag && self.is_ancestor(&old, &r.sha).await? {
+            return Ok(Move::Forward);
+        }
+        Ok(match r.rewrite {
+            Rewrite::Stage => Move::Stage,
+            Rewrite::Accept => Move::Rewrite,
+        })
+    }
+
+    /// Each start commit is the new commit or its ancestor. A staged commit has no start.
+    async fn check_starts(
+        &self,
+        refs: &[&FetchRef],
+        commits: &HashMap<ObjectId, ObjectId>,
+    ) -> Result<(), Stop> {
+        for r in refs {
+            let inside = match (commits.get(&r.content_from), commits.get(&r.sha)) {
+                (Some(from), Some(tip)) => from == tip || self.is_ancestor(from, tip).await?,
+                _ => false,
             };
             if !inside {
-                return Err(invalid("content_from is not in the history of sha").into());
+                let text = format!("{}: content_from is not in the history of sha", r.name);
+                return Err(FetchFailure::invalid(text).into());
             }
+        }
+        Ok(())
+    }
+
+    /// The entry of a staged ref has two equal values: the publisher then checks
+    /// `expected_old` also for a ref that does not move.
+    fn updates(&self, moves: &[Move], staging: &HashMap<String, String>) -> Vec<RefUpdate> {
+        let mut updates = Vec::with_capacity(self.req.refs.len());
+        for (r, kind) in self.req.refs.iter().zip(moves) {
+            let old = r.expected_old.map(|id| id.to_string()).unwrap_or_default();
+            let sha = r.sha.to_string();
+            let name = r.staging();
+            let present = staging.get(&name).cloned();
+            // A ref that moves makes its staging ref obsolete.
+            let (new, staged) = match kind {
+                Move::None => (sha, None),
+                Move::Forward | Move::Rewrite => (sha, present.map(|old| (old, String::new()))),
+                Move::Stage => (old.clone(), Some((present.unwrap_or_default(), sha))),
+            };
             updates.push(RefUpdate {
                 name: r.name.clone(),
-                old_oid: r.expected_old.map(|id| id.to_string()).unwrap_or_default(),
-                new_oid: r.sha.to_string(),
+                old_oid: old,
+                new_oid: new,
                 ..Default::default()
             });
+            updates.extend(staged.map(|(old_oid, new_oid)| RefUpdate {
+                name,
+                old_oid,
+                new_oid,
+                ..Default::default()
+            }));
         }
-        Ok(updates)
+        updates
     }
 }
 
@@ -804,6 +890,7 @@ struct Ready {
     pack: Option<IngestedPack>,
     txn: RefTransaction,
     absent: AbsentUpdate,
+    moves: Vec<Move>,
 }
 
 impl Fetch<'_> {
@@ -835,46 +922,57 @@ impl Fetch<'_> {
             return Err(FetchFailure::invalid(text).into());
         }
         self.scratch.check_no_contents().await?;
+        let mut moves = Vec::with_capacity(self.req.refs.len());
+        for r in &self.req.refs {
+            moves.push(self.movement(r).await?);
+        }
+        // A staged ref keeps its present range, so it is here a ref without a change.
+        let set = self.req.refs.iter().zip(&moves);
+        let set = set.filter(|(_, kind)| **kind != Move::Stage);
+        let set: Vec<&FetchRef> = set.map(|(r, _)| r).collect();
+        self.check_starts(&set, &commits).await?;
         let mut txn = RefTransaction {
-            updates: self.updates(&commits).await?,
+            updates: self.updates(&moves, &base.staging),
             atomic: true,
             ..Default::default()
         };
-        self.check_policy(&txn).await?;
+        self.check_policy(&txn, &moves).await?;
 
-        let ranges = self.ranges(&base, &commits, &fetched).await?;
+        let ranges = self.ranges(&base, &set, &commits, &fetched).await?;
         let paths = self.req.paths.clone().unwrap_or_else(|| base.paths.clone());
         let list = PathList::parse(&paths).map_err(|e| FetchFailure::internal(&e))?;
         let new_list = paths != base.paths;
 
-        // The remote learns no private ID, so a range that stays uses its last fetch and
-        // the check at the end uses its present ref.
-        let named: HashSet<&str> = self.req.refs.iter().map(|r| r.name.as_str()).collect();
-        let mut wanted: Vec<Span> = self
-            .req
-            .refs
-            .iter()
-            .map(|r| (r.content_from, r.sha))
-            .collect();
+        let named: HashSet<&str> = set.iter().map(|r| r.name.as_str()).collect();
+        let wanted: Vec<Span> = set.iter().map(|r| (r.content_from, r.sha)).collect();
         let mut checked = wanted.clone();
-        let others = base
-            .ranges
-            .iter()
-            .filter(|r| !named.contains(r.name.as_str()));
-        for range in others.filter(|_| new_list) {
+        let mut others: Vec<[Span; 2]> = Vec::new();
+        let stay = base.ranges.iter();
+        let stay = stay.filter(|r| !named.contains(r.name.as_str()));
+        for range in stay.filter(|_| new_list) {
+            let Some(tip) = base.tips.get(&range.name) else {
+                continue;
+            };
             let from = parse_id(&range.content_from)?;
+            checked.push((from, *tip));
             if range.remote == remote {
-                wanted.push((from, parse_id(&range.fetched)?));
-            }
-            if let Some(tip) = base.tips.get(&range.name) {
-                checked.push((from, *tip));
+                others.push([(from, parse_id(&range.fetched)?), (from, *tip)]);
             }
         }
 
         self.reporter.notice("fetching contents");
         let (dir, rule) = (self.scratch.fetch_dir(), list.clone());
         let (required, missing) = blocking(move || {
-            let required = required_contents(&dir, &wanted, &rule)?;
+            let mut required = required_contents(&dir, &wanted, &rule)?;
+            // The remote learns no private ID, so a range that stays asks only for the
+            // contents of its last fetch. After a rewrite, this can be the old history.
+            for [fetched, present] in others {
+                let fetched = required_contents(&dir, &[fetched], &rule)?;
+                let present = required_contents(&dir, &[present], &rule)?;
+                let both = fetched.as_slice().iter().filter(|id| present.contains(id));
+                let ids = both.chain(required.as_slice()).copied();
+                required = AbsentSet::from_unsorted(ids.collect());
+            }
             let missing = missing_contents(&dir, &required)?;
             Ok((required, missing))
         })
@@ -920,16 +1018,26 @@ impl Fetch<'_> {
         };
         let absent = AbsentUpdate::new(&base.manifest, record);
         let pack = self.install(pack).await?;
-        Ok(Ready { pack, txn, absent })
+        Ok(Ready {
+            pack,
+            txn,
+            absent,
+            moves,
+        })
     }
 }
 
 impl Fetch<'_> {
     /// A protected ref stops only an update that moves it.
-    async fn check_policy(&self, txn: &RefTransaction) -> Result<(), Stop> {
+    async fn check_policy(&self, txn: &RefTransaction, moves: &[Move]) -> Result<(), Stop> {
         let policy = crate::policy::load(&self.st.store, self.handle.id()).await;
         let policy = policy.map_err(|e| FetchFailure::internal(&e))?;
-        let result = crate::policy::evaluate(&policy, &self.req.principal, txn, |_| false);
+        let rewritten = self.req.refs.iter().zip(moves);
+        let rewritten = rewritten.filter(|(_, kind)| **kind == Move::Rewrite);
+        let rewritten: HashSet<_> = rewritten.map(|(r, _)| r.name.as_str()).collect();
+        let force =
+            |u: &RefUpdate| u.name.starts_with(STAGING) || rewritten.contains(u.name.as_str());
+        let result = crate::policy::evaluate(&policy, &self.req.principal, txn, force);
         let denied = result.per_ref.iter().filter(|(_, r)| r.is_err());
         let denied: Vec<_> = denied.map(|(name, _)| name.as_str()).collect();
         if denied.is_empty() {
@@ -943,18 +1051,19 @@ impl Fetch<'_> {
     async fn ranges(
         &self,
         base: &Base,
+        set: &[&FetchRef],
         commits: &HashMap<ObjectId, ObjectId>,
         fetched: &[ObjectId],
     ) -> Result<Vec<ContentRange>, Stop> {
         let from_remote = |id: &ObjectId| self.proved.contains(id) || fetched.contains(id);
         // `git` reads a tag as its commit, but the tag itself can be private.
-        let open = self.req.refs.iter().map(|r| r.sha);
+        let open = set.iter().map(|r| r.sha);
         let open = open.filter(|id| !from_remote(id) && commits.get(id) == Some(id));
         let open: Vec<_> = open.collect();
         let known = self.known_to_remote(&open, fetched).await?;
 
         let mut ranges = base.ranges.clone();
-        for r in &self.req.refs {
+        for r in set {
             let old = ranges.iter().position(|range| range.name == r.name);
             let mut range = old.map(|n| ranges.swap_remove(n)).unwrap_or_default();
             range.name.clone_from(&r.name);
@@ -993,7 +1102,12 @@ impl Fetch<'_> {
             ("agent".to_owned(), "walgit content-fetch".to_owned()),
             ("remote".to_owned(), self.req.remote.as_str().to_owned()),
         ]);
-        let Ready { pack, txn, absent } = ready;
+        let Ready {
+            pack,
+            txn,
+            absent,
+            moves,
+        } = ready;
         let publish = self
             .handle
             .publish_push_with_absent(pack, txn, meta, absent, false);
@@ -1002,12 +1116,14 @@ impl Fetch<'_> {
         let refused = published.per_ref.iter().filter(|(_, r)| r.is_err());
         let moved = |r: &Result<(), RefError>| matches!(r, Err(RefError::Conflict { .. }));
         if let Some((name, _)) = refused.max_by_key(|(_, r)| moved(r)) {
+            // The caller gave no value for a staging ref: read its new value.
+            if name.starts_with(STAGING) {
+                return Err(Stop::RecordChanged);
+            }
             return Err(ref_conflict(name).into());
         }
-        let refs = self.req.refs.iter().map(|r| {
-            let same = r.expected_old == Some(r.sha);
-            let result = if same { "unchanged" } else { "updated" };
-            json!({ "name": r.name, "sha": r.sha.to_string(), "result": result })
+        let refs = self.req.refs.iter().zip(&moves).map(|(r, kind)| {
+            json!({ "name": r.name, "sha": r.sha.to_string(), "result": kind.result() })
         });
         Ok(json!({
             "seq": published.seq,
