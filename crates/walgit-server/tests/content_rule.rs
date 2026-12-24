@@ -5790,6 +5790,82 @@ fn an_audit_stops_its_walk_at_the_time_limit() {
     walks.check_end(runtime, ended);
 }
 
+/// The other writer adds a ref and its pack on the same host, between two reads of the
+/// first state of the fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publish_during_the_start_of_a_fetch_does_not_end_it() {
+    let src = source();
+    let dir = tempfile::tempdir().unwrap();
+    let url = bare_remote(&src, dir.path(), false);
+    let (ssh, _) = ssh_scripts(dir.path());
+    let private = commit_files(&src, &src.c3, &[("private.txt", Some("private\n"))]);
+    let server = front_with(|_| {}).await;
+    let first = store_with(&server, &src, "r", &[&src.a1]).await;
+    permit(&first, MAIN, &src.c3, &[&src.a1], &["**"]).await;
+
+    // Only a host that did not write the record must read it from the store.
+    let (_cache, link, state) = second_host(&server).await;
+    let id = RepoId::new("o", "r").unwrap();
+    let handle = step("open", state.registry.open(&id)).await.unwrap();
+    drop(step("sync", handle.sync()).await.unwrap());
+    let record = handle.manifest().absent_blobs.clone().unwrap();
+    let gate = link.gate_next("get", &record.key);
+    let task = begin_fetch(&handle);
+    let reporter = task.reporter();
+    let req = direct_request(&url, &ssh, fetch_ref(MAIN, &src.c4, &src.c3, &src.c3));
+    let run = content_fetch::run(&state, &handle, req, &reporter);
+    let publish = async {
+        step("read of the record", gate.entered()).await;
+        let txn = ref_update(NEXT, "", &private);
+        Box::pin(publish_without(&handle, &src, txn, &[])).await;
+        gate.release();
+    };
+    let (result, ()) = tokio::join!(step("run", Box::pin(run)), publish);
+    result.unwrap();
+    assert_eq!(ref_at(&handle, MAIN).as_deref(), Some(&*src.c4));
+    assert_eq!(ref_at(&handle, NEXT).as_deref(), Some(&*private));
+}
+
+/// While the fetch gets the pack of one publish, another request brings the manifest of the
+/// next publish without its pack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_manifest_during_the_start_of_a_fetch_does_not_end_it() {
+    let src = source();
+    let dir = tempfile::tempdir().unwrap();
+    let url = bare_remote(&src, dir.path(), false);
+    let (ssh, _) = ssh_scripts(dir.path());
+    let one = commit_files(&src, &src.c3, &[("one.txt", Some("private one\n"))]);
+    let two = commit_files(&src, &src.c3, &[("two.txt", Some("private two\n"))]);
+    let server = front_with(|c| c.wal.prefetch_packs = false).await;
+    let first = store_with(&server, &src, "r", &[&src.a1]).await;
+    permit(&first, MAIN, &src.c3, &[&src.a1], &["**"]).await;
+
+    let (_cache, link, state) = second_host(&server).await;
+    let id = RepoId::new("o", "r").unwrap();
+    let handle = step("open", state.registry.open(&id)).await.unwrap();
+    drop(step("sync", handle.sync()).await.unwrap());
+    let known = handle.manifest().packs.clone();
+    publish_commit(&first, &src, "refs/heads/one", &one).await;
+    let packs = first.manifest().packs.clone();
+    let new = packs.iter().find(|p| !known.contains(p)).unwrap();
+    let gate = link.gate_next("get", &new.checksum);
+
+    let task = begin_fetch(&handle);
+    let reporter = task.reporter();
+    let req = direct_request(&url, &ssh, fetch_ref(MAIN, &src.c4, &src.c3, &src.c3));
+    let run = content_fetch::run(&state, &handle, req, &reporter);
+    let publish = async {
+        step("download", gate.entered()).await;
+        publish_commit(&first, &src, "refs/heads/two", &two).await;
+        drop(step("sync refs", handle.sync_refs()).await.unwrap());
+        assert_eq!(ref_at(&handle, "refs/heads/two").as_deref(), Some(&*two));
+        gate.release();
+    };
+    let (result, ()) = tokio::join!(step("run", Box::pin(run)), publish);
+    result.unwrap();
+    assert_eq!(ref_at(&handle, MAIN).as_deref(), Some(&*src.c4));
+}
+
 // ---------------------------------------------------------------------------
 // Special files that arrive after their tree
 // ---------------------------------------------------------------------------

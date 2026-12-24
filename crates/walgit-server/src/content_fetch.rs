@@ -30,7 +30,7 @@ use walgit_git::remote_access::{
 };
 use walgit_git::special_files::SpecialFiles;
 use walgit_git::stop::{StopSignal, stoppable};
-use walgit_git::{AbsentMode, AbsentSet, GitError, IngestedPack, ObjectId, RepoId};
+use walgit_git::{AbsentMode, AbsentSet, GitError, IngestedPack, ObjectId, RefView, RepoId};
 use walgit_proto::v1::{ContentRange, Manifest, RefTransaction, RefUpdate};
 use walgit_store::util::backoff;
 use walgit_wal::tasks::{TaskState, draining};
@@ -662,18 +662,32 @@ struct Base {
 impl Fetch<'_> {
     /// Synchronizes and links the live packs. The guard of the sync keeps the packs until
     /// the links exist. A second guard here can block forever behind a waiting writer.
+    /// Another request can bring a manifest whose packs are not here yet: then this syncs
+    /// again. A sync does not bring a base pack that this host reads from the store.
     async fn base(&self) -> Result<Base, Stop> {
-        let guard = self.handle.sync().await?;
-        let manifest = guard.manifest();
+        let mut guard = self.handle.sync().await?;
+        let mut attempt = 1;
+        let (snapshot, manifest, packs) = loop {
+            let (refs, manifest) = self.handle.refs_and_manifest().await?;
+            let (repo, named) = (self.handle.local().clone(), Arc::clone(&manifest));
+            match blocking(move || Ok(live_packs(&repo, &named.packs))).await? {
+                Err(GitError::AbsentPack { .. })
+                    if attempt < MAX_ATTEMPTS && self.handle.remote_served().is_empty() => {}
+                packs => break (refs, manifest, packs?),
+            }
+            attempt += 1;
+            drop(guard);
+            let wait = backoff(attempt, Duration::from_millis(50), Duration::from_secs(2));
+            tokio::time::sleep(wait).await;
+            guard = self.handle.sync().await?;
+        };
         let record = self.handle.load_absent(&manifest).await?;
-        let local = self.handle.local();
-        let view = local.ref_view()?;
+        let view = RefView::new(Arc::clone(&snapshot));
         for r in &self.req.refs {
             if view.get(&r.name) != r.expected_old.map(|id| id.to_string()) {
                 return Err(ref_conflict(&r.name).into());
             }
         }
-        let snapshot = local.refs_arc()?;
         let refs = snapshot.refs.iter();
         let refs = refs.filter_map(|r| ObjectId::from_hex(r.oid.as_bytes()).ok());
         let staging = self.req.refs.iter().map(FetchRef::staging);
@@ -699,8 +713,6 @@ impl Fetch<'_> {
                 }
             }
         }
-        let (repo, manifest) = (local.clone(), Arc::clone(&base.manifest));
-        let packs = blocking(move || Ok(live_packs(&repo, &manifest.packs)?)).await?;
         self.scratch.link_live(packs, ()).await?;
         drop(guard);
         Ok(base)
