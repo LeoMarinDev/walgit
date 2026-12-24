@@ -1717,6 +1717,31 @@ webhook_secret = "s"
             .to_string();
         assert!(err.contains("[content_fetch]"), "{err}");
     }
+
+    #[test]
+    fn a_content_fetch_has_a_size_limit_and_a_time_limit() {
+        let limits = |text: &str| {
+            let fetch = Config::parse(text).unwrap().content_fetch;
+            (fetch.max_bytes.as_u64(), fetch.timeout.as_secs())
+        };
+        assert_eq!(limits(""), (2_147_483_648, 1800));
+        // A section that sets one value keeps the default of the others.
+        assert_eq!(
+            limits("[content_fetch]\nmax_bytes = \"1KiB\"\n"),
+            (1024, 1800)
+        );
+        assert_eq!(
+            limits("[content_fetch]\ntimeout = \"90s\"\n"),
+            (2_147_483_648, 90)
+        );
+        for (line, name) in [
+            ("max_bytes = \"0B\"", "content_fetch.max_bytes"),
+            ("timeout = \"0s\"", "content_fetch.timeout"),
+        ] {
+            let err = Config::parse(&format!("[content_fetch]\n{line}\n")).unwrap_err();
+            assert!(err.to_string().contains(name), "{line}: {err}");
+        }
+    }
 }
 
 /// Negotiated static delivery thresholds. Foundation only: no URI emission yet.
@@ -1736,11 +1761,25 @@ impl Default for PackfileUriConfig {
 }
 
 /// Access to remotes that a caller names. Host-only: a repository setting cannot change it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ContentFetchConfig {
     /// Hosts that can have a private address or use `http`. Empty: none.
     pub private_hosts: Vec<String>,
+    /// Upper limit for the received files of one content fetch. A request can only decrease it.
+    pub max_bytes: ByteSize,
+    /// Upper limit for the time of one content fetch. A request can only decrease it.
+    #[serde(with = "humantime_serde")]
+    pub timeout: Duration,
+}
+impl Default for ContentFetchConfig {
+    fn default() -> Self {
+        Self {
+            private_hosts: Vec::new(),
+            max_bytes: ByteSize::gib(2),
+            timeout: Duration::from_mins(30),
+        }
+    }
 }
 
 impl ContentFetchConfig {
@@ -1757,6 +1796,14 @@ impl ContentFetchConfig {
                 "content_fetch.private_hosts: {host:?} is not a lowercase host name or an IP address without port and brackets"
             );
         }
+        anyhow::ensure!(
+            self.max_bytes.as_u64() > 0,
+            "content_fetch.max_bytes must be greater than 0"
+        );
+        anyhow::ensure!(
+            !self.timeout.is_zero(),
+            "content_fetch.timeout must be greater than 0"
+        );
         Ok(())
     }
 }

@@ -150,7 +150,7 @@ and answers in one of two ways, chosen by the server:
   working; this is the normal case.
 * **`text/event-stream`** otherwise: a sequence of packets, then exactly one
   terminal packet. Standard packet names (shared by every streaming endpoint,
-  including `…/tasks/{id}` and `POST …/ops/{op}`):
+  including `…/tasks/{id}`, `POST …/ops/{op}` and `POST …/content-fetch`):
 
 | `event:` | `data:` (JSON) | Meaning |
 |---|---|---|
@@ -188,12 +188,16 @@ Anything long-running is a **task** with a unique id, discoverable per repo:
 * `POST …/ops/{op}?params` (write permission) → starts a maintenance task and
   returns the same attach stream; if the same `(repo, kind)` is already
   running, the response attaches to it instead of starting a second one.
+* `POST …/content-fetch` (write permission) → starts a fetch and returns the
+  same attach stream. An equal request attaches to the running fetch, also with
+  another credential. A different request gets `409 fetch_running`.
 
 `TaskRecord`: `{id, kind, repo, hostname, started, finished?, elapsed_ms,
 ok?: bool, summary, progress?: {label,done,total?,unit,percent?},
 log_tail: [string], params?: {…}}`; `ok` absent = running. Kinds today:
 `materialize`, `remote-index`, `fsck`, `compact`, `checkpoint`,
-`sync`, `rematerialize`.
+`sync`, `rematerialize`, `content-fetch`. The `params` of a `content-fetch` are
+only `request` (a digest without the credential), `remote` and `refs` (a number).
 
 ## 3. Ref + path resolution (`{rest...}` routes)
 
@@ -523,6 +527,86 @@ bootstrap, reconciled, size_bytes}`, `packs{live, live_bytes, pushes}`,
 `maintenance{maintainers[{host, disk, max_pack_bytes, last_pass_age_secs, alive, passes, last_unit}], orphaned}`,
 `compactions[]`, `node{…counters}`. Arrays `[]` when empty.
 
+### `POST /{owner}/{repo}/api/content-fetch`
+
+Fetches refs of a remote in two steps: first the commits and trees, then only
+the selected file contents. Needs the write permission. The SDK has no method
+for it, because the body can have a credential.
+
+```json
+{
+  "remote": "https://git.example.org/o/r.git",
+  "credential": { "kind": "https_token", "username": "robot", "token": "…" },
+  "refs": [
+    {
+      "name": "refs/heads/main",
+      "sha": "<commit>",
+      "expected_old": "<commit>",
+      "content_from": "<commit>"
+    }
+  ],
+  "paths": ["src/**", "!src/generated/**"],
+  "limits": { "max_bytes": 1073741824, "timeout_seconds": 600 }
+}
+```
+
+- `remote`, `credential`: as for `POST /api/v1/remote-refs`.
+- `refs`: 1 to 1000 entries with different names. `HEAD` and names below
+  `refs/staging/` are errors.
+  - `sha`: the new commit. The remote must have it, or it must be here already.
+  - `expected_old`: the present commit of the ref. `""`: the ref must not exist.
+    The move must be a fast-forward. A tag cannot move.
+  - `content_from`: the first commit with contents. It is `sha` or an ancestor
+    of `sha`. The contents of older commits can be absent.
+- `paths`: which files get their contents. Without the field, the saved list of
+  the repository applies. A new list applies to all refs of earlier fetches.
+- `limits`: can only decrease `content_fetch.max_bytes` and
+  `content_fetch.timeout` of the host.
+
+The answer is always a stream (§2b). One publish changes the refs, the objects
+and the record of the absent contents, so an error changes nothing. `result`:
+
+```json
+{
+  "task": { "kind": "content-fetch", "ok": true },
+  "value": {
+    "seq": 7,
+    "refs": [{ "name": "refs/heads/main", "sha": "<commit>", "result": "updated" }],
+    "bytes": 48213,
+    "blobs_fetched": 12,
+    "absent_count": 340
+  }
+}
+```
+
+`result` of a ref is `updated` or `unchanged`. `bytes` is the size of the new
+pack, `absent_count` is the number of absent contents in the repository.
+
+An error before the start of the task is plain text with the status. A later
+error is the `error` packet with the same status and text, `<code>: <reason>`.
+It never has a credential or text from the remote.
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `invalid_request` | The body, a ref, a path pattern or a limit is not valid; the move is not a fast-forward; `sha` is not a commit; `content_from` is not in the history of `sha` |
+| 403 | | No write permission |
+| 403 | `policy_refused` | The ref policy refuses the named refs |
+| 404 | | The repository does not exist |
+| 409 | `ref_conflict` | The named ref is not at `expected_old` |
+| 409 | `fetch_running` | A different fetch runs for this repository |
+| 409 | `record_conflict` | Other writers changed the record in each of 10 attempts |
+| 413 | `limit_exceeded` | A body above 1 MiB, or the received files are above `max_bytes` |
+| 422 | `remote_refused` | As for `POST /api/v1/remote-refs` |
+| 422 | `filter_unsupported` | The remote ignores the filter and sends all contents |
+| 500 | `internal` | The cause is only in the log of the host |
+| 502 | `remote_failed` | As for `POST /api/v1/remote-refs`, or the received objects are not valid |
+| 502 | `required_blob_absent` | The remote did not send the named contents |
+| 503 | `draining`, `wrong_host` | The host stops, or it does not write this repository. `Retry-After: 15` |
+| 504 | `limit_exceeded` | The time is over. It includes the wait for one of the 4 places that all callers of a process share. |
+
+A host that stops also interrupts a running fetch. Then the summary of the task
+starts with `interrupted`, and the client sends the request again.
+
 ### Service routes (not for the browser)
 
 `POST /_events/notify` is the events bridge's wake-up (`docs/EVENTS.md`): the
@@ -552,8 +636,8 @@ redelivers). Never cached, never served to the SPA.
 - Reads must be as fresh as a `git fetch` from the same host would be:
   after a push is acknowledged, the next API call (any node) reflects it.
 - Writes on the JSON surface need a token with the matching permission:
-  write for `PUT /{o}/{r}/api` (create), `POST …/ops/{op}` and
-  `POST /api/v1/remote-refs`, admin for
+  write for `PUT /{o}/{r}/api` (create), `POST …/ops/{op}`,
+  `POST …/content-fetch` and `POST /api/v1/remote-refs`, admin for
   `DELETE /{o}/{r}/api`, `PUT|DELETE …/policy` and `PUT|DELETE …/settings`
   (D24: write is push, not admin). Content moves over git
   (`git-receive-pack`) and LFS, never through JSON.
@@ -566,6 +650,7 @@ GET /api/v1/me                                  → 200 {principal,write,anonymo
 GET /api/v1/owners                              → 200 [..]   ([] when empty)
 GET /api/v1/owners/nobody/repos                 → 200 []
 POST /api/v1/remote-refs {"remote": "https://…"} → 200 {head,refs:[{name,sha,peeled}]}; no-store | 403 without the write permission
+POST /o/r/api/content-fetch {"remote","refs":[…]} → 200 event stream | 400 invalid_request | 403 without the write permission
 GET /o/r/api                                    → 200 {owner,name,full_name,head,branches,tags,clone_url,html_url,api_url}; SWR + ETag "<head sha>"
 GET /o/r/api-browser/refs                           → same handlers (browser lane)
 OPTIONS /api/v1/… (Origin ∈ cors_origins)       → 204 + Access-Control-Allow-{Origin,Credentials,Methods,Headers}

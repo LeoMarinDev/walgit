@@ -223,3 +223,6 @@ max_uris_per_fetch = 64           # complete sets only; over-cap selections fall
 [content_fetch]                   # remotes that a caller names; host-only, a repository setting cannot change it
 private_hosts = []                # hosts that can have a private address or use http, for example ["git.internal", "10.0.0.5"];
                                   # exact names in lowercase, no port, no pattern; every other host must be public
+max_bytes = "2GiB"                # upper limit for the received files of one content fetch; a request can only decrease it.
+                                  # Plan disk space for 2 times this value for each of 4 fetches at the same time
+timeout = "30m"                   # upper limit for the time of one content fetch; a request can only decrease it

@@ -158,7 +158,9 @@ sets are correct by construction; the broker is an optimization, never a depende
 ACKs. **Upstream follow** (`walgit_server::follow`, D33) is the second writer shape: refs in a repo's `[upstream]
 follow` are brought up to `upstream.git`'s by the maintaining host every `maintenance.follow_interval` through the
 same ingest → connectivity → fast-forward → `publish_push` path, `principal = upstream`. A publish with a
-changed absent-blob record (D50) uploads it beside the pack, and the same CAS names it.
+changed absent-blob record (D50) uploads it beside the pack, and the same CAS names it. **Content fetch**
+(`walgit_server::content_fetch`, D52) is the third writer shape: it fetches from a remote of the caller in a
+private directory and publishes pack, refs and record with one CAS.
 
 ### 2.3 Read path — sync levels (`RepoHandle::sync_*`, `walgit-wal/src/handle.rs`, `sync.rs`)
 Every request: conditional GET of `manifest.pb` (skippable for `wal.freshness_ttl`) → 304 serve / 200 apply.
@@ -511,6 +513,15 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   leaves the transport helper with an open connection. Key files are in a private directory that ends with the
   access. A shared lock tells a later process if what it finds there is a leftover. `upstream.git` is
   configuration of a repository administrator and does not use this module.
+
+- **D52 (2026-12-24): Content fetch in two steps.** The first step gets commits and trees with
+  `--filter=blob:none` and refuses a remote that sends a blob. The path list then selects the blobs, and the second
+  step asks for exactly these IDs. The server names to a remote only commits that came from this remote: a present
+  ref can hold a private commit, and a `have` line would show its ID. So the live packs are links in a private
+  directory without the refs of the repository. `.promisor` markers beside the links make `git` accept absent
+  blobs there; the serving copy gets no marker. The fetch runs as a task, and nothing stops its publish. A host
+  refuses a new fetch with 503 from the start of a drain, before it refuses a push, because a fetch can take
+  longer than the grace of the drain.
 
 ## 5. Working rules
 

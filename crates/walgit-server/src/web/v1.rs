@@ -62,6 +62,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             )
             .route(&format!("{base}/policy/{{sub}}"), post(repo_admin_sub))
             .route(
+                &format!("{base}/content-fetch"),
+                post(crate::content_fetch::content_fetch),
+            )
+            .route(
                 &format!("{base}/settings"),
                 get(repo_admin).put(repo_admin).delete(repo_admin),
             )
@@ -246,6 +250,7 @@ async fn discovery(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "GET  /{owner}/{repo}/api/tasks[/{id}]",
             "GET  /{owner}/{repo}/api/ops",
             "POST /{owner}/{repo}/api/ops/{op}",
+            "POST /{owner}/{repo}/api/content-fetch",
             "GET|PUT|DELETE /{owner}/{repo}/api/policy",
             "POST /{owner}/{repo}/api/policy/validate | dry-run?last=N",
             "GET|PUT|DELETE /{owner}/{repo}/api/settings",

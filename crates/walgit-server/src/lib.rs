@@ -34,6 +34,7 @@ pub mod admin;
 pub mod auth;
 pub mod bridge;
 pub mod cache;
+pub mod content_fetch;
 pub mod error;
 pub mod events;
 pub mod follow;
@@ -76,6 +77,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use metrics_exporter_prometheus::PrometheusHandle;
+use walgit_git::content_fetch::FETCH_PREFIX;
 use walgit_git::remote_access::{ACCESS_PREFIX, clear_leftovers};
 use walgit_store::DynStore;
 
@@ -105,6 +107,8 @@ pub struct AppState {
     pub follow: follow::FollowStatuses,
     /// In-process TLS (standalone, D39); `None` behind an edge (h2c).
     pub tls: Option<Arc<tls::Tls>>,
+    /// Places for content fetches, for all repositories of this instance.
+    pub fetches: tokio::sync::Semaphore,
 }
 
 impl AppState {
@@ -117,6 +121,10 @@ impl AppState {
         let access_dir = remote_refs::access_dir(&cfg);
         if let Err(e) = clear_leftovers(&access_dir, ACCESS_PREFIX).await {
             tracing::warn!(error = %e, dir = %access_dir.display(), "old remote access files stay");
+        }
+        let fetch_dir = content_fetch::fetch_dir(&cfg);
+        if let Err(e) = clear_leftovers(&fetch_dir, FETCH_PREFIX).await {
+            tracing::warn!(error = %e, dir = %fetch_dir.display(), "old content fetch files stay");
         }
         let registry = walgit_wal::Registry::new(store.clone(), cfg.clone());
         let bridge = bridge::Bridge::new(&cfg, registry.clone());
@@ -139,6 +147,7 @@ impl AppState {
             bridge,
             follow: follow::FollowStatuses::default(),
             tls,
+            fetches: tokio::sync::Semaphore::new(content_fetch::MAX_FETCHES),
         }))
     }
 }

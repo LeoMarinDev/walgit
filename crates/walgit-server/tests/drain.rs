@@ -13,9 +13,15 @@ use std::collections::HashMap;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_sigterm_new_object_work_is_refused_and_no_unit_starts() -> anyhow::Result<()> {
+    let logs = tempfile::NamedTempFile::new()?;
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(logs.reopen()?))
+        .init();
     let server = Server::start_with_tweak(|c| {
         c.server.roles = vec![walgit_config::Role::Serve, walgit_config::Role::Maintain];
         c.wal.snapshot_every_entries = 1; // a checkpoint would be due after one push
+        c.content_fetch.private_hosts = vec!["127.0.0.1".into()];
     })
     .await?;
     server.put_repo("o", "r").await?;
@@ -59,6 +65,35 @@ async fn after_sigterm_new_object_work_is_refused_and_no_unit_starts() -> anyhow
     unit_state.set_abort_handle(join.abort_handle());
     assert_eq!(server.state.registry.tasks().running_all().len(), 1);
 
+    // A content fetch in a second repository, from a remote that accepts the connection
+    // and never answers.
+    server.put_repo("o", "fetch").await?;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let sha = git_in(src.path(), &["rev-parse", "HEAD"])?
+        .trim()
+        .to_owned();
+    let body = serde_json::json!({
+        "remote": format!("http://{}/r.git", silent.local_addr()?),
+        "refs": [{"name": "refs/heads/main", "sha": sha, "expected_old": "", "content_from": sha}],
+    });
+    let fetch = |name: &str| {
+        let url = format!("{}/o/{name}/api/content-fetch", server.base_url);
+        client.post(url).body(body.to_string()).send()
+    };
+    let running = fetch("fetch").await?;
+    assert_eq!(running.status(), 200);
+    let bound = std::time::Duration::from_secs(5);
+    let connection = tokio::time::timeout(bound, silent.accept()).await??;
+    // A second one waits. The test is before it in the queue for all four places, so it
+    // gets no place, also after the end of the first one.
+    let mut places = Box::pin(server.state.fetches.acquire_many(4));
+    let short = std::time::Duration::from_millis(10);
+    let queued = tokio::time::timeout(short, places.as_mut()).await;
+    assert!(queued.is_err(), "the first fetch has a place");
+    server.put_repo("o", "waits").await?;
+    let waiting = fetch("waits").await?;
+    assert_eq!(waiting.status(), 200);
+
     // D31 phase 1 — SIGTERM arrived: the running unit is INTERRUPTED AT ONCE
     // (D22 redoes it), the maintenance loop starts nothing new, and SERVING IS
     // UNTOUCHED: readyz 200, a fetch is answered, a push lands.
@@ -73,6 +108,25 @@ async fn after_sigterm_new_object_work_is_refused_and_no_unit_starts() -> anyhow
         vec![("o/r".to_string(), "compact".to_string())]
     );
     let _ = join.await; // aborted
+    // The drain does not wait for a content fetch, so each fetch ends itself.
+    for (name, answer) in [("o/waits", waiting), ("o/fetch", running)] {
+        let stream = tokio::time::timeout(bound, answer.text()).await??;
+        assert!(stream.contains("event: error"), "{name}: {stream}");
+        let rec = server.state.registry.tasks().last(name, "content-fetch");
+        let rec = rec.expect("recorded");
+        assert_eq!(rec.ok, Some(false), "{name}");
+        assert!(rec.summary.starts_with("interrupted"), "{name}: {rec:?}");
+        let log = std::fs::read_to_string(logs.path())?;
+        let event = format!("content fetch repo={name} ");
+        let event = log.lines().find(|line| line.contains(&event));
+        let event = event.expect("logged");
+        assert!(event.contains(" code=\"interrupted\" "), "{event}");
+    }
+    drop((connection, places));
+    let refused = fetch("fetch").await?;
+    assert_eq!(refused.status(), 503);
+    assert_eq!(refused.headers()["retry-after"], "15");
+    assert!(refused.text().await?.starts_with("draining: "));
     assert!(
         server.state.registry.tasks().running_all().is_empty(),
         "the unit is gone within the bound"

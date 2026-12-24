@@ -9,26 +9,34 @@ mod harness;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::Write;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine;
 use gix_hash::ObjectId;
 use harness::Server;
 use prost::Message;
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use walgit_config::{AuthMode, Config, StaticToken};
 use walgit_git::content_rule::{PathList, missing_contents, select_contents};
-use walgit_git::{AbsentMode, AbsentSet, GitError, RepoId};
+use walgit_git::remote_access::{Credential, RemoteUrl};
+use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, RepoId};
 use walgit_proto::keys;
 use walgit_proto::v1::{ContentRange, FsckReport, RefTransaction, RefUpdate};
 use walgit_server::AppState;
+use walgit_server::content_fetch::{self, FetchRef, FetchRequest};
 use walgit_server::maintain::{Unit, next_unit};
 use walgit_server::ops::{self, CompactOutcome, CompactRequest, compact_repo};
 use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER, Work, plan};
 use walgit_store::fault::FaultStore;
 use walgit_store::{ObjectStore, ObjectStoreExt, PutMode};
-use walgit_wal::tasks::TaskState;
-use walgit_wal::{AbsentRecord, AbsentUpdate, RepoHandle};
+use walgit_wal::tasks::{TaskHandle, TaskRecord, TaskState};
+use walgit_wal::{AbsentRecord, AbsentUpdate, Begin, RepoHandle};
 
 const MAIN: &str = "refs/heads/main";
 const FULL: CompactRequest = CompactRequest {
@@ -69,12 +77,18 @@ fn git(dir: &Path, args: &[&str], input: &str) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// Three commits. `a.txt` changes in each one, `old.txt` is only in the first,
-/// `b.txt` only in the third, and `dir/x.txt` never changes.
+/// Five commits on `main`. `a.txt` changes in each one and `c4` brings back its first
+/// text, `old.txt` is only in the first, `b.txt` comes with the third, and `dir/x.txt`
+/// never changes. `s1` is a commit on `c1`, and `r1` replaces `c3`.
 struct Source {
     dir: tempfile::TempDir,
+    c1: String,
     c2: String,
     c3: String,
+    c4: String,
+    c5: String,
+    s1: String,
+    r1: String,
     a1: String,
     a2: String,
     a3: String,
@@ -86,9 +100,14 @@ struct Source {
 }
 
 fn source() -> Source {
+    source_in("sha1")
+}
+
+fn source_in(format: &str) -> Source {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path();
-    git(work, &["init", "-q", "-b", "main"], "");
+    let format = format!("--object-format={format}");
+    git(work, &["init", "-q", "-b", "main", &format], "");
     std::fs::create_dir(work.join("dir")).unwrap();
     let commit = |files: &[(&str, &str)]| {
         for (name, text) in files {
@@ -102,6 +121,12 @@ fn source() -> Source {
     std::fs::remove_file(work.join("old.txt")).unwrap();
     let c2 = commit(&[("a.txt", "a2")]);
     let c3 = commit(&[("a.txt", "a3"), ("b.txt", "b3")]);
+    let c4 = commit(&[("a.txt", "a1")]);
+    let c5 = commit(&[("a.txt", "a1-edited")]);
+    git(work, &["checkout", "-q", "-b", "side", &c1], "");
+    let s1 = commit(&[("side.txt", "s1")]);
+    git(work, &["checkout", "-q", "-b", "rewrite", &c2], "");
+    let r1 = commit(&[("a.txt", "r1a")]);
     let id = |commit: &str, path: &str| git(work, &["rev-parse", &format!("{commit}:{path}")], "");
     Source {
         a1: id(&c1, "a.txt"),
@@ -111,8 +136,13 @@ fn source() -> Source {
         old1: id(&c1, "old.txt"),
         x1: id(&c1, "dir/x.txt"),
         subtree: id(&c1, "dir"),
+        c1,
         c2,
         c3,
+        c4,
+        c5,
+        s1,
+        r1,
         dir,
     }
 }
@@ -730,4 +760,2238 @@ async fn a_record_that_lands_during_the_audit_counts() {
     assert_eq!(value.unwrap()["problems"], 0, "{log:#?}");
     let found = step("read finding", ops::read_fsck(&handle)).await;
     assert!(found.unwrap().unwrap().missing.is_empty(), "{log:#?}");
+}
+
+/// A server for the route. It can contact the servers of the tests.
+async fn front_with(tweak: impl FnOnce(&mut Config)) -> Server {
+    Logs::get();
+    let started = Server::start_with_tweak(|c| {
+        c.cache.mode = walgit_config::CacheMode::Disk;
+        c.packs.frozen_coverage_target = 0.0;
+        c.content_fetch.private_hosts = vec!["127.0.0.1".into(), "localhost".into()];
+        tweak(c);
+    });
+    step("start front", started).await.unwrap()
+}
+
+/// A server with all commits of the source, and the URL of its repository.
+async fn remote_with(src: &Source, tweak: impl FnOnce(&mut Config)) -> (Server, String) {
+    let started = Server::start_with_tweak(|c| {
+        c.git.allow_any_sha1_in_want = true;
+        tweak(c);
+    });
+    let server = step("start remote", started).await.unwrap();
+    step("put remote", server.put_repo("up", "src"))
+        .await
+        .unwrap();
+    let url = server.repo_url("up", "src");
+    let specs = [
+        format!("{}:refs/keep/all", src.c5),
+        format!("{}:refs/heads/side", src.s1),
+        format!("{}:refs/heads/rewrite", src.r1),
+    ];
+    let mut args = vec!["push", "-q", &url];
+    args.extend(specs.iter().map(String::as_str));
+    git(src.dir.path(), &args, "");
+    (server, url)
+}
+
+/// Accepts each connection, reads it and never answers.
+async fn silent_remote() -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/r.git", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let opened = connections.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            opened.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buffer = [0; 1024];
+                while matches!(stream.read(&mut buffer).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+    (url, connections)
+}
+
+fn entry(name: &str, sha: &str, expected_old: &str, content_from: &str) -> Value {
+    json!({"name": name, "sha": sha, "expected_old": expected_old, "content_from": content_from})
+}
+
+fn request(remote: &str, refs: &[Value]) -> Value {
+    json!({"remote": remote, "refs": refs})
+}
+
+async fn send(server: &Server, name: &str, body: impl Into<reqwest::Body>) -> reqwest::Response {
+    send_to(&server.base_url, name, body).await
+}
+
+async fn send_to(base: &str, name: &str, body: impl Into<reqwest::Body>) -> reqwest::Response {
+    let url = format!("{base}/o/{name}/api/content-fetch");
+    let sent = reqwest::Client::new().post(url).body(body).send();
+    step("send fetch", sent).await.unwrap()
+}
+
+/// The value of the task, or the status and the text of the error.
+async fn fetch(server: &Server, name: &str, body: &Value) -> Result<Value, (u64, String)> {
+    fetch_at(&server.base_url, name, body).await
+}
+
+async fn fetch_at(base: &str, name: &str, body: &Value) -> Result<Value, (u64, String)> {
+    outcome(send_to(base, name, body.to_string()).await).await
+}
+
+async fn outcome(answer: reqwest::Response) -> Result<Value, (u64, String)> {
+    let status = answer.status();
+    let text = step("read fetch", answer.text()).await.unwrap();
+    if !status.is_success() {
+        return Err((status.as_u16().into(), text));
+    }
+    let last = text.trim_end().rsplit("\n\n").next().unwrap();
+    let (event, data) = last.split_once("\ndata: ").unwrap();
+    let data: Value = serde_json::from_str(data).unwrap();
+    if event == "event: result" {
+        return Ok(data["value"].clone());
+    }
+    assert_eq!(event, "event: error", "{text}");
+    let message = data["message"].as_str().unwrap().to_owned();
+    Err((data["status"].as_u64().unwrap(), message))
+}
+
+/// All tasks of the route for the repository, also those that run.
+fn fetch_tasks(server: &Server, name: &str) -> Vec<TaskRecord> {
+    let tasks = server.state.registry.tasks().recent(&format!("o/{name}"));
+    let fetches = tasks.into_iter().filter(|t| t.kind == "content-fetch");
+    fetches.collect()
+}
+
+/// The front has the repository, and `main` does not exist there.
+async fn empty_front(tweak: impl FnOnce(&mut Config)) -> (Server, Arc<RepoHandle>) {
+    let server = front_with(tweak).await;
+    step("put repo", server.put_repo("o", "r")).await.unwrap();
+    let handle = open(&server, "r").await;
+    (server, handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invalid_request_starts_no_task_and_contacts_no_host() {
+    let src = source();
+    let (server, handle) = empty_front(|_| {}).await;
+    let (url, connections) = silent_remote().await;
+    let before = manifest_bytes(&handle).await;
+    let good = entry(MAIN, &src.c3, "", &src.c3);
+    let with = |key: &str, value: Value| {
+        let mut changed = good.clone();
+        changed[key] = value;
+        request(&url, &[changed])
+    };
+    let body = |key: &str, value: Value| {
+        let mut changed = request(&url, std::slice::from_ref(&good));
+        changed[key] = value;
+        changed
+    };
+    let many = |count: usize, last: &str| {
+        let mut refs: Vec<Value> = (1..count)
+            .map(|n| entry(&format!("refs/heads/b{n}"), &src.c3, "", &src.c3))
+            .collect();
+        refs.push(entry(last, &src.c3, "", &src.c3));
+        request(&url, &refs)
+    };
+    let zero = "0".repeat(40);
+    let long = "a".repeat(64);
+    let other = entry("refs/heads/x", &src.c3, "", &src.c3);
+    let twice = request(&url, &[good.clone(), other, good.clone()]);
+    let second = entry("refs/heads/x", &src.c3, "", &long);
+    let second = request(&url, &[good.clone(), second]);
+    let cases = [
+        (
+            "an unknown field",
+            body("extra", json!(1)),
+            "not valid at line",
+        ),
+        (
+            "an unknown field of a ref",
+            with("extra", json!(1)),
+            "not valid at line",
+        ),
+        (
+            "an unknown limit",
+            body("limits", json!({"n": 1})),
+            "not valid at line",
+        ),
+        ("no ref", request(&url, &[]), "1 to 1000"),
+        ("1001 refs", many(1001, "refs/heads/z"), "1 to 1000"),
+        // The last of 1000 refs is examined, so 1000 refs are permitted.
+        (
+            "1000 refs",
+            many(1000, "HEAD"),
+            "ref 1000: the name is not valid",
+        ),
+        (
+            "a name two times",
+            twice,
+            "ref 3: the name occurs two times",
+        ),
+        (
+            "HEAD",
+            with("name", json!("HEAD")),
+            "ref 1: the name is not valid",
+        ),
+        (
+            "a wrong name",
+            with("name", json!("refs/heads/a..b")),
+            "the name is not valid",
+        ),
+        (
+            "a staging ref",
+            with("name", json!("refs/staging/heads/x")),
+            "the name is reserved",
+        ),
+        (
+            "a short sha",
+            with("sha", json!(src.c3.get(..39))),
+            "sha is not an object ID",
+        ),
+        (
+            "a zero sha",
+            with("sha", json!(zero)),
+            "sha is not an object ID",
+        ),
+        (
+            "a zero start",
+            with("content_from", json!(zero)),
+            "content_from is not an object ID",
+        ),
+        (
+            "a zero old value",
+            with("expected_old", json!(zero)),
+            "expected_old is not an object ID",
+        ),
+        (
+            "a long sha",
+            with("sha", json!(long)),
+            "another object format",
+        ),
+        (
+            "a long start",
+            with("content_from", json!(long)),
+            "another object format",
+        ),
+        (
+            "a long old value",
+            with("expected_old", json!(long)),
+            "another object format",
+        ),
+        ("a long start in ref 2", second, "another object format"),
+        (
+            "no byte",
+            body("limits", json!({"max_bytes": 0})),
+            "greater than 0",
+        ),
+        (
+            "no time",
+            body("limits", json!({"timeout_seconds": 0})),
+            "greater than 0",
+        ),
+        (
+            "a wrong pattern",
+            body("paths", json!(["a", "!"])),
+            "path pattern 2",
+        ),
+        (
+            "a wrong URL",
+            body("remote", json!("http://127.0.0.1/r?q=1")),
+            "query",
+        ),
+    ];
+    for (name, body, reason) in cases {
+        let (status, text) = fetch(&server, "r", &body).await.unwrap_err();
+        assert_eq!(status, 400, "{name}: {text}");
+        assert!(text.starts_with("invalid_request: "), "{name}: {text}");
+        assert!(text.contains(reason), "{name}: {text}");
+    }
+    let refused = fetch(&server, "r", &body("remote", json!("file:///r"))).await;
+    let (status, text) = refused.unwrap_err();
+    assert_eq!(status, 422, "{text}");
+    assert!(text.starts_with("remote_refused: "), "{text}");
+
+    // The error does not repeat a value of the body.
+    let secret = body("credential", json!({"kind": "secret-text"}));
+    let (_, text) = fetch(&server, "r", &secret).await.unwrap_err();
+    assert!(
+        text.contains("not valid at line") && !text.contains("secret-text"),
+        "{text}"
+    );
+
+    let answer = send(&server, "r", "{\n\"remote\": x}").await;
+    let text = "invalid_request: the body is not valid at line 2 column 11";
+    assert_eq!(outcome(answer).await, Err((400, text.to_owned())));
+
+    // 1 MiB is permitted: the server reads the body and finds that it is not JSON.
+    for (size, expected) in [(1_048_576, 400), (1_048_577, 413)] {
+        let answer = send(&server, "r", "x".repeat(size)).await;
+        assert_eq!(answer.status().as_u16(), expected, "{size} bytes");
+    }
+    let valid = request(&url, std::slice::from_ref(&good));
+    assert_eq!(fetch(&server, "absent", &valid).await.unwrap_err().0, 404);
+
+    assert_eq!(fetch_tasks(&server, "r").len(), 0);
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    assert_eq!(manifest_bytes(&handle).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_without_the_write_permission_starts_no_fetch() {
+    let src = source();
+    let (server, handle) = empty_front(|_| {}).await;
+    let token = |name: &str, write: bool| StaticToken {
+        principal: name.into(),
+        token: format!("{name}-token"),
+        token_env: None,
+        write,
+        admin: false,
+    };
+    let sibling = server.start_sibling_with(|c| {
+        c.server.auth.mode = AuthMode::Token;
+        c.server.auth.tokens = vec![token("reader", false), token("writer", true)];
+        c.content_fetch.private_hosts = vec!["127.0.0.1".into()];
+    });
+    let sibling = step("start sibling", sibling).await.unwrap();
+    let (url, connections) = silent_remote().await;
+    let before = manifest_bytes(&handle).await;
+    let body = request(&url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+    let route = format!("{}/o/r/api/content-fetch", sibling.base_url);
+    let call = |token: Option<&str>, body: String| {
+        let mut call = reqwest::Client::new().post(&route).body(body);
+        if let Some(token) = token {
+            call = call.bearer_auth(token);
+        }
+        step("send with token", call.send())
+    };
+    let status = |answer: reqwest::Result<reqwest::Response>| answer.unwrap().status().as_u16();
+    assert_eq!(status(call(Some("wrong"), body.to_string()).await), 401);
+    // `anonymous_read` makes a caller without a token a reader.
+    assert_eq!(status(call(None, body.to_string()).await), 403);
+    assert_eq!(
+        status(call(Some("reader-token"), body.to_string()).await),
+        403
+    );
+    // The permission comes before the body, so a reader learns nothing about the body.
+    assert_eq!(status(call(Some("reader-token"), String::new()).await), 403);
+    assert_eq!(status(call(Some("writer-token"), String::new()).await), 400);
+    assert_eq!(fetch_tasks(&sibling, "r").len(), 0);
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    assert_eq!(manifest_bytes(&handle).await, before);
+}
+
+/// The ID in the first event of a stream that does not end.
+async fn task_id(answer: &mut reqwest::Response) -> String {
+    assert_eq!(answer.status().as_u16(), 200);
+    let first = step("first event", answer.chunk()).await.unwrap().unwrap();
+    let text = String::from_utf8(first.to_vec()).unwrap();
+    let data = text.strip_prefix("event: task\ndata: ").unwrap();
+    let record: Value = serde_json::from_str(data.split("\n\n").next().unwrap()).unwrap();
+    record["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_equal_request_joins_the_running_fetch() {
+    let src = source();
+    let (server, _handle) = empty_front(|_| {}).await;
+    let (url, _) = silent_remote().await;
+    let (other_url, _) = silent_remote().await;
+    let (main, side) = (
+        entry(MAIN, &src.c3, "", &src.c3),
+        entry("refs/heads/side", &src.s1, "", &src.s1),
+    );
+    let mut body = request(&url, &[main, side]);
+    body["paths"] = json!(["*"]);
+    body["limits"] = json!({"max_bytes": 1000, "timeout_seconds": 60});
+    let with_token = |token: &str| {
+        let mut body = body.clone();
+        body["credential"] = json!({"kind": "https_token", "username": "u", "token": token});
+        body.to_string()
+    };
+    let mut first = send(&server, "r", with_token("one")).await;
+    let id = task_id(&mut first).await;
+    let mut second = send(&server, "r", with_token("two")).await;
+    assert_eq!(task_id(&mut second).await, id);
+
+    // Each field counts, also in the second ref.
+    let changes = [
+        ("/remote", json!(other_url)),
+        ("/refs/0/sha", json!(src.c4)),
+        ("/refs/1/name", json!("refs/heads/other")),
+        ("/refs/1/sha", json!(src.c1)),
+        ("/refs/1/expected_old", json!(src.c1)),
+        ("/refs/1/content_from", json!(src.c1)),
+        ("/paths", json!(["*", "!b.txt"])),
+        ("/paths", Value::Null),
+        ("/limits/max_bytes", json!(999)),
+        ("/limits/timeout_seconds", json!(59)),
+    ];
+    for (field, value) in changes {
+        let mut changed = body.clone();
+        *changed.pointer_mut(field).unwrap() = value;
+        let (status, text) = fetch(&server, "r", &changed).await.unwrap_err();
+        assert_eq!(status, 409, "{field}: {text}");
+        assert!(text.starts_with("fetch_running: "), "{field}: {text}");
+    }
+    let mut less = body.clone();
+    less["refs"].as_array_mut().unwrap().pop();
+    assert_eq!(fetch(&server, "r", &less).await.unwrap_err().0, 409);
+    let tasks = fetch_tasks(&server, "r");
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!((tasks[0].id.as_str(), tasks[0].ok), (id.as_str(), None));
+    let mut params = tasks[0].params.clone();
+    assert_eq!(params.remove("request").unwrap().len(), 64);
+    let public = [("remote", url.as_str()), ("refs", "2")];
+    let public = public.map(|(key, value)| (key.to_owned(), value.to_owned()));
+    assert_eq!(params, HashMap::from(public));
+}
+
+type Tweak = Box<dyn FnOnce(&mut Config)>;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_does_not_write_the_repository_starts_no_fetch() {
+    let src = source();
+    let server = start().await;
+    store_with(&server, &src, "r", &[]).await;
+    let (url, connections) = silent_remote().await;
+    let body = request(&url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+    let maintain = vec![walgit_config::Role::Serve, walgit_config::Role::Maintain];
+    let tweaks: [(&str, Tweak); 3] = [
+        (
+            "not served",
+            Box::new(|c| c.placement.serve_exclude = vec!["o/r".into()]),
+        ),
+        (
+            "not maintained",
+            Box::new(|c| {
+                c.server.roles = maintain;
+                c.placement.maintain_exclude = vec!["o/r".into()];
+            }),
+        ),
+        (
+            "too large",
+            Box::new(|c| c.cache.max_bytes = walgit_config::ByteSize::b(1)),
+        ),
+    ];
+    for (name, tweak) in tweaks {
+        let sibling = step("start sibling", server.start_sibling_with(tweak)).await;
+        let sibling = sibling.unwrap();
+        let answer = send(&sibling, "r", body.to_string()).await;
+        assert_eq!(answer.status().as_u16(), 503, "{name}");
+        assert_eq!(answer.headers()["retry-after"], "15", "{name}");
+        let text = step("read", answer.text()).await.unwrap();
+        assert!(text.starts_with("wrong_host: "), "{name}: {text}");
+        assert_eq!(fetch_tasks(&sibling, "r").len(), 0, "{name}");
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+
+    // Without the role, the list of the maintained repositories does not apply.
+    let sibling = server.start_sibling_with(|c| {
+        c.server.roles = vec![walgit_config::Role::Serve];
+        c.placement.maintain_exclude = vec!["o/r".into()];
+    });
+    let sibling = step("start sibling", sibling).await.unwrap();
+    let body = json!({
+        "remote": "https://127.0.0.1/r.git",
+        "refs": [entry("refs/heads/new", &src.c3, "", &src.c3)],
+    });
+    let (status, text) = fetch(&sibling, "r", &body).await.unwrap_err();
+    assert_eq!(status, 422, "{text}");
+}
+
+/// The names of the record in the sequence of their IDs, its ranges and its paths.
+#[derive(Debug, PartialEq, Clone, Default)]
+struct Saved {
+    absent: Vec<String>,
+    /// Name, `content_from`, `fetched` and `remote`, sorted.
+    ranges: Vec<[String; 4]>,
+    paths: Vec<String>,
+}
+
+async fn record(handle: &RepoHandle) -> Saved {
+    drop(step("sync", handle.sync()).await.unwrap());
+    let loaded = step("load record", handle.load_absent(&handle.manifest())).await;
+    let Some(record) = loaded.unwrap() else {
+        return Saved::default();
+    };
+    let range = |r: &ContentRange| {
+        let ContentRange {
+            name,
+            content_from,
+            fetched,
+            remote,
+            ..
+        } = r.clone();
+        [name, content_from, fetched, remote]
+    };
+    let mut ranges: Vec<_> = record.ranges.iter().map(range).collect();
+    ranges.sort_unstable();
+    Saved {
+        absent: record
+            .blobs
+            .as_slice()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        ranges,
+        paths: record.paths.clone(),
+    }
+}
+
+fn sorted(ids: &[&str]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The lines of [`objects`] for all objects that `tips` reach, without `absent`.
+fn reachable(src: &Source, tips: &[&str], absent: &[&str]) -> Vec<String> {
+    let mut args = vec!["rev-list", "--objects", "--no-object-names"];
+    args.extend(tips);
+    let listed = git(src.dir.path(), &args, "") + "\n";
+    let format = "--batch-check=%(objectname) %(objecttype)";
+    let typed = git(src.dir.path(), &["cat-file", format], &listed);
+    let mut lines: Vec<String> = typed
+        .lines()
+        .filter(|line| !absent.iter().any(|id| line.starts_with(id)))
+        .map(ToOwned::to_owned)
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+fn ref_at(handle: &RepoHandle, name: &str) -> Option<String> {
+    handle.local().ref_view().unwrap().get(name)
+}
+
+/// Fetches `main` at `c3` with the contents of `c3`.
+async fn fetch_c3(server: &Server, src: &Source, url: &str) -> Value {
+    let body = request(url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+    fetch(server, "r", &body).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_gets_the_history_and_only_the_selected_contents() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let value = fetch_c3(&server, &src, &url).await;
+    let updated = json!([{"name": MAIN, "sha": src.c3, "result": "updated"}]);
+    assert_eq!(value["refs"], updated);
+    assert_eq!(value["blobs_fetched"], 3);
+    assert_eq!(value["absent_count"], 3);
+
+    let absent = [src.a1.as_str(), &src.a2, &src.old1];
+    let saved = record(&handle).await;
+    assert_eq!(saved.absent, sorted(&absent));
+    let range = [MAIN, &src.c3, &src.c3, &url].map(ToOwned::to_owned);
+    assert_eq!(saved.ranges, [range]);
+    assert_eq!(saved.paths, Vec::<String>::new());
+    assert_eq!(objects(&handle), reachable(&src, &[&src.c3], &absent));
+    assert_eq!(ref_at(&handle, MAIN).as_ref(), Some(&src.c3));
+    assert_eq!(handle.manifest().format_version, 1001);
+    let log = step("read log", server.read_log("o", "r")).await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(value["seq"], log[0].seq);
+    let pack = &handle.manifest().packs[0];
+    assert_eq!(value["bytes"], pack.pack_size);
+    // Without this file, `git` calculates it again for each clone.
+    let rev = handle.local().pack_path(&oid(&pack.checksum));
+    assert!(rev.with_extension("rev").is_file());
+
+    for (path, text) in [("a.txt", "a3\n"), ("b.txt", "b3\n"), ("dir/x.txt", "x1\n")] {
+        let raw = format!("/o/r/api/blob/{}/{path}?raw", src.c3);
+        let read = step("read blob", server.get_text(&raw, &[])).await;
+        assert_eq!(read.unwrap(), text);
+    }
+    let tree = format!("/o/r/api/tree/{}", src.c3);
+    let tree = step("read tree", server.get_text(&tree, &[]))
+        .await
+        .unwrap();
+    for name in ["a.txt", "b.txt", "dir"] {
+        assert!(tree.contains(&format!("\"{name}\"")), "{tree}");
+    }
+
+    // A repository without a fetch gets no record.
+    step("put repo", server.put_repo("o", "plain"))
+        .await
+        .unwrap();
+    let spec = format!("{}:{MAIN}", src.c3);
+    let push = ["push", "-q", &server.repo_url("o", "plain"), &spec];
+    git(src.dir.path(), &push, "");
+    let plain = open(&server, "plain").await;
+    assert_eq!(plain.manifest().format_version, 1);
+    assert_eq!(plain.manifest().absent_blobs, None);
+    assert_eq!(objects(&plain), reachable(&src, &[&src.c3], &[]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repository_with_sha256_gets_a_fetch() {
+    let src = source_in("sha256");
+    let sha256 = |c: &mut Config| c.git.object_format = walgit_config::ObjectFormat::Sha256;
+    let (_remote, url) = remote_with(&src, sha256).await;
+    let (server, handle) = empty_front(sha256).await;
+    fetch_c3(&server, &src, &url).await;
+    let body = request(&url, &[entry(MAIN, &src.c4, &src.c3, &src.c3)]);
+    let value = fetch(&server, "r", &body).await.unwrap();
+    assert_eq!(value["blobs_fetched"], 1);
+
+    let absent = [src.a2.as_str(), &src.old1];
+    let saved = record(&handle).await;
+    assert_eq!(saved.absent, sorted(&absent));
+    let range = [MAIN, &src.c3, &src.c4, &url].map(ToOwned::to_owned);
+    assert_eq!(saved.ranges, [range]);
+    assert_eq!(objects(&handle), reachable(&src, &[&src.c4], &absent));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stream_names_each_step() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, _handle) = empty_front(|_| {}).await;
+    let body = request(&url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+    let answer = send(&server, "r", body.to_string()).await;
+    let stream = step("read fetch", answer.text()).await.unwrap();
+    let notices = stream.split("\n\n");
+    let notices = notices.filter_map(|event| event.strip_prefix("event: notice\ndata: "));
+    let notices: Vec<Value> = notices.map(|n| serde_json::from_str(n).unwrap()).collect();
+    let steps = [
+        "fetching history",
+        "fetching contents",
+        "checking",
+        "publishing",
+    ];
+    assert_eq!(notices, steps.map(|text| json!({"text": text})), "{stream}");
+    let tasks = fetch_tasks(&server, "r");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].summary, "content fetch published");
+}
+
+/// A walk through the complete old history would make each fetch slow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_does_not_read_the_history_of_the_present_refs() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let server = front_with(|_| {}).await;
+    let tree = format!("{}^{{tree}}", src.c1);
+    let tree = git(src.dir.path(), &["rev-parse", &tree], "");
+    let handle = store_with(&server, &src, "r", &[&tree, &src.a1]).await;
+    let manifest = handle.manifest();
+    let record = AbsentRecord {
+        object_format: manifest.object_format.clone(),
+        blobs: Arc::new(set_of(&[&src.a1])),
+        ranges: vec![ContentRange {
+            name: MAIN.into(),
+            content_from: src.c3.clone(),
+            fetched: src.c3.clone(),
+            remote: url.clone(),
+        }],
+        paths: Vec::new(),
+    };
+    let update = AbsentUpdate::new(&manifest, record);
+    let txn = ref_update(MAIN, "", &src.c3);
+    let published = handle.publish_push_with_absent(None, txn, HashMap::new(), update, true);
+    step("publish c3", published).await.unwrap();
+
+    let body = request(&url, &[entry(MAIN, &src.c4, &src.c3, &src.c3)]);
+    let value = fetch(&server, "r", &body).await.unwrap();
+    assert_eq!(value["refs"][0]["result"], "updated");
+    assert!(!objects(&handle).contains(&format!("{tree} tree")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_that_ignores_the_filter_is_refused() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |c| c.git.allow_filter = false).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let (before, present) = (manifest_bytes(&handle).await, objects(&handle));
+    let body = request(&url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+    let (status, text) = fetch(&server, "r", &body).await.unwrap_err();
+    assert_eq!(status, 422, "{text}");
+    assert!(text.starts_with("filter_unsupported: "), "{text}");
+    assert_eq!(manifest_bytes(&handle).await, before);
+    drop(step("sync", handle.sync()).await.unwrap());
+    assert_eq!(objects(&handle), present);
+}
+
+/// A new commit on `parent` that writes one file.
+fn commit_on(src: &Source, parent: &str, name: &str, text: &str) -> String {
+    let work = src.dir.path();
+    git(work, &["checkout", "-q", "--detach", parent], "");
+    std::fs::write(work.join(name), format!("{text}\n")).unwrap();
+    git(work, &["add", "-A"], "");
+    git(work, &["commit", "-q", "-m", text], "");
+    git(work, &["rev-parse", "HEAD"], "")
+}
+
+/// Publishes a commit that no remote has, as a client with the record does. The new
+/// blobs leave the record.
+async fn publish_commit(handle: &RepoHandle, src: &Source, name: &str, commit: &str) {
+    publish_without(handle, src, ref_update(name, "", commit), &[]).await;
+}
+
+/// Publishes the commit of `txn` without the blobs `omit`, which the record then names.
+async fn publish_without(handle: &RepoHandle, src: &Source, txn: RefTransaction, omit: &[&str]) {
+    let commit = txn.updates[0].new_oid.clone();
+    let range = [commit.clone(), format!("^{commit}~1")];
+    let args = [
+        "rev-list",
+        "--objects",
+        "--no-object-names",
+        &range[0],
+        &range[1],
+    ];
+    let ids = git(src.dir.path(), &args, "");
+    let ids: Vec<&str> = ids.lines().filter(|id| !omit.contains(id)).collect();
+    let ids = ids.join("\n") + "\n";
+    let packs = tempfile::tempdir().unwrap();
+    let prefix = packs.path().join("pack");
+    let args = ["pack-objects", "-q", prefix.to_str().unwrap()];
+    let checksum = git(src.dir.path(), &args, &ids);
+    let file = packs.path().join(format!("pack-{checksum}.pack"));
+    let file = tokio::fs::File::open(file).await.unwrap();
+    let options = IngestOptions {
+        fsck: false,
+        max_bytes: None,
+        thin: false,
+    };
+    drop(step("sync", handle.sync()).await.unwrap());
+    let pack = step("ingest", handle.local().ingest_pack(file, options)).await;
+    let pack = pack.unwrap().unwrap();
+
+    let manifest = handle.manifest();
+    let old = step("load record", handle.load_absent(&manifest)).await;
+    let old = old.unwrap().unwrap();
+    let kept = old.blobs.as_slice().iter().copied();
+    let kept = kept.filter(|id| !ids.contains(&id.to_string()));
+    let kept = kept.chain(omit.iter().map(|id| oid(id)));
+    let record = AbsentRecord {
+        object_format: old.object_format.clone(),
+        blobs: Arc::new(AbsentSet::from_unsorted(kept.collect())),
+        ranges: old.ranges.clone(),
+        paths: old.paths.clone(),
+    };
+    let update = AbsentUpdate::new(&manifest, record);
+    let published = handle.publish_push_with_absent(Some(pack), txn, HashMap::new(), update, false);
+    let published = step("publish commit", published).await.unwrap();
+    assert!(published.per_ref.iter().all(|(_, r)| r.is_ok()));
+    drop(step("sync", handle.sync()).await.unwrap());
+}
+
+/// An executable shell script. The first line lets this function start it without effect.
+fn script(path: &Path, text: &str) {
+    let text = format!("#!/bin/sh\n[ \"$1\" = probe ] && exit 0\n{text}\n");
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A child of another test can hold the file open for writing until its exec.
+    while let Err(e) = Command::new(path).arg("probe").status() {
+        assert_eq!(e.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `git` that writes each packet of its connections to a file.
+struct Trace {
+    dir: tempfile::TempDir,
+}
+
+impl Trace {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("packets");
+        let text = format!(
+            "export GIT_TRACE_PACKET='{}'\nexec git \"$@\"",
+            file.display()
+        );
+        script(&dir.path().join("git"), &text);
+        Self { dir }
+    }
+
+    fn git(&self) -> std::path::PathBuf {
+        self.dir.path().join("git")
+    }
+
+    fn clear(&self) {
+        std::fs::write(self.dir.path().join("packets"), "").unwrap();
+    }
+
+    fn text(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("packets")).unwrap()
+    }
+
+    /// The commits that the client named as present.
+    fn haves(&self) -> Vec<String> {
+        let text = self.text();
+        let haves = text.lines().filter_map(|l| l.split_once("fetch> have "));
+        haves.map(|(_, id)| id.trim().to_owned()).collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_does_not_name_a_private_commit_to_the_remote() {
+    let src = source();
+    let private = commit_on(&src, &src.c3, "w.txt", "w");
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let trace = Trace::new();
+    let (server, handle) = empty_front(|c| c.git.binary = trace.git()).await;
+    fetch_c3(&server, &src, &url).await;
+    publish_commit(&handle, &src, "refs/private/u1/w1/head", &private).await;
+
+    // The commit is present, so the remote does not send it and need not have it.
+    let body = request(&url, &[entry("refs/heads/w", &private, "", &private)]);
+    let value = fetch(&server, "r", &body).await.unwrap();
+    assert_eq!(value["refs"][0]["result"], "updated");
+    assert_eq!(value["blobs_fetched"], 0);
+    let main = [MAIN, &src.c3, &src.c3, &url].map(ToOwned::to_owned);
+    let open = ["refs/heads/w", &private, "", ""].map(ToOwned::to_owned);
+    assert_eq!(record(&handle).await.ranges, [main, open]);
+
+    trace.clear();
+    let body = request(&url, &[entry(MAIN, &src.c4, &src.c3, &src.c3)]);
+    fetch(&server, "r", &body).await.unwrap();
+    let haves = trace.haves();
+    assert!(haves.contains(&src.c3), "{haves:?}");
+    assert!(!trace.text().contains(&private));
+
+    // The remote has an ancestor of a commit that it sent.
+    let body = request(&url, &[entry("refs/heads/old", &src.c2, "", &src.c2)]);
+    fetch(&server, "r", &body).await.unwrap();
+    let old = ["refs/heads/old", &src.c2, &src.c2, &url].map(ToOwned::to_owned);
+    assert!(record(&handle).await.ranges.contains(&old));
+
+    // A private tag of a commit that the remote has.
+    let work = src.dir.path();
+    git(
+        work,
+        &["tag", "-a", "-m", "private", "private", &src.c2],
+        "",
+    );
+    let tag = git(work, &["rev-parse", "refs/tags/private"], "");
+    publish_commit(&handle, &src, "refs/private/u1/w1/tag", &tag).await;
+    let body = request(&url, &[entry("refs/tags/v", &tag, "", &src.c2)]);
+    fetch(&server, "r", &body).await.unwrap();
+    let open = ["refs/tags/v", &src.c2, "", ""].map(ToOwned::to_owned);
+    assert!(record(&handle).await.ranges.contains(&open));
+
+    // The next fetch removes the range of a deleted ref.
+    let txn = ref_update("refs/heads/old", &src.c2, "");
+    let deleted = handle.publish_push_synced(None, txn, HashMap::new());
+    step("delete", deleted).await.unwrap();
+    assert!(record(&handle).await.ranges.contains(&old));
+    let body = request(&url, &[entry(MAIN, &src.c5, &src.c4, &src.c3)]);
+    fetch(&server, "r", &body).await.unwrap();
+    let names = record(&handle).await.ranges.into_iter();
+    let mut names: Vec<_> = names.map(|[name, ..]| name).collect();
+    names.sort_unstable();
+    assert_eq!(names, [MAIN, "refs/heads/w", "refs/tags/v"]);
+}
+
+/// The ID of a file in a commit of the source.
+fn blob(src: &Source, commit: &str, path: &str) -> String {
+    git(
+        src.dir.path(),
+        &["rev-parse", &format!("{commit}:{path}")],
+        "",
+    )
+}
+
+/// A bare repository with all commits of the source, for `git-upload-pack`.
+fn bare_remote(src: &Source, dir: &Path, bitmap: bool) -> String {
+    git(dir, &["init", "-q", "--bare", "r.git"], "");
+    let bare = dir.join("r.git");
+    let target = bare.to_str().unwrap();
+    let specs = [
+        format!("{}:refs/keep/all", src.c5),
+        format!("{}:refs/heads/side", src.s1),
+    ];
+    git(
+        src.dir.path(),
+        &["push", "-q", target, &specs[0], &specs[1]],
+        "",
+    );
+    for name in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+        git(&bare, &["config", name, "true"], "");
+    }
+    let write = format!("repack.writeBitmaps={bitmap}");
+    git(&bare, &["-c", &write, "repack", "-adq"], "");
+    let packs = std::fs::read_dir(bare.join("objects/pack")).unwrap();
+    let mut names = packs.map(|e| e.unwrap().file_name().into_string().unwrap());
+    assert_eq!(names.any(|name| name.ends_with(".bitmap")), bitmap);
+    format!("ssh://git@localhost{target}")
+}
+
+/// Starts the command of the last argument on this host, as `sshd` does.
+const SSH_SCRIPT: &str = "for last; do :; done\nexec sh -c \"$last\"";
+
+/// Two scripts in place of `ssh`. The second call of the second script is the fetch of the
+/// contents. This call makes the file `waiting` and waits for the file `go`.
+fn ssh_scripts(dir: &Path) -> (PathBuf, PathBuf) {
+    let (plain, waits) = (dir.join("ssh"), dir.join("ssh-waits"));
+    script(&plain, SSH_SCRIPT);
+    let text = format!(
+        "cd '{}'\necho call >> calls\nif [ $(wc -l < calls) = 2 ]; then\n\
+         touch waiting\nwhile [ ! -e go ]; do sleep 0.02; done\nfi\n{SSH_SCRIPT}",
+        dir.display()
+    );
+    script(&waits, &text);
+    (plain, waits)
+}
+
+fn direct_request(url: &str, ssh: &Path, r: FetchRef) -> FetchRequest {
+    FetchRequest {
+        remote: RemoteUrl::parse(url).unwrap(),
+        // Not a key. The script in place of `ssh` never reads it as one.
+        credential: Credential::SshKey {
+            private_key: "-----BEGIN TEST KEY-----\ntest\n-----END TEST KEY-----".into(),
+            known_hosts: "localhost test\n".into(),
+        },
+        refs: vec![r],
+        paths: None,
+        max_bytes: 100_000_000,
+        timeout: Duration::from_secs(30),
+        principal: "tester".into(),
+        ssh: ssh.into(),
+    }
+}
+
+fn fetch_ref(name: &str, sha: &str, expected_old: &str, content_from: &str) -> FetchRef {
+    FetchRef {
+        name: name.into(),
+        sha: oid(sha),
+        expected_old: (!expected_old.is_empty()).then(|| oid(expected_old)),
+        content_from: oid(content_from),
+    }
+}
+
+/// A task for a direct call of `run`.
+fn begin_fetch(handle: &Arc<RepoHandle>) -> TaskHandle {
+    let task = match handle.begin_task("content-fetch", HashMap::default()) {
+        Begin::Started(task) => Some(task),
+        Begin::AlreadyRunning(_) => None,
+    };
+    task.unwrap()
+}
+
+/// Five fetches from one remote. Returns the objects and the record at the end.
+async fn fetch_in_steps(src: &Source, private: &str, bitmap: bool) -> (Vec<String>, Saved) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = bare_remote(src, dir.path(), bitmap);
+    let ssh = dir.path().join("ssh");
+    script(&ssh, SSH_SCRIPT);
+    let trace = Trace::new();
+    let (server, handle) = empty_front(|c| c.git.binary = trace.git()).await;
+    let task = begin_fetch(&handle);
+    let reporter = task.reporter();
+    let go = |r: FetchRef| {
+        let req = direct_request(&url, &ssh, r);
+        let run = content_fetch::run(&server.state, &handle, req, &reporter);
+        step("run", Box::pin(run))
+    };
+    let (a1, a2, a3) = (src.a1.as_str(), src.a2.as_str(), src.a3.as_str());
+    let (b3, old1, x1) = (src.b3.as_str(), src.old1.as_str(), src.x1.as_str());
+    let edited = blob(src, &src.c5, "a.txt");
+    let side = blob(src, &src.s1, "side.txt");
+    let steps: [(FetchRef, &[&str], &[&str]); 5] = [
+        (
+            fetch_ref(MAIN, &src.c3, "", &src.c3),
+            &[a3, b3, x1],
+            &[a1, a2, old1],
+        ),
+        (
+            fetch_ref(MAIN, &src.c4, &src.c3, &src.c3),
+            &[a1],
+            &[a2, old1],
+        ),
+        (
+            fetch_ref(MAIN, &src.c5, &src.c4, &src.c3),
+            &[&edited],
+            &[a2, old1],
+        ),
+        (
+            fetch_ref("refs/heads/side", &src.s1, "", &src.s1),
+            &[old1, &side],
+            &[a2],
+        ),
+        (fetch_ref(MAIN, &src.c5, &src.c5, &src.c1), &[a2], &[]),
+    ];
+    for (n, (r, new_blobs, absent)) in (1..).zip(steps) {
+        let before = objects(&handle);
+        trace.clear();
+        let value = go(r).await.unwrap().unwrap();
+        let saved = record(&handle).await;
+        let mut added = objects(&handle);
+        added.retain(|line| !before.contains(line));
+        let added = added.iter().filter_map(|line| line.strip_suffix(" blob"));
+        assert_eq!(added.collect::<Vec<_>>(), sorted(new_blobs), "step {n}");
+        assert_eq!(saved.absent, sorted(absent), "step {n}");
+        assert_eq!(value["blobs_fetched"], new_blobs.len(), "step {n}");
+        assert_eq!(value["absent_count"], absent.len(), "step {n}");
+        if n == 1 {
+            publish_commit(&handle, src, "refs/private/u1/w1/head", private).await;
+        }
+        if n == 2 {
+            assert!(trace.haves().contains(&src.c3), "{:?}", trace.haves());
+            assert!(!trace.text().contains(private));
+        }
+    }
+
+    // The present value, no value, and a value for a ref that does not exist.
+    let before = manifest_bytes(&handle).await;
+    for (name, expected) in [
+        (MAIN, src.c4.as_str()),
+        (MAIN, ""),
+        ("refs/heads/new", &src.c4),
+    ] {
+        let wrong = go(fetch_ref(name, &src.c5, expected, &src.c5)).await;
+        let wrong = wrong.unwrap_err();
+        assert_eq!((wrong.code, wrong.status), ("ref_conflict", 409), "{name}");
+        assert!(wrong.text.contains(name), "{}", wrong.text);
+        assert_eq!(manifest_bytes(&handle).await, before);
+    }
+    task.finish_ok("done", None);
+    (objects(&handle), record(&handle).await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_fetch_gets_only_the_new_contents_with_and_without_a_bitmap() {
+    let src = source();
+    let private = commit_on(&src, &src.c3, "w.txt", "w");
+    let (objects, mut saved) = fetch_in_steps(&src, &private, true).await;
+    let (other_objects, mut other) = fetch_in_steps(&src, &private, false).await;
+    assert_eq!(objects, other_objects);
+    // Only the path of the remote is different.
+    for range in saved.ranges.iter_mut().chain(&mut other.ranges) {
+        assert!(range[3].starts_with("ssh://git@localhost/"), "{range:?}");
+        range[3].clear();
+    }
+    assert_eq!(saved, other);
+    let main = [MAIN, &src.c1, &src.c5, ""].map(ToOwned::to_owned);
+    let side = ["refs/heads/side", &src.s1, &src.s1, ""].map(ToOwned::to_owned);
+    assert_eq!(saved.ranges, [main, side]);
+}
+
+/// All log events of this test program at each level.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Logs {
+    /// The tasks run on other threads, so the subscriber is for the full program.
+    fn get() -> &'static Self {
+        static LOGS: OnceLock<Logs> = OnceLock::new();
+        LOGS.get_or_init(|| {
+            let logs = Logs::default();
+            let writer = logs.clone();
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .init();
+            logs
+        })
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+
+    /// The events at the end of the fetches from this remote.
+    fn fetches(&self, remote: &str) -> Vec<String> {
+        let text = self.text();
+        let lines = text.lines().filter(|l| l.contains("content fetch repo="));
+        let lines = lines.filter(|l| l.contains(remote));
+        lines.map(ToOwned::to_owned).collect()
+    }
+}
+
+impl Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let wait = async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    step(what, wait).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_record_during_a_fetch_starts_a_new_calculation() {
+    let src = source();
+    let private = commit_on(&src, &src.c3, "old.txt", "old1");
+    let dir = tempfile::tempdir().unwrap();
+    let url = bare_remote(&src, dir.path(), false);
+    let (plain, waits) = ssh_scripts(dir.path());
+    let (server, handle) = empty_front(|_| {}).await;
+    let task = begin_fetch(&handle);
+    let reporter = task.reporter();
+    let first = direct_request(&url, &plain, fetch_ref(MAIN, &src.c3, "", &src.c3));
+    let first = content_fetch::run(&server.state, &handle, first, &reporter);
+    step("first fetch", Box::pin(first)).await.unwrap();
+    assert_eq!(
+        record(&handle).await.absent,
+        sorted(&[&src.a1, &src.a2, &src.old1])
+    );
+
+    let second = direct_request(&url, &waits, fetch_ref(MAIN, &src.c4, &src.c3, &src.c3));
+    let second = content_fetch::run(&server.state, &handle, second, &reporter);
+    let other = async {
+        wait_until("second call", || dir.path().join("waiting").exists()).await;
+        publish_commit(&handle, &src, "refs/private/u1/w1/head", &private).await;
+        std::fs::write(dir.path().join("go"), "").unwrap();
+    };
+    let (value, ()) = tokio::join!(step("second fetch", Box::pin(second)), other);
+    let value = value.unwrap().unwrap();
+    assert_eq!(
+        (&value["absent_count"], &value["blobs_fetched"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(record(&handle).await.absent, sorted(&[&src.a2]));
+    assert_eq!(ref_at(&handle, MAIN), Some(src.c4.clone()));
+    let tips = [src.c4.as_str(), &private];
+    assert_eq!(objects(&handle), reachable(&src, &tips, &[&src.a2]));
+    let events = Logs::get().fetches(&url);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events[0].contains(" attempts=1 "), "{events:?}");
+    assert!(events[1].contains(" attempts=2 "), "{events:?}");
+}
+
+/// `git` waits in each attempt until another writer changed the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_that_changes_in_each_attempt_stops_the_fetch() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, n: u32| dir.path().join(format!("{name}-{n}"));
+    let git = dir.path().join("git");
+    let text = format!(
+        "case \"$*\" in *'--batch-check=%(objectname)')\n\
+         echo call >> '{0}/calls'\nn=$(($(wc -l < '{0}/calls')))\ntouch '{0}/call-'$n\n\
+         while [ ! -e '{0}/go-'$n ]; do sleep 0.02; done\nesac\nexec git \"$@\"",
+        dir.path().display()
+    );
+    script(&git, &text);
+    let server = front_with(|c| c.git.binary = git).await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "r", &old).await;
+
+    let body = request(&url, &[entry(MAIN, &src.c4, "", &src.c4)]);
+    let writer = async {
+        for n in 1.. {
+            wait_until("next attempt", || file("call", n).exists()).await;
+            permit(&handle, &format!("refs/private/{n}"), &src.c3, &old, &[]).await;
+            std::fs::write(file("go", n), "").unwrap();
+        }
+    };
+    let refused = tokio::select! {
+        value = fetch(&server, "r", &body) => value.unwrap_err(),
+        () = writer => unreachable!(),
+    };
+    let text = "record_conflict: other writers changed the repository in each attempt";
+    assert_eq!(refused, (409, text.to_owned()));
+    assert_eq!(ref_at(&handle, MAIN), None);
+    let events = Logs::get().fetches(&url);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let end = " code=\"record_conflict\" refs=1 attempts=10 ";
+    assert!(events[0].contains(end), "{events:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_path_list_applies_to_each_range() {
+    let src = source();
+    let side = blob(&src, &src.s1, "side.txt");
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (_other, other_url) = remote_with(&src, |_| {}).await;
+    let main_new = entry(MAIN, &src.c3, "", &src.c3);
+    let main_same = entry(MAIN, &src.c3, &src.c3, &src.c3);
+    let side_new = entry("refs/heads/side", &src.s1, "", &src.s1);
+    let list = json!(["*", "!b.txt", "!side.txt"]);
+    let with_paths = |mut body: Value, paths: Value| {
+        body["paths"] = paths;
+        body
+    };
+
+    let (server, handle) = empty_front(|_| {}).await;
+    let both = request(&url, &[main_new.clone(), side_new.clone()]);
+    fetch(&server, "r", &with_paths(both, list.clone()))
+        .await
+        .unwrap();
+    let saved = record(&handle).await;
+    // `s1` has the files of the first commit, so it needs their contents.
+    let absent = [src.a2.as_str(), &src.b3, &side];
+    assert_eq!(saved.absent, sorted(&absent));
+    assert_eq!(saved.paths, ["*", "!b.txt", "!side.txt"]);
+    assert_eq!(
+        objects(&handle),
+        reachable(&src, &[&src.c3, &src.s1], &absent)
+    );
+
+    let wider = with_paths(
+        request(&url, std::slice::from_ref(&main_same)),
+        json!(["*"]),
+    );
+    let value = fetch(&server, "r", &wider).await.unwrap();
+    assert_eq!(value["refs"][0]["result"], "unchanged");
+    assert_eq!(value["blobs_fetched"], 2);
+    let absent = [src.a2.as_str()];
+    let saved = record(&handle).await;
+    assert_eq!(
+        (saved.absent, saved.paths),
+        (sorted(&absent), vec!["*".to_owned()])
+    );
+    assert_eq!(
+        objects(&handle),
+        reachable(&src, &[&src.c3, &src.s1], &absent)
+    );
+
+    let next = request(&url, &[entry(MAIN, &src.c4, &src.c3, &src.c3)]);
+    fetch(&server, "r", &next).await.unwrap();
+    assert_eq!(record(&handle).await.paths, ["*"]);
+
+    // The contents of `side` are at another remote, so this fetch cannot get them.
+    let (server, handle) = empty_front(|_| {}).await;
+    let first = with_paths(request(&url, &[main_new]), list.clone());
+    fetch(&server, "r", &first).await.unwrap();
+    let second = with_paths(request(&other_url, &[side_new]), list);
+    fetch(&server, "r", &second).await.unwrap();
+    let before = manifest_bytes(&handle).await;
+    let (status, text) = fetch(&server, "r", &wider).await.unwrap_err();
+    assert_eq!(
+        (status, text),
+        (502, format!("required_blob_absent: {side}"))
+    );
+    assert_eq!(manifest_bytes(&handle).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_path_list_names_no_private_content_to_the_remote() {
+    let src = source();
+    let private = commit_on(&src, &src.c3, "b.txt", "private");
+    let secret = blob(&src, &private, "b.txt");
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let trace = Trace::new();
+    let (server, handle) = empty_front(|c| c.git.binary = trace.git()).await;
+    let mut first = request(&url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+    first["paths"] = json!(["*", "!b.txt"]);
+    fetch(&server, "r", &first).await.unwrap();
+    // The list excludes the new content, so a client can leave it out.
+    let txn = ref_update(MAIN, &src.c3, &private);
+    publish_without(&handle, &src, txn, &[&secret]).await;
+    let before = manifest_bytes(&handle).await;
+
+    trace.clear();
+    let mut wider = request(&url, &[entry("refs/heads/side", &src.s1, "", &src.s1)]);
+    wider["paths"] = json!(["*"]);
+    let (status, text) = fetch(&server, "r", &wider).await.unwrap_err();
+    assert_eq!(
+        (status, text),
+        (502, format!("required_blob_absent: {secret}"))
+    );
+    let packets = trace.text();
+    assert!(packets.contains(&format!("want {}", src.b3)), "{packets}");
+    assert!(!packets.contains(&secret), "{packets}");
+    assert_eq!(manifest_bytes(&handle).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_error_names_at_most_ten_absent_contents() {
+    let src = source();
+    let names: Vec<_> = (0..=10).map(|n| format!("n{n}.txt")).collect();
+    for name in &names[1..] {
+        std::fs::write(src.dir.path().join(name), name).unwrap();
+    }
+    let private = commit_on(&src, &src.c3, &names[0], "n0");
+    let mut secrets: Vec<_> = names.iter().map(|n| blob(&src, &private, n)).collect();
+    secrets.sort_unstable();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let mut first = request(&url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+    first["paths"] = json!(["*", "!n*.txt"]);
+    fetch(&server, "r", &first).await.unwrap();
+    let omit: Vec<_> = secrets.iter().map(String::as_str).collect();
+    publish_without(&handle, &src, ref_update(MAIN, &src.c3, &private), &omit).await;
+
+    let mut wider = request(&url, &[entry("refs/heads/side", &src.s1, "", &src.s1)]);
+    wider["paths"] = json!(["*"]);
+    let refused = fetch(&server, "r", &wider).await.unwrap_err();
+    let text = format!("required_blob_absent: {}", omit[..10].join(" "));
+    assert_eq!(refused, (502, text));
+}
+
+/// The record can name a commit that a repack deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_absent_commit_in_the_record_does_not_stop_a_fetch() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let server = front_with(|_| {}).await;
+    let handle = store_with(&server, &src, "r", &[]).await;
+    let manifest = handle.manifest();
+    let gone = "1".repeat(40);
+    let main = [MAIN, &src.c3, &gone, &url].map(ToOwned::to_owned);
+    let [name, content_from, fetched, remote] = main.clone();
+    let present = AbsentRecord {
+        object_format: manifest.object_format.clone(),
+        ranges: vec![ContentRange {
+            name,
+            content_from,
+            fetched,
+            remote,
+        }],
+        blobs: Arc::default(),
+        paths: Vec::new(),
+    };
+    let update = AbsentUpdate::new(&manifest, present);
+    let txn = ref_update(MAIN, "", &src.c3);
+    let published = handle.publish_push_with_absent(None, txn, HashMap::new(), update, true);
+    step("publish", published).await.unwrap();
+
+    // The commit is present, and nothing shows that the remote has it.
+    let body = request(&url, &[entry("refs/heads/old", &src.c2, "", &src.c2)]);
+    fetch(&server, "r", &body).await.unwrap();
+    let open = ["refs/heads/old", &src.c2, "", ""].map(ToOwned::to_owned);
+    assert_eq!(record(&handle).await.ranges, [main, open]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_a_fetch_ends_its_git() {
+    let src = source();
+    let dir = tempfile::tempdir().unwrap();
+    let url = bare_remote(&src, dir.path(), false);
+    let (ssh, _) = ssh_scripts(dir.path());
+    let (binary, file) = (dir.path().join("git"), dir.path().join("pid"));
+    let text = format!(
+        "case \"$*\" in *'--batch-check=%(objectname)')\n\
+         echo $$ > '{0}.new'\nmv '{0}.new' '{0}'\nexec sleep 60 ;;\nesac\nexec git \"$@\"",
+        file.display()
+    );
+    script(&binary, &text);
+    let (server, handle) = empty_front(|c| c.git.binary = binary).await;
+    let task = begin_fetch(&handle);
+    let reporter = task.reporter();
+    let req = direct_request(&url, &ssh, fetch_ref(MAIN, &src.c3, "", &src.c3));
+    let run = Box::pin(content_fetch::run(&server.state, &handle, req, &reporter));
+    let ended = tokio::select! {
+        result = run => Some(result),
+        () = wait_until("git waits", || file.exists()) => None,
+    };
+    assert!(ended.is_none(), "{ended:?}");
+
+    // The command line of a process that ended is empty.
+    let pid = std::fs::read_to_string(&file).unwrap();
+    let line = format!("/proc/{}/cmdline", pid.trim());
+    let alive = || std::fs::read(&line).is_ok_and(|line| !line.is_empty());
+    wait_until("the end of git", || !alive()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_path_list_applies_from_the_new_start() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let mut first = request(&url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+    first["paths"] = json!(["*", "!a.txt"]);
+    fetch(&server, "r", &first).await.unwrap();
+    let absent = [src.a1.as_str(), &src.a2, &src.a3, &src.old1];
+    assert_eq!(record(&handle).await.absent, sorted(&absent));
+
+    // The old range needs `a3`, but the ref leaves this range.
+    let mut next = request(&url, &[entry(MAIN, &src.c4, &src.c3, &src.c4)]);
+    next["paths"] = json!(["*"]);
+    let value = fetch(&server, "r", &next).await.unwrap();
+    assert_eq!(value["blobs_fetched"], 1);
+    let absent = [src.a2.as_str(), &src.a3, &src.old1];
+    assert_eq!(record(&handle).await.absent, sorted(&absent));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_does_not_agree_with_the_history_changes_nothing() {
+    let src = source();
+    let work = src.dir.path();
+    git(work, &["tag", "-a", "-m", "blob", "blob", &src.a3], "");
+    git(work, &["tag", "-a", "-m", "commit", "commit", &src.c3], "");
+    let tag = |name: &str| git(work, &["rev-parse", &format!("refs/tags/{name}")], "");
+    let (blob_tag, commit_tag) = (tag("blob"), tag("commit"));
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    git(work, &["push", "-q", &url, "blob", "commit"], "");
+    let (server, handle) = empty_front(|_| {}).await;
+    fetch_c3(&server, &src, &url).await;
+    let before = manifest_bytes(&handle).await;
+    let unknown = "1".repeat(40);
+    let new = "refs/heads/new";
+    let cases = [
+        (
+            "a tag of a blob",
+            entry("refs/tags/t", &blob_tag, "", &src.c3),
+            "refs/tags/t: sha is not a commit",
+        ),
+        (
+            "a blob that is not here",
+            entry("refs/tags/t", &blob(&src, &src.c5, "a.txt"), "", &src.c3),
+            "refs/tags/t: sha is not a commit",
+        ),
+        (
+            "a start on another branch",
+            entry(new, &src.c4, "", &src.s1),
+            "refs/heads/new: content_from is not in the history of sha",
+        ),
+        (
+            "a start after sha",
+            entry(new, &src.c3, "", &src.c4),
+            "refs/heads/new: content_from is not in the history of sha",
+        ),
+        (
+            "an unknown start",
+            entry(new, &src.c4, "", &unknown),
+            "refs/heads/new: content_from is not in the history of sha",
+        ),
+        (
+            "a rewrite",
+            entry(MAIN, &src.r1, &src.c3, &src.r1),
+            "not a fast-forward",
+        ),
+        (
+            "an older commit",
+            entry(MAIN, &src.c2, &src.c3, &src.c2),
+            "not a fast-forward",
+        ),
+    ];
+    for (name, wrong, reason) in cases {
+        // The wrong entry is the second one: each entry is examined.
+        let good = entry("refs/heads/good", &src.c4, "", &src.c4);
+        let (status, text) = fetch(&server, "r", &request(&url, &[good, wrong]))
+            .await
+            .unwrap_err();
+        assert_eq!(status, 400, "{name}: {text}");
+        assert!(
+            text.starts_with("invalid_request: ") && text.contains(reason),
+            "{name}: {text}"
+        );
+        assert_eq!(manifest_bytes(&handle).await, before, "{name}");
+    }
+
+    // A tag of a commit is permitted, and it does not move.
+    let new_tag = request(&url, &[entry("refs/tags/v", &commit_tag, "", &src.c3)]);
+    fetch(&server, "r", &new_tag).await.unwrap();
+    assert_eq!(ref_at(&handle, "refs/tags/v"), Some(commit_tag.clone()));
+    let before = manifest_bytes(&handle).await;
+    let moved = request(&url, &[entry("refs/tags/v", &src.c4, &commit_tag, &src.c4)]);
+    let (status, text) = fetch(&server, "r", &moved).await.unwrap_err();
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("not a fast-forward"), "{text}");
+    assert_eq!(manifest_bytes(&handle).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_record_stops_a_fetch_before_the_first_connection() {
+    let src = source();
+    let server = front_with(|_| {}).await;
+    let (url, connections) = silent_remote().await;
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    for kind in ["deleted", "changed", "future"] {
+        let handle = store_with(&server, &src, kind, &old).await;
+        permit(&handle, MAIN, &src.c3, &old, &[]).await;
+        step("damage", damage(&handle, kind)).await;
+        let before = manifest_bytes(&handle).await;
+        // A warm handle has the decoded record in memory, so use a cold instance.
+        let cold = server.start_sibling_with(|c| {
+            c.content_fetch.private_hosts = vec!["127.0.0.1".into()];
+        });
+        let cold = step("sibling", cold).await.unwrap();
+        let body = request(&url, &[entry(MAIN, &src.c4, &src.c3, &src.c3)]);
+        let failed = fetch(&cold, kind, &body).await.unwrap_err();
+        assert_eq!(failed, (500, "internal: internal error".into()), "{kind}");
+        assert_eq!(manifest_bytes(&handle).await, before, "{kind}");
+        assert_eq!(connections.load(Ordering::SeqCst), 0, "{kind}");
+    }
+}
+
+/// Fetches `main` in three steps to `c5`. The contents start at `c3`.
+async fn fetch_to_c5(server: &Server, src: &Source, url: &str) {
+    fetch_c3(server, src, url).await;
+    for (sha, old) in [(&src.c4, &src.c3), (&src.c5, &src.c4)] {
+        let body = request(url, &[entry(MAIN, sha, old, &src.c3)]);
+        fetch(server, "r", &body).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_and_a_new_host_keep_the_fetched_state() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|c| c.upstream.git = Some(url.clone())).await;
+    fetch_to_c5(&server, &src, &url).await;
+    let saved = record(&handle).await;
+    let absent = [src.a2.as_str(), &src.old1];
+    assert_eq!(saved.absent, sorted(&absent));
+    let present = objects(&handle);
+    assert_eq!(present, reachable(&src, &[&src.c5], &absent));
+    let reference = handle.manifest().absent_blobs.clone();
+    assert!(reference.is_some());
+
+    for round in 1..=2 {
+        for flags in [&[][..], &["connectivity"]] {
+            let (found, _) = audit(&server.state, &handle, flags).await;
+            assert_eq!((found.problems, found.missing.len()), (0, 0), "{round}");
+        }
+        let packs = handle.manifest().packs.clone();
+        let (repaired, _) = op(&server.state, "r", "repair", &[]).await;
+        assert_eq!(repaired.unwrap(), json!({"missing": 0}), "{round}");
+        drop(step("sync", handle.sync()).await.unwrap());
+        assert_eq!(handle.manifest().packs, packs, "{round}");
+        let (compacted, _) = op(&server.state, "r", "compact", &["force", "base"]).await;
+        compacted.unwrap();
+        drop(step("sync", handle.sync()).await.unwrap());
+        if round == 1 {
+            let kept =
+                |p: &walgit_proto::v1::PackRef| packs.iter().any(|o| o.checksum == p.checksum);
+            assert_eq!(packs.len(), 3);
+            assert!(
+                !handle.manifest().packs.iter().any(kept),
+                "each old pack is replaced"
+            );
+        }
+        let (written, _) = op(&server.state, "r", "checkpoint", &[]).await;
+        written.unwrap();
+    }
+    assert_eq!(record(&handle).await, saved);
+    assert_eq!(handle.manifest().absent_blobs, reference);
+
+    // A second server has only the control store, no local file.
+    let sibling = server.start_sibling_with(|c| {
+        c.cache.mode = walgit_config::CacheMode::Disk;
+        c.content_fetch.private_hosts = vec!["127.0.0.1".into()];
+    });
+    let sibling = step("start sibling", sibling).await.unwrap();
+    let copy = open(&sibling, "r").await;
+    assert_eq!(objects(&copy), present);
+    assert_eq!(record(&copy).await, saved);
+    assert_eq!(copy.manifest().absent_blobs, reference);
+    assert_eq!(ref_at(&copy, MAIN), Some(src.c5.clone()));
+    for server in [&server, &sibling] {
+        for (path, text) in [
+            ("a.txt", "a1-edited\n"),
+            ("b.txt", "b3\n"),
+            ("dir/x.txt", "x1\n"),
+        ] {
+            let raw = format!("/o/r/api/blob/{}/{path}?raw", src.c5);
+            let read = step("read blob", server.get_text(&raw, &[])).await;
+            assert_eq!(read.unwrap(), text);
+        }
+    }
+    let (found, _) = audit(&sibling.state, &copy, &["connectivity"]).await;
+    assert_eq!((found.problems, found.missing.len()), (0, 0));
+
+    // The new host continues from the state of the first one.
+    let body = request(&url, &[entry("refs/heads/side", &src.s1, "", &src.s1)]);
+    let value = fetch(&sibling, "r", &body).await.unwrap();
+    assert_eq!(
+        (&value["blobs_fetched"], &value["absent_count"]),
+        (&json!(2), &json!(1))
+    );
+}
+
+/// The remote behind a token. A server offers only `Bearer`, and `git` sends a user name
+/// and a token only to a server that offers `Basic`, as other hosts do.
+async fn protected(open: &Server, token: &str) -> (Server, String) {
+    let sibling = open.start_sibling_with(|c| {
+        c.git.allow_any_sha1_in_want = true;
+        c.server.auth.mode = AuthMode::Token;
+        c.server.auth.anonymous_read = false;
+        c.server.auth.tokens = vec![StaticToken {
+            principal: "robot".into(),
+            token: token.into(),
+            token_env: None,
+            write: false,
+            admin: false,
+        }];
+    });
+    let server = step("start protected", sibling).await.unwrap();
+    let app = walgit_server::router(server.state.clone()).layer(axum::middleware::map_response(
+        |mut answer: axum::response::Response| async move {
+            if let Some(offer) = answer.headers_mut().get_mut("www-authenticate") {
+                *offer = "Basic realm=\"test\"".parse().unwrap();
+            }
+            answer
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/up/src.git", listener.local_addr().unwrap());
+    let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await });
+    (server, url)
+}
+
+/// The names in the directories of the route and of the remote access.
+fn private_files(server: &Server) -> Vec<String> {
+    let cfg = &server.state.cfg;
+    let dirs = [
+        content_fetch::fetch_dir(cfg),
+        walgit_server::remote_refs::access_dir(cfg),
+    ];
+    let entries = dirs.iter().filter_map(|dir| std::fs::read_dir(dir).ok());
+    let names = entries.flatten().map(|e| e.unwrap().file_name());
+    let names = names.map(|name| name.into_string().unwrap());
+    names.filter(|name| name != ".lock").collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_leaves_no_secret_and_no_file() {
+    let src = source();
+    let (open_remote, _) = remote_with(&src, |_| {}).await;
+    let random = || uuid::Uuid::new_v4().simple().to_string();
+    let (token, wrong) = (random(), random());
+    let (_remote, url) = protected(&open_remote, &token).await;
+    let (silent, connections) = silent_remote().await;
+    let (server, _handle) = empty_front(|_| {}).await;
+    let body = |remote: &str, token: &str| {
+        let mut body = request(remote, &[entry(MAIN, &src.c3, "", &src.c3)]);
+        body["credential"] = json!({"kind": "https_token", "username": "robot", "token": token});
+        body
+    };
+    let mut answers = Vec::new();
+
+    let refused = fetch(&server, "r", &body(&url, &wrong)).await.unwrap_err();
+    assert_eq!(refused.0, 502, "{}", refused.1);
+    assert!(refused.1.starts_with("remote_failed: "), "{}", refused.1);
+    answers.push(refused.1);
+    wait_until("clean directory", || private_files(&server).is_empty()).await;
+
+    let mut slow = body(&silent, &token);
+    slow["limits"] = json!({"timeout_seconds": 1});
+    let started = Instant::now();
+    let stopped = fetch(&server, "r", &slow).await.unwrap_err();
+    assert_eq!(stopped.0, 504, "{}", stopped.1);
+    assert!(stopped.1.starts_with("limit_exceeded: "), "{}", stopped.1);
+    let elapsed = started.elapsed();
+    let expected = Duration::from_secs(1)..Duration::from_secs(5);
+    assert!(expected.contains(&elapsed), "{elapsed:?}");
+    assert!(connections.load(Ordering::SeqCst) > 0);
+    answers.push(stopped.1);
+    wait_until("clean directory", || private_files(&server).is_empty()).await;
+
+    // The files exist while a fetch runs, so the checks for their absence have an effect.
+    let mut running = send(&server, "r", body(&silent, &token).to_string()).await;
+    task_id(&mut running).await;
+    wait_until("private files", || !private_files(&server).is_empty()).await;
+    let name = "o/r".to_owned();
+    let stopped = server
+        .state
+        .registry
+        .tasks()
+        .interrupt_where(|kind| kind == "content-fetch");
+    assert_eq!(stopped, [(name, "content-fetch".to_owned())]);
+    answers.push(step("end of stream", running.text()).await.unwrap());
+    wait_until("clean directory", || private_files(&server).is_empty()).await;
+
+    let value = fetch(&server, "r", &body(&url, &token)).await.unwrap();
+    assert_eq!(value["refs"][0]["result"], "updated");
+    answers.push(value.to_string());
+    wait_until("clean directory", || private_files(&server).is_empty()).await;
+
+    let tasks = step("read tasks", server.get_text("/o/r/api/tasks", &[])).await;
+    let tasks = tasks.unwrap();
+    assert!(
+        tasks.contains("content-fetch") && tasks.contains(&url),
+        "{tasks}"
+    );
+    answers.push(tasks);
+    let log = Logs::get().text();
+    let events = Logs::get().fetches(&url);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events[0].contains(" code=\"remote_failed\" "), "{events:?}");
+    assert!(events[1].contains(" code=\"ok\" "), "{events:?}");
+    assert!(log.contains("credential=\"https_token\""));
+    let engine = base64::engine::general_purpose::STANDARD;
+    for secret in [&token, &wrong] {
+        let pair = engine.encode(format!("robot:{secret}"));
+        for form in [secret, &engine.encode(secret), &pair] {
+            assert!(
+                !log.contains(form.trim_end_matches('=')),
+                "the log has a secret"
+            );
+            for answer in &answers {
+                assert!(!answer.contains(form.trim_end_matches('=')), "{answer}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_needs_few_requests_to_the_store() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, _handle) = empty_front(|_| {}).await;
+    let cache = tempfile::tempdir().unwrap();
+    let mut cfg = (*server.state.cfg).clone();
+    cfg.cache.dir = cache.path().to_path_buf();
+    let link = FaultStore::new(server.store.clone(), "fetch", 1);
+    let state = step("state", AppState::new(Arc::new(cfg), link.clone())).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = walgit_server::router(state.unwrap());
+    let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await });
+
+    let body = request(&url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+    fetch_at(&base, "r", &body).await.unwrap();
+    let mut used = Vec::new();
+    for (old, result) in [(&src.c3, "updated"), (&src.c4, "unchanged")] {
+        let before = link.stats().ops.load(Ordering::Relaxed);
+        let body = request(&url, &[entry(MAIN, &src.c4, old, &src.c3)]);
+        let value = fetch_at(&base, "r", &body).await.unwrap();
+        assert_eq!(value["refs"][0]["result"], result);
+        used.push(link.stats().ops.load(Ordering::Relaxed) - before);
+    }
+    assert!(used[0] <= 9 && used[1] <= 3, "{used:?}");
+}
+
+async fn put_policy(server: &Server, refs: &[&str], restricts: &[&str]) {
+    let protect = json!({"restricts": restricts});
+    put_rule(server, json!({"refs": refs}), protect).await;
+}
+
+async fn put_rule(server: &Server, matches: Value, protect: Value) {
+    let rule = json!({"name": "lock", "match": matches, "effect": {"protect": protect}});
+    let policy = json!({"version": 1, "rules": [rule]});
+    let put = reqwest::Client::new()
+        .put(format!("{}/o/r/policy", server.base_url))
+        .body(policy.to_string())
+        .send();
+    assert_eq!(step("put policy", put).await.unwrap().status(), 204);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ref_policy_applies_to_a_fetch() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    fetch_c3(&server, &src, &url).await;
+    let locked = [MAIN, "refs/heads/locked"];
+    put_policy(&server, &locked, &["create", "update"]).await;
+
+    let before = manifest_bytes(&handle).await;
+    let free = entry("refs/heads/free", &src.c4, "", &src.c4);
+    let refs = [
+        free.clone(),
+        entry("refs/heads/locked", &src.c4, "", &src.c4),
+        entry(MAIN, &src.c4, &src.c3, &src.c3),
+    ];
+    // One refused ref stops the complete fetch, and the error names each refused ref.
+    let (status, text) = fetch(&server, "r", &request(&url, &refs))
+        .await
+        .unwrap_err();
+    assert_eq!(status, 403);
+    assert!(text.starts_with("policy_refused: "), "{text}");
+    let mut named: Vec<_> = text.split(' ').skip(1).collect();
+    named.sort_unstable();
+    assert_eq!(named, ["refs/heads/locked", MAIN]);
+    assert_eq!(manifest_bytes(&handle).await, before);
+
+    // A protected ref that does not move stops nothing.
+    let refs = [free, entry(MAIN, &src.c3, &src.c3, &src.c3)];
+    fetch(&server, "r", &request(&url, &refs)).await.unwrap();
+    assert_eq!(ref_at(&handle, "refs/heads/free").as_ref(), Some(&src.c4));
+    assert_eq!(ref_at(&handle, MAIN).as_ref(), Some(&src.c3));
+}
+
+/// A second server on the same store. The token of each caller is `<name>-token`.
+async fn with_callers(server: &Server, names: &[&str]) -> Server {
+    let tokens = names.iter().map(|name| StaticToken {
+        principal: (*name).into(),
+        token: format!("{name}-token"),
+        token_env: None,
+        write: true,
+        admin: false,
+    });
+    let sibling = server.start_sibling_with(|c| {
+        c.cache.mode = walgit_config::CacheMode::Disk;
+        c.server.auth.mode = AuthMode::Token;
+        c.server.auth.tokens = tokens.collect();
+        c.content_fetch.private_hosts = vec!["127.0.0.1".into()];
+    });
+    step("start sibling", sibling).await.unwrap()
+}
+
+async fn fetch_as(server: &Server, caller: &str, body: &Value) -> Result<Value, (u64, String)> {
+    let call = reqwest::Client::new()
+        .post(format!("{}/o/r/api/content-fetch", server.base_url))
+        .bearer_auth(format!("{caller}-token"))
+        .body(body.to_string());
+    outcome(step("send with token", call.send()).await.unwrap()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ref_policy_knows_the_caller() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let callers = with_callers(&server, &["writer", "robot"]).await;
+    let body = |name: &str| request(&url, &[entry(name, &src.c3, "", &src.c3)]);
+    let before = manifest_bytes(&handle).await;
+
+    let all = json!({"refs": ["refs/heads/**"]});
+    let protect = json!({"restricts": ["create"], "bypass": ["robot"]});
+    put_rule(&server, all, protect).await;
+    let refused = |name: &str| (403, format!("policy_refused: {name}"));
+    let answer = fetch_as(&callers, "writer", &body(MAIN)).await;
+    assert_eq!(answer.unwrap_err(), refused(MAIN));
+    assert_eq!(manifest_bytes(&handle).await, before);
+    let answer = fetch_as(&callers, "robot", &body(MAIN)).await.unwrap();
+    assert_eq!(answer["refs"][0]["result"], "updated");
+
+    let writer = json!({"refs": ["refs/heads/**"], "principals": ["writer"]});
+    put_rule(&server, writer, json!({"restricts": ["create"]})).await;
+    let second = "refs/heads/second";
+    let answer = fetch_as(&callers, "writer", &body(second)).await;
+    assert_eq!(answer.unwrap_err(), refused(second));
+    let answer = fetch_as(&callers, "robot", &body(second)).await.unwrap();
+    assert_eq!(answer["refs"][0]["result"], "updated");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_names_the_caller_the_remote_and_the_commit_of_a_tag() {
+    let src = source();
+    let work = src.dir.path();
+    git(work, &["tag", "-a", "-m", "v", "v", &src.c3], "");
+    let tag = git(work, &["rev-parse", "refs/tags/v"], "");
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    git(work, &["push", "-q", &url, "v"], "");
+    let (server, _handle) = empty_front(|_| {}).await;
+    let callers = with_callers(&server, &["writer"]).await;
+    let refs = [
+        entry(MAIN, &src.c3, "", &src.c3),
+        entry("refs/tags/v", &tag, "", &src.c3),
+    ];
+    let value = fetch_as(&callers, "writer", &request(&url, &refs)).await;
+    let value = value.unwrap();
+
+    let handle = open(&callers, "r").await;
+    let log = step("read log", handle.read_log(1, None)).await.unwrap();
+    assert_eq!(log.len(), 1);
+    let mut meta = log[0].meta.clone();
+    // The publisher adds a random value to each entry.
+    assert!(meta.remove("walgit.publication_nonce").is_some());
+    let expected = [
+        ("principal", "writer"),
+        ("agent", "walgit content-fetch"),
+        ("remote", &url),
+    ];
+    let expected = expected.map(|(key, value)| (key.to_owned(), value.to_owned()));
+    assert_eq!(meta, HashMap::from(expected));
+
+    let update = |name: &str, new: &str, peeled: &str| RefUpdate {
+        name: name.into(),
+        new_oid: new.into(),
+        new_peeled: peeled.into(),
+        ..Default::default()
+    };
+    let txn = RefTransaction {
+        updates: vec![
+            update(MAIN, &src.c3, ""),
+            update("refs/tags/v", &tag, &src.c3),
+        ],
+        atomic: true,
+        ..Default::default()
+    };
+    assert_eq!(log[0].txn.as_ref(), Some(&txn));
+
+    let events = Logs::get().fetches(&url);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let (place, event) = events[0].split_once("content fetch repo=").unwrap();
+    let task = "task.run{repo=\"o/r\" task_kind=\"content-fetch\" task_id=";
+    assert!(place.contains(task), "{place}");
+    let (event, _) = event.split_once(" elapsed_ms=").unwrap();
+    let bytes = &value["bytes"];
+    let expected = format!(
+        "o/r by=writer remote=\"{url}\" credential=\"none\" code=\"ok\" refs=2 attempts=1 \
+         bytes={bytes} blobs_fetched=3 absent_count=3"
+    );
+    assert_eq!(event, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_step_of_a_fetch_starts_the_configured_git() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (binary, calls) = (dir.path().join("git"), dir.path().join("calls"));
+    let text = format!("echo \"$* \" >> '{}'\nexec git \"$@\"", calls.display());
+    script(&binary, &text);
+    let (server, _handle) = empty_front(|c| c.git.binary = binary).await;
+    fetch_c3(&server, &src, &url).await;
+
+    let calls = std::fs::read_to_string(&calls).unwrap();
+    let private = content_fetch::fetch_dir(&server.state.cfg);
+    let private = private.to_str().unwrap();
+    for name in ["init", "fetch", "cat-file", "pack-objects", "index-pack"] {
+        let command = format!(" {name} ");
+        let mut lines = calls.lines().filter(|line| line.contains(private));
+        let found = lines.any(|line| format!(" {line}").contains(&command));
+        assert!(found, "{name}: {calls}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_remote_learns_nothing_of_the_first_one() {
+    let src = source();
+    let (_first, first) = remote_with(&src, |_| {}).await;
+    let (_second, second) = remote_with(&src, |_| {}).await;
+    let trace = Trace::new();
+    let (server, handle) = empty_front(|c| c.git.binary = trace.git()).await;
+    fetch_c3(&server, &src, &first).await;
+
+    trace.clear();
+    let side = entry("refs/heads/side", &src.s1, "", &src.s1);
+    let value = fetch(&server, "r", &request(&second, &[side])).await;
+    assert_eq!(value.unwrap()["refs"][0]["result"], "updated");
+    let packets = trace.text();
+    assert!(packets.contains(&format!("want {}", src.s1)), "{packets}");
+    assert_eq!(trace.haves(), Vec::<String>::new());
+    for known in [&src.c1, &src.c2, &src.c3] {
+        assert!(!packets.contains(known.as_str()), "{packets}");
+    }
+
+    // Only the first remote proved these two commits.
+    let refs = [
+        entry("refs/heads/copy", &src.c3, "", &src.c3),
+        entry("refs/heads/old", &src.c2, "", &src.c2),
+    ];
+    fetch(&server, "r", &request(&second, &refs)).await.unwrap();
+    let ranges = [
+        ["refs/heads/copy", &src.c3, "", ""],
+        [MAIN, &src.c3, &src.c3, &first],
+        ["refs/heads/old", &src.c2, "", ""],
+        ["refs/heads/side", &src.s1, &src.s1, &second],
+    ];
+    let ranges = ranges.map(|range| range.map(ToOwned::to_owned));
+    assert_eq!(record(&handle).await.ranges, ranges);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_names_below_the_staging_prefix_are_reserved() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let names = [
+        "refs/heads/staging/x",
+        "refs/staging-area/x",
+        "refs/tags/staging/x",
+    ];
+    let refs = names.map(|name| entry(name, &src.c3, "", &src.c3));
+    fetch(&server, "r", &request(&url, &refs)).await.unwrap();
+    drop(step("sync", handle.sync()).await.unwrap());
+    for name in names {
+        assert_eq!(ref_at(&handle, name).as_ref(), Some(&src.c3), "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_deletes_the_fetch_directories_of_a_crashed_process() {
+    let server = front_with(|cfg| {
+        let old = content_fetch::fetch_dir(cfg).join("fetch-old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("pack"), "old").unwrap();
+    })
+    .await;
+    assert!(content_fetch::fetch_dir(&server.state.cfg).is_dir());
+    assert!(private_files(&server).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_request_contacts_no_host() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    fetch_c3(&server, &src, &url).await;
+    let before = manifest_bytes(&handle).await;
+    let (silent, connections) = silent_remote().await;
+    // The wrong entry is the second one: each entry is examined.
+    let refs = [
+        entry("refs/heads/new", &src.c4, "", &src.c4),
+        entry(MAIN, &src.c5, &src.c4, &src.c4),
+    ];
+    let mut body = request(&silent, &refs);
+    body["limits"] = json!({"timeout_seconds": 2});
+    let (status, text) = fetch(&server, "r", &body).await.unwrap_err();
+    assert_eq!(status, 409, "{text}");
+    assert!(text.starts_with("ref_conflict: refs/heads/main "), "{text}");
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    assert_eq!(manifest_bytes(&handle).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ref_that_moves_during_a_fetch_is_named() {
+    let src = source();
+    let dir = tempfile::tempdir().unwrap();
+    let url = bare_remote(&src, dir.path(), false);
+    let (plain, waits) = ssh_scripts(dir.path());
+    let (server, handle) = empty_front(|_| {}).await;
+    let task = begin_fetch(&handle);
+    let reporter = task.reporter();
+    let first = direct_request(&url, &plain, fetch_ref(MAIN, &src.c3, "", &src.c3));
+    let first = content_fetch::run(&server.state, &handle, first, &reporter);
+    step("first fetch", Box::pin(first)).await.unwrap();
+
+    // The ref that moves is the second one of the request.
+    let mut second = direct_request(&url, &waits, fetch_ref(MAIN, &src.c4, &src.c3, &src.c3));
+    let new = fetch_ref("refs/heads/new", &src.c4, "", &src.c4);
+    second.refs.insert(0, new);
+    let second = content_fetch::run(&server.state, &handle, second, &reporter);
+    let other = async {
+        wait_until("second call", || dir.path().join("waiting").exists()).await;
+        let txn = ref_update(MAIN, &src.c3, &src.c2);
+        let published = handle.publish_push_synced(None, txn, HashMap::new());
+        let published = step("move", published).await.unwrap();
+        assert!(published.per_ref.iter().all(|(_, r)| r.is_ok()));
+        std::fs::write(dir.path().join("go"), "").unwrap();
+    };
+    let (value, ()) = tokio::join!(step("second fetch", Box::pin(second)), other);
+    let refused = value.unwrap_err();
+    assert_eq!((refused.code, refused.status), ("ref_conflict", 409));
+    assert!(refused.text.starts_with("refs/heads/main "), "{refused}");
+    drop(step("sync", handle.sync()).await.unwrap());
+    assert_eq!(ref_at(&handle, MAIN).as_ref(), Some(&src.c2));
+    assert_eq!(ref_at(&handle, "refs/heads/new"), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_reads_its_base_pack_from_the_store_starts_no_fetch() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    fetch_c3(&server, &src, &url).await;
+    let (compacted, _) = op(&server.state, "r", "compact", &["force", "base"]).await;
+    compacted.unwrap();
+    drop(step("sync", handle.sync()).await.unwrap());
+    let before = manifest_bytes(&handle).await;
+    let packs = handle.manifest().packs.clone();
+    let all: u64 = packs.iter().map(|p| p.pack_size + p.idx_size).sum();
+
+    // The packs do not fit, so this host reads the packs of the base from the store.
+    let sibling = server.start_sibling_with(|c| {
+        c.cache.mode = walgit_config::CacheMode::Budget;
+        c.cache.max_bytes = walgit_config::ByteSize::b(all - 1);
+        c.content_fetch.private_hosts = vec!["127.0.0.1".into()];
+    });
+    let sibling = step("start sibling", sibling).await.unwrap();
+    let copy = open(&sibling, "r").await;
+    drop(step("sync", copy.sync()).await.unwrap());
+    assert!(copy.serve_fits());
+    assert_eq!(copy.remote_served().len(), packs.len());
+
+    let (silent, connections) = silent_remote().await;
+    let mut body = request(&silent, &[entry(MAIN, &src.c4, &src.c3, &src.c3)]);
+    body["limits"] = json!({"timeout_seconds": 2});
+    let (status, text) = fetch(&sibling, "r", &body).await.unwrap_err();
+    assert_eq!(status, 503, "{text}");
+    assert!(text.starts_with("wrong_host: "), "{text}");
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    assert_eq!(manifest_bytes(&handle).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_objects_of_a_remote_are_refused() {
+    let src = source();
+    let work = src.dir.path();
+    let dir = tempfile::tempdir().unwrap();
+    let url = bare_remote(&src, dir.path(), false);
+    let bare = dir.path().join("r.git");
+    let entry = format!("100644 blob {}\t.git\n", src.a1);
+    let tree = git(work, &["mktree"], &entry);
+    let bad = git(work, &["commit-tree", "-m", "bad", &tree], "");
+    let spec = format!("{bad}:refs/heads/bad");
+    git(work, &["push", "-q", bare.to_str().unwrap(), &spec], "");
+    // This remote does not have the parent of its commit.
+    let from = format!("file://{}", bare.display());
+    let args = ["clone", "-q", "--bare", "--depth=1", "--branch=side", &from];
+    git(dir.path(), &[&args[..], &["shallow.git"]].concat(), "");
+    let shallow = dir.path().join("shallow.git");
+    for name in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+        git(&shallow, &["config", name, "true"], "");
+    }
+    let shallow = format!("ssh://git@localhost{}", shallow.display());
+    let (ssh, _) = ssh_scripts(dir.path());
+    let logs = Logs::get();
+
+    for (name, url, tip, fsck, accepted) in [
+        ("a wrong name in a tree", &url, &bad, true, false),
+        ("the same without the check", &url, &bad, false, true),
+        ("an absent parent", &shallow, &src.s1, true, false),
+    ] {
+        let (server, handle) = empty_front(|c| c.wal.fsck_objects = fsck).await;
+        let before = manifest_bytes(&handle).await;
+        let task = begin_fetch(&handle);
+        let reporter = task.reporter();
+        let req = direct_request(url, &ssh, fetch_ref(MAIN, tip, "", tip));
+        let run = content_fetch::run(&server.state, &handle, req, &reporter);
+        let result = step(name, Box::pin(run)).await;
+        assert_eq!(result.is_ok(), accepted, "{name}");
+        if let Err(e) = result {
+            assert_eq!((e.code, e.status), ("remote_failed", 502), "{name}: {e}");
+            assert_eq!(manifest_bytes(&handle).await, before, "{name}");
+        }
+    }
+    let text = logs.text();
+    let mut lines = text.lines();
+    let cause = lines.find(|line| line.contains("hasDotgit")).unwrap();
+    let event = "content fetch: the received objects are not valid";
+    assert!(cause.contains(event), "{cause}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_runs_four_fetches_at_the_same_time() {
+    let src = source();
+    let (server, _handle) = empty_front(|_| {}).await;
+    let (silent, connections) = silent_remote().await;
+    let refs = [entry(MAIN, &src.c3, "", &src.c3)];
+    let mut running = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        step("put repo", server.put_repo("o", name)).await.unwrap();
+        let mut answer = send(&server, name, request(&silent, &refs).to_string()).await;
+        task_id(&mut answer).await;
+        running.push(answer);
+    }
+    let count = || connections.load(Ordering::SeqCst);
+    wait_until("four connections", || count() == 4).await;
+
+    // The wait for a place counts for the time limit.
+    let mut body = request(&silent, &refs);
+    body["limits"] = json!({"timeout_seconds": 1});
+    let (status, text) = fetch(&server, "r", &body).await.unwrap_err();
+    assert_eq!(
+        (status, text.as_str()),
+        (504, "limit_exceeded: time limit reached")
+    );
+    assert_eq!(count(), 4);
+
+    // The end of a fetch gives its place to the next one.
+    let tasks = server.state.registry.tasks();
+    assert_eq!(
+        tasks.interrupt_where(|kind| kind == "content-fetch").len(),
+        4
+    );
+    assert_eq!(fetch(&server, "r", &body).await.unwrap_err().0, 504);
+    assert_eq!(count(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_text_of_a_failed_command_goes_only_to_the_log() {
+    let src = source();
+    // The input of the command is larger than a pipe, and the command does not read it.
+    let work = src.dir.path();
+    let commits = (0..1400).map(|n| {
+        let time = 1_700_000_000 + n;
+        format!("commit refs/heads/many\ncommitter T <t@example.invalid> {time} +0000\ndata 0\n\n")
+    });
+    git(
+        work,
+        &["fast-import", "--quiet"],
+        &commits.collect::<String>(),
+    );
+    let ids = git(work, &["rev-list", "--reverse", "many"], "");
+    let ids: Vec<_> = ids.lines().collect();
+    let (starts, tips) = ids.split_at(700);
+    let refs = starts.iter().zip(tips).enumerate();
+    let refs = refs.map(|(n, (start, tip))| entry(&format!("refs/heads/{n}"), tip, "", start));
+    let refs: Vec<_> = refs.collect();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    git(work, &["push", "-q", &url, "many"], "");
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("git");
+    let text = "case \"$*\" in *'--batch-check=%(objectname)'*)\n\
+                echo 'text of the command' >&2\nexit 3 ;;\nesac\nexec git \"$@\"";
+    script(&binary, text);
+    let (server, handle) = empty_front(|c| c.git.binary = binary).await;
+    let before = manifest_bytes(&handle).await;
+    let answer = fetch(&server, "r", &request(&url, &refs)).await;
+    let (status, text) = answer.unwrap_err();
+    assert_eq!((status, text.as_str()), (500, "internal: internal error"));
+    assert!(Logs::get().text().contains("text of the command"));
+    assert_eq!(manifest_bytes(&handle).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_does_not_wait_for_a_derived_history_pack() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    fetch_c3(&server, &src, &url).await;
+    let base = handle.manifest().packs[0].checksum.clone();
+    let id = oid(&base);
+    let history = handle.local().write_history_pack(&id);
+    let history = step("write history pack", history).await.unwrap();
+    let pack = handle.local().pack_path(&history.checksum);
+    let idx = pack.with_extension("idx");
+    let added = handle.add_pack(&pack, &idx, 2, Some(base));
+    step("add history pack", added).await.unwrap();
+
+    // On a second host the download of this pack does not end before the fetch.
+    let cache = tempfile::tempdir().unwrap();
+    let mut cfg = (*server.state.cfg).clone();
+    cfg.cache.dir = cache.path().to_path_buf();
+    let link = FaultStore::new(server.store.clone(), "second", 1);
+    let gate = link.gate_next("get", &history.checksum.to_string());
+    let state = step("state", AppState::new(Arc::new(cfg), link.clone())).await;
+    let state = state.unwrap();
+    let id = RepoId::new("o", "r").unwrap();
+    let copy = step("open", state.registry.open(&id)).await.unwrap();
+    drop(step("sync", copy.sync()).await.unwrap());
+    step("download", gate.entered()).await;
+    assert!(!copy.local().pack_path(&history.checksum).exists());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = format!("http://{}", listener.local_addr().unwrap());
+    let app = walgit_server::router(state);
+    let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await });
+    let body = request(&url, &[entry(MAIN, &src.c4, &src.c3, &src.c3)]);
+    let value = fetch_at(&front, "r", &body).await.unwrap();
+    assert_eq!(value["refs"][0]["result"], "updated");
+    assert!(!copy.local().pack_path(&history.checksum).exists());
+    gate.release();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_cannot_increase_the_limits_of_the_host() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let limits = json!({"max_bytes": 1_073_741_824, "timeout_seconds": 600});
+    let refs = [entry(MAIN, &src.c3, "", &src.c3)];
+
+    let small = |c: &mut Config| c.content_fetch.max_bytes = walgit_config::ByteSize::b(1);
+    let (server, handle) = empty_front(small).await;
+    let before = manifest_bytes(&handle).await;
+    let mut body = request(&url, &refs);
+    body["limits"] = limits.clone();
+    let (status, text) = fetch(&server, "r", &body).await.unwrap_err();
+    assert_eq!(
+        (status, text.as_str()),
+        (413, "limit_exceeded: size limit reached")
+    );
+    assert_eq!(manifest_bytes(&handle).await, before);
+
+    let (silent, connections) = silent_remote().await;
+    let short = |c: &mut Config| c.content_fetch.timeout = Duration::from_secs(1);
+    let (server, handle) = empty_front(short).await;
+    let before = manifest_bytes(&handle).await;
+    let mut body = request(&silent, &refs);
+    body["limits"] = limits;
+    let (status, text) = fetch(&server, "r", &body).await.unwrap_err();
+    assert_eq!(
+        (status, text.as_str()),
+        (504, "limit_exceeded: time limit reached")
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    assert_eq!(manifest_bytes(&handle).await, before);
 }
