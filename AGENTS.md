@@ -162,7 +162,8 @@ same ingest → connectivity → fast-forward → `publish_push` path, `principa
 changed absent-blob record (D50) uploads it beside the pack, and the same CAS names it. **Filtered push**
 (`walgit_server::guarded_push`): a push with a new tip to a repository with such a record is indexed in
 `<cache.dir>/.push/push-<random>`. Policy, selection by the path list, filter and connectivity walk run there, and
-only the filtered pack gets into the serving copy and the bucket. The walk does not depend on
+only the filtered pack gets into the serving copy and the bucket. These steps see only links to the live packs,
+because a lost push can leave its pack in the serving copy. Each attempt makes the links again. The walk does not depend on
 `wal.check_connectivity`. If another publish changed the record, the push calculates again from the policy step; the
 limit is 10 attempts. Receive-pack advertises `no-thin` there, because a thin delta can need an absent base. Upstream
 follow refuses such a repository. **Content fetch**

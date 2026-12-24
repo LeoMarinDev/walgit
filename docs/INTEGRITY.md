@@ -12,7 +12,8 @@ the refs' closure. Pushes cannot break it (receive-pack checks connectivity befo
 what surfaced the hole). One exception: a blob that the absent-blob record of the manifest names is permitted to
 be absent (D50 in `AGENTS.md`); a commit, a tree or a ref target never is. A push with a new tip to such a
 repository always gets the connectivity walk. It can leave out a blob only if the record names it or the path list
-excludes it, and the record then names it. An absent commit, tree or required blob refuses the push. The audit below
+excludes it, and the record then names it. An absent commit, tree or required blob refuses the push. An object that
+only a pack of a lost push has counts as absent, because no manifest names this pack. The audit below
 uses the record, and a blob that the content ranges of the record need has no exception. The walks of such a push and
 of such an audit have the time limit `content_fetch.timeout`, because a few trees that name one subtree many times have
 more paths than any walk can read. At the limit the push is refused, and the audit has a problem. What can break the

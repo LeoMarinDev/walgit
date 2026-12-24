@@ -157,15 +157,22 @@ pub mod remote_access {  // the one way to contact a remote that a caller names 
   pub async fn clear_leftovers(parent: &Path, prefix: &'static str) -> io::Result<()>;
   pub enum RemoteError { Invalid, Refused, Failed(Failure), Limit(Limit), Local }  // constant texts; code() for an API
 }
+pub mod live_packs {  // links to the packs that a manifest names. The serving copy can have more, for example of a lost push
+  pub struct LivePack { pub checksum: ObjectId, pub pack: PathBuf, pub idx: PathBuf }
+  /// The local files. Only a derived history pack can be absent. Another one is GitError::AbsentPack { checksum }.
+  pub fn live_packs(repo: &LocalRepo, packs: &[PackRef]) -> Result<Vec<LivePack>, GitError>;
+  /// Replaces the content of `dir`. Links `.pack`, an existing `.rev` and then `.idx`. Hard links, so a later
+  /// unlink of a pack does no harm; the link of a symlink is a symlink to its target.
+  pub fn link_live_packs(packs: &[LivePack], dir: &Path) -> Result<(), GitError>;
+}
 pub mod content_fetch {  // a history without contents, then the named contents. Knows no manifest and no record
   pub const FETCH_PREFIX: &str;  // for remote_access::clear_leftovers
-  pub struct LivePack { pub pack: PathBuf, pub idx: PathBuf }
   pub struct Watch<'a> { deadline, max_bytes, stop: &dyn Fn() -> bool }  // max_bytes counts the received files
   pub struct Scratch;      // one private directory. Drop deletes it when the last blocking closure ends
   impl Scratch {
     pub async fn create(parent: &Path, git: &Path, id: &RepoId, format: gix_hash::Kind) -> Result<Arc<Self>, GitError>;
     pub fn fetch_dir(&self) -> PathBuf;  // the received objects plus the linked packs
-    /// Hard links, so a later unlink of a pack does no harm. `guard` drops after the last link.
+    /// `live_packs::link_live_packs` and a `.promisor` file for each pack. `guard` drops after the last link.
     pub async fn link_live(self: &Arc<Self>, packs: Vec<LivePack>, guard: impl Send) -> Result<(), GitError>;
     /// Commits, trees and tags. The remote learns only the IDs of `haves`. Returns the tips that were absent.
     pub async fn fetch_history(self: &Arc<Self>, access, haves, tips, watch) -> Result<Vec<ObjectId>, FetchError>;
@@ -188,11 +195,14 @@ pub mod push_filter {  // a pushed pack without the contents that a path list ex
   pub const PUSH_PREFIX: &str;  // for remote_access::clear_leftovers
   pub struct PushScratch;  // one private directory. Drop deletes it when the last blocking closure ends
   impl PushScratch {
-    pub async fn create(parent: &Path, git: &Path, serving: &LocalRepo) -> Result<Arc<Self>, GitError>;
+    /// The private repositories see only `packs`, never the complete serving copy.
+    pub async fn create(parent: &Path, git: &Path, serving: &LocalRepo, packs: Vec<LivePack>)
+        -> Result<Arc<Self>, GitError>;
     /// Indexes the pack in the private directory. The serving copy does not change.
     pub async fn receive(self: &Arc<Self>, pack: impl AsyncRead, opts: IngestOptions) -> Result<ReceivedPack, GitError>;
-    /// Gives `received` the present refs of the serving copy, for a new attempt.
-    pub async fn reopen(self: &Arc<Self>, received: &mut ReceivedPack) -> Result<(), GitError>;
+    /// Replaces the live packs and the refs, for a new attempt. Both must be from the same state.
+    pub async fn reopen(self: &Arc<Self>, received: &mut ReceivedPack, refs: Arc<RefSnapshotData>,
+        packs: Vec<LivePack>) -> Result<(), GitError>;
     /// Walks what `tips` add to the refs. An absent commit or tree is an error, an absent blob is not.
     /// The walk ends at `deadline` and when the caller drops the future.
     pub async fn select(self: &Arc<Self>, received: &ReceivedPack, tips: Vec<ObjectId>, paths: PathList,
@@ -291,6 +301,8 @@ impl RepoHandle {
   /// packs, apply log entries after our seq, apply COMPACT: install new pack, remove superseded). Returns a
   /// read guard; while any guard is alive no pack is removed locally. Every request calls this first.
   pub async fn sync(&self) -> Result<ReadGuard<'_>, WalError>;
+  /// All local refs and the manifest of the same state, read under `sync_mutex` without a request to the store.
+  pub async fn refs_and_manifest(&self) -> Result<(Arc<RefSnapshotData>, Arc<Manifest>), WalError>;
   /// Force full re-materialize from store (repair).
   pub async fn rematerialize(&self) -> Result<(), WalError>;
   /// Publish a push. `pack` was produced by LocalRepo::ingest_pack on this handle's local repo (already on

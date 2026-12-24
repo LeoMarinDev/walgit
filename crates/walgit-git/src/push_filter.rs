@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::content_fetch::{IndexPackOptions, index_pack_with_absent};
 use crate::content_rule::PathList;
+use crate::live_packs::{LivePack, empty_dir, link_live_packs};
 use crate::remote_access::{PrivateDir, base_command};
 use crate::stop::{StopSignal, stoppable};
 use crate::{
@@ -70,11 +71,13 @@ fn delete(dir: PrivateDir) {
 
 impl PushScratch {
     /// Makes the directory below `parent`, and in it one repository for the received
-    /// pack and one for the filtered pack. Both see the objects of `serving`.
+    /// pack and one for the filtered pack. Both see only `packs`, never the complete
+    /// serving copy: it can have the pack of a lost push, which the store does not name.
     pub async fn create(
         parent: &Path,
         git: &Path,
         serving: &LocalRepo,
+        packs: Vec<LivePack>,
     ) -> Result<Arc<Self>, GitError> {
         let parent = parent.to_path_buf();
         let dir = blocking(move || Ok(PrivateDir::create(&parent, PUSH_PREFIX)?)).await?;
@@ -84,6 +87,8 @@ impl PushScratch {
             git: git.to_path_buf(),
             serving: serving.clone(),
         });
+        let live = Arc::clone(&scratch);
+        blocking(move || live.link_live(&packs)).await?;
         for git_dir in [scratch.received_dir(), scratch.result_dir()] {
             scratch.init(git_dir).await?;
         }
@@ -96,6 +101,15 @@ impl PushScratch {
 
     fn result_dir(&self) -> PathBuf {
         self.root.join("result.git")
+    }
+
+    /// The only alternate of both repositories.
+    fn live_dir(&self) -> PathBuf {
+        self.root.join("live")
+    }
+
+    fn link_live(&self, packs: &[LivePack]) -> Result<(), GitError> {
+        link_live_packs(packs, &self.live_dir().join("pack"))
     }
 
     async fn init(self: &Arc<Self>, git_dir: PathBuf) -> Result<(), GitError> {
@@ -113,8 +127,7 @@ impl PushScratch {
         blocking(move || {
             let info = git_dir.join("objects/info");
             std::fs::create_dir_all(&info)?;
-            let objects = std::path::absolute(scratch.serving.path().join("objects"))?;
-            let mut line = objects.into_os_string();
+            let mut line = std::path::absolute(scratch.live_dir())?.into_os_string();
             line.push("\n");
             std::fs::write(info.join("alternates"), line.as_encoded_bytes())?;
             Ok(())
@@ -125,11 +138,11 @@ impl PushScratch {
 
 /// The received pack, completed with the bases that a thin pack leaves out.
 pub struct ReceivedPack {
-    /// Sees the received objects and the objects of the serving copy.
+    /// Sees the received objects and the live packs.
     pub view: LocalRepo,
     /// None for an empty body.
     pack: Option<IngestedPack>,
-    /// Sorted. Without the bases that `--fix-thin` took from the serving copy.
+    /// Sorted. Without the bases that `--fix-thin` took from the live packs.
     sent: Arc<[ObjectId]>,
     pub received_bytes: u64,
 }
@@ -179,7 +192,7 @@ impl PushScratch {
             }
             .into();
             Ok(ReceivedPack {
-                view: scratch.open_view(scratch.received_dir())?,
+                view: scratch.open_view(scratch.received_dir(), scratch.serving.refs_arc()?)?,
                 pack: indexed,
                 sent,
                 received_bytes,
@@ -200,16 +213,25 @@ impl PushScratch {
             .collect())
     }
 
-    /// Gives `received` the refs that the serving copy has now.
-    pub async fn reopen(self: &Arc<Self>, received: &mut ReceivedPack) -> Result<(), GitError> {
+    /// Replaces the live packs and gives `received` these refs. A ref whose commit is in
+    /// none of `packs` hides nothing, so both must be from the same state.
+    pub async fn reopen(
+        self: &Arc<Self>,
+        received: &mut ReceivedPack,
+        refs: Arc<RefSnapshotData>,
+        packs: Vec<LivePack>,
+    ) -> Result<(), GitError> {
         let scratch = Arc::clone(self);
-        received.view = blocking(move || scratch.open_view(scratch.received_dir())).await?;
+        received.view = blocking(move || {
+            scratch.link_live(&packs)?;
+            scratch.open_view(scratch.received_dir(), refs)
+        })
+        .await?;
         Ok(())
     }
 
-    /// A repository of this directory with the refs of the serving copy.
-    fn open_view(&self, path: PathBuf) -> Result<LocalRepo, GitError> {
-        let refs = self.serving.refs_arc()?;
+    /// A repository of this directory with these refs.
+    fn open_view(&self, path: PathBuf, refs: Arc<RefSnapshotData>) -> Result<LocalRepo, GitError> {
         let tsr = gix::ThreadSafeRepository::open(&path).map_err(ge)?;
         let cached = RefsCached {
             key: refs_key(&path, 0),
@@ -450,8 +472,7 @@ impl Walk<'_> {
 
 /// The pack that the store gets.
 pub struct FilteredPack {
-    /// Sees the filtered pack and the objects of the serving copy, but not the
-    /// received pack.
+    /// Sees the filtered pack and the live packs, but not the received pack.
     pub view: LocalRepo,
     pack: Option<IngestedPack>,
     keep: Vec<ObjectId>,
@@ -489,7 +510,9 @@ impl PushScratch {
             }
         };
         let scratch = Arc::clone(self);
-        let view = blocking(move || scratch.open_view(scratch.result_dir())).await?;
+        // The present refs of the serving copy can be newer than the live packs.
+        let refs = received.view.refs_arc()?;
+        let view = blocking(move || scratch.open_view(scratch.result_dir(), refs)).await?;
         Ok(FilteredPack { view, pack, keep })
     }
 
@@ -621,13 +644,6 @@ fn link_pack(pack: &IngestedPack, dir: &Path) -> Result<IngestedPack, GitError> 
         pack_path,
         ..pack.clone()
     })
-}
-
-fn empty_dir(dir: &Path) -> std::io::Result<()> {
-    if dir.try_exists()? {
-        std::fs::remove_dir_all(dir)?;
-    }
-    std::fs::create_dir_all(dir)
 }
 
 fn checked(out: std::process::Output, name: &str) -> Result<Vec<u8>, GitError> {

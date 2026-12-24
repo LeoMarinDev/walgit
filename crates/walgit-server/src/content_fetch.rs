@@ -22,14 +22,15 @@ use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 use tracing::Instrument;
 use walgit_config::{Config, ContentFetchConfig, Role};
-use walgit_git::content_fetch::{FetchError, LivePack, Scratch, Watch};
+use walgit_git::content_fetch::{FetchError, Scratch, Watch};
 use walgit_git::content_rule::{PathList, missing_contents, select_contents};
+use walgit_git::live_packs::live_packs;
 use walgit_git::remote_access::{
     Credential, Limit, OpenRemote, RemoteAccess, RemoteError, RemoteUrl, base_command,
 };
 use walgit_git::stop::{StopSignal, stoppable};
-use walgit_git::{AbsentMode, AbsentSet, GitError, IngestedPack, LocalRepo, ObjectId, RepoId};
-use walgit_proto::v1::{ContentRange, Manifest, PackKind, RefTransaction, RefUpdate};
+use walgit_git::{AbsentMode, AbsentSet, GitError, IngestedPack, ObjectId, RepoId};
+use walgit_proto::v1::{ContentRange, Manifest, RefTransaction, RefUpdate};
 use walgit_store::util::backoff;
 use walgit_wal::tasks::{TaskState, draining};
 use walgit_wal::{AbsentRecord, AbsentUpdate, Begin, RefError, RepoHandle, Reporter, WalError};
@@ -204,6 +205,8 @@ impl From<GitError> for Stop {
         match e {
             // The walk can see the deadline before `bounded` does.
             GitError::TimeLimit => RemoteError::Limit(Limit::Time).into(),
+            // The walk needs all live packs.
+            GitError::AbsentPack { .. } => wrong_host().into(),
             e => Stop::Failed(FetchFailure::internal(&e)),
         }
     }
@@ -696,31 +699,11 @@ impl Fetch<'_> {
             }
         }
         let (repo, manifest) = (local.clone(), Arc::clone(&base.manifest));
-        let packs = blocking(move || live_packs(&repo, &manifest)).await?;
+        let packs = blocking(move || Ok(live_packs(&repo, &manifest.packs)?)).await?;
         self.scratch.link_live(packs, ()).await?;
         drop(guard);
         Ok(base)
     }
-}
-
-/// The local files of each pack that the manifest names. The walk needs all of them.
-fn live_packs(local: &LocalRepo, manifest: &Manifest) -> Result<Vec<LivePack>, Stop> {
-    let mut packs = Vec::with_capacity(manifest.packs.len());
-    for p in &manifest.packs {
-        let id = ObjectId::from_hex(p.checksum.as_bytes());
-        let pack = local.pack_path(&id.map_err(|e| FetchFailure::internal(&e))?);
-        let idx = pack.with_extension("idx");
-        // A copy of the commits and trees of another live pack: it can come later.
-        let derived = p.kind == PackKind::History as i32
-            && p.pack_groups.is_empty()
-            && !p.derived_from.is_empty();
-        if pack.is_file() && idx.is_file() {
-            packs.push(LivePack { pack, idx });
-        } else if !derived {
-            return Err(wrong_host().into());
-        }
-    }
-    Ok(packs)
 }
 
 fn ref_conflict(name: &str) -> FetchFailure {
@@ -1171,8 +1154,6 @@ fn required_contents(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use walgit_git::ObjectFormat;
-    use walgit_proto::v1::PackRef;
 
     /// The walk can see the end of the time before the timer of the fetch does.
     #[test]
@@ -1186,55 +1167,13 @@ mod tests {
         assert_eq!(answer(other).1, 500);
     }
 
-    /// Only a history pack that repeats a live pack can be absent.
+    /// Another host can have the pack.
     #[test]
-    fn each_pack_with_own_objects_must_be_local() {
-        let root = tempfile::tempdir().unwrap();
-        let id = RepoId::new("o", "r").unwrap();
-        let local = LocalRepo::init(root.path(), &id, ObjectFormat::Sha1).unwrap();
-        let derived = PackRef {
-            checksum: "1".repeat(40),
-            kind: PackKind::History as i32,
-            derived_from: "2".repeat(40),
-            ..Default::default()
+    fn an_absent_live_pack_is_the_wrong_host() {
+        let checksum = "1".repeat(40);
+        let Stop::Failed(e) = Stop::from(GitError::AbsentPack { checksum }) else {
+            panic!("the fetch does not fail");
         };
-        let absent = |pack: PackRef| {
-            let packs = vec![pack];
-            let manifest = Manifest {
-                packs,
-                ..Default::default()
-            };
-            live_packs(&local, &manifest).map(|found| found.len())
-        };
-        assert!(matches!(absent(derived.clone()), Ok(0)));
-
-        let kind = |kind: PackKind| PackRef {
-            kind: kind as i32,
-            ..derived.clone()
-        };
-        let cases = [
-            ("objects", kind(PackKind::Objects)),
-            ("blobs", kind(PackKind::Blobs)),
-            (
-                "a segment",
-                PackRef {
-                    pack_groups: vec!["code".into()],
-                    ..derived.clone()
-                },
-            ),
-            (
-                "no source",
-                PackRef {
-                    derived_from: String::new(),
-                    ..derived.clone()
-                },
-            ),
-        ];
-        for (name, pack) in cases {
-            let Err(Stop::Failed(e)) = absent(pack) else {
-                panic!("{name}: the pack can be absent");
-            };
-            assert_eq!((e.code, e.status), ("wrong_host", 503), "{name}");
-        }
+        assert_eq!((e.code, e.status), ("wrong_host", 503));
     }
 }

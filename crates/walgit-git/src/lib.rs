@@ -7,6 +7,7 @@ mod absent_set;
 pub mod content_fetch;
 pub mod content_rule;
 pub mod follow;
+pub mod live_packs;
 pub mod maintenance_input;
 pub mod midx;
 pub mod object_links;
@@ -71,6 +72,9 @@ pub enum GitError {
     InvalidInput(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// The manifest names this pack, but its files are not on this host.
+    #[error("pack {checksum} is not on this host")]
+    AbsentPack { checksum: String },
     /// A [`stop::StopSignal`] ended the work.
     #[error("the walk reached its time limit")]
     TimeLimit,

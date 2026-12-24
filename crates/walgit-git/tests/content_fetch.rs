@@ -17,9 +17,10 @@ use common::{History, SourceRepo, cursor, fresh_bare, oid, pack_object_types, ru
 use tempfile::TempDir;
 use tokio::time::{Instant, timeout};
 use walgit_git::content_fetch::{
-    FetchError, IndexPackOptions, LivePack, Scratch, Watch, index_pack_with_absent,
+    FetchError, IndexPackOptions, Scratch, Watch, index_pack_with_absent,
 };
 use walgit_git::content_rule::missing_contents;
+use walgit_git::live_packs::LivePack;
 use walgit_git::remote_access::{Credential, OpenRemote, RemoteAccess, RemoteUrl};
 use walgit_git::stop::StopSignal;
 use walgit_git::{
@@ -101,6 +102,7 @@ impl Fixture {
         let pack = cursor(self.h.src.pack_ids(ids));
         let pack = self.store.ingest_pack(pack, opts).await.unwrap().unwrap();
         LivePack {
+            checksum: pack.checksum,
             pack: pack.pack_path,
             idx: pack.idx_path,
         }
@@ -242,10 +244,14 @@ async fn the_links_show_only_the_named_packs_and_keep_their_data() {
         std::os::unix::fs::symlink(target, &link).unwrap();
         link
     };
-    let links = [symlink(&two.pack), symlink(&two.idx)];
+    let (checksum, links) = (two.checksum, [symlink(&two.pack), symlink(&two.idx)]);
     let two = || {
         let [pack, idx] = links.clone();
-        LivePack { pack, idx }
+        LivePack {
+            checksum,
+            pack,
+            idx,
+        }
     };
     let both = vec![f.live(&first).await, two()];
     scratch.link_live(both, ()).await.unwrap();

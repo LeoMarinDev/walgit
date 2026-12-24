@@ -13,11 +13,12 @@ use tokio::io::AsyncRead;
 use tracing::Instrument;
 use walgit_config::Config;
 use walgit_git::content_rule::{PathList, select_contents};
+use walgit_git::live_packs::{LivePack, live_packs};
 use walgit_git::push_filter::{PushScratch, PushSelection, ReceivedPack, in_live_packs};
 use walgit_git::receive::ReceiveCaps;
 use walgit_git::stop::stoppable;
-use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, LocalRepo};
-use walgit_proto::v1::{Manifest, PackKind, RefTransaction};
+use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, LocalRepo, RefSnapshotData};
+use walgit_proto::v1::{Manifest, RefTransaction};
 use walgit_store::util::backoff;
 use walgit_wal::{AbsentRecord, AbsentUpdate, ReadGuard, RepoHandle, WalError};
 
@@ -27,7 +28,8 @@ use crate::error::ApiError;
 use crate::policy::{self, Eval, RefOp};
 use crate::smart::{build_report, push_meta, refusal_report, wal_err};
 
-/// Each lost attempt needs one change of the record by another writer.
+/// Each lost attempt needs one change of the record by another writer. Also the limit of
+/// the syncs for a live pack that is not on the host.
 const MAX_ATTEMPTS: u32 = 10;
 /// IDs in the text of one refusal.
 const MAX_NAMED: usize = 20;
@@ -79,6 +81,14 @@ struct Push<'a> {
     request_id: &'a Option<String>,
 }
 
+/// One state of the repository. The guard keeps the files of `packs` in their place.
+struct Live<'a> {
+    guard: ReadGuard<'a>,
+    manifest: Arc<Manifest>,
+    refs: Arc<RefSnapshotData>,
+    packs: Vec<LivePack>,
+}
+
 /// Everything after the sync for a repository with a record. The arguments and the
 /// result are those of `receive_pack_process`.
 pub(crate) async fn process(
@@ -112,18 +122,19 @@ pub(crate) async fn process(
     }
 }
 
-impl Push<'_> {
+impl<'a> Push<'a> {
     async fn run(
         &self,
-        guard: ReadGuard<'_>,
+        guard: ReadGuard<'a>,
         pack_reader: Box<dyn AsyncRead + Unpin + Send>,
     ) -> Result<Vec<u8>, Stop> {
         let started = Instant::now();
         let cfg = &self.st.cfg;
-        self.check_host()?;
         let local = self.handle.local();
         let parent = push_dir(cfg);
-        let scratch = PushScratch::create(&parent, &cfg.git.binary, local);
+        // For the bases of a thin pack. The checks use the state of their attempt.
+        let Live { guard, packs, .. } = self.live(guard).await?;
+        let scratch = PushScratch::create(&parent, &cfg.git.binary, local, packs);
         let scratch = scratch.await.map_err(internal)?;
         let opts = IngestOptions {
             fsck: cfg.wal.fsck_objects,
@@ -147,12 +158,18 @@ impl Push<'_> {
             } else {
                 let wait = backoff(attempt, Duration::from_millis(50), Duration::from_secs(2));
                 tokio::time::sleep(wait).await;
-                let guard = self.handle.sync().await.map_err(wal_err)?;
-                self.check_host()?;
-                scratch.reopen(&mut received).await.map_err(internal)?;
-                guard
+                self.handle.sync().await.map_err(wal_err)?
             };
-            let manifest = guard.manifest();
+            // Also in the first attempt, because the upload can take minutes.
+            let Live {
+                guard,
+                manifest,
+                refs,
+                packs,
+            } = self.live(guard).await?;
+            let checksums = packs.iter().map(|pack| pack.checksum).collect();
+            let opened = scratch.reopen(&mut received, refs, packs);
+            opened.await.map_err(internal)?;
             let record = self.handle.load_absent(&manifest).await.map_err(wal_err)?;
             let record = record
                 .ok_or_else(|| ApiError::Internal("the absent-blob record is gone".into()))?;
@@ -168,7 +185,7 @@ impl Push<'_> {
                 .select(&scratch, &received, &record, &txn, deadline)
                 .instrument(tracing::info_span!("receive.select"))
                 .await?;
-            let next = self.next_record(&manifest, &record, &selected);
+            let next = self.next_record(checksums, &record, &selected);
             let next = next.await?;
             let excluded = selected.excluded.len();
             let kept = selected.keep.len();
@@ -238,6 +255,40 @@ impl Push<'_> {
             return Ok(build_report(self.caps, Ok(()), &per_ref).await);
         }
         Err(Stop::Refused("absent_conflict", CHANGED.into()))
+    }
+
+    /// The refs, the manifest and its packs. Another request can bring a manifest whose
+    /// packs are not here yet: then this syncs again.
+    async fn live(&self, mut guard: ReadGuard<'a>) -> Result<Live<'a>, Stop> {
+        let mut attempt = 1;
+        loop {
+            self.check_host()?;
+            let state = self.handle.refs_and_manifest().await;
+            let (refs, manifest) = state.map_err(wal_err)?;
+            let (repo, named) = (self.handle.local().clone(), Arc::clone(&manifest));
+            let found = tokio::task::spawn_blocking(move || live_packs(&repo, &named.packs));
+            let found = found
+                .await
+                .map_err(|e| ApiError::Internal(format!("live packs: {e}")))?;
+            match found {
+                Ok(packs) => {
+                    return Ok(Live {
+                        guard,
+                        manifest,
+                        refs,
+                        packs,
+                    });
+                }
+                Err(GitError::AbsentPack { .. }) if attempt < MAX_ATTEMPTS => {}
+                Err(e) => return Err(internal(e)),
+            }
+            attempt += 1;
+            // A guard delays the delete of replaced packs.
+            drop(guard);
+            let wait = backoff(attempt, Duration::from_millis(50), Duration::from_secs(2));
+            tokio::time::sleep(wait).await;
+            guard = self.handle.sync().await.map_err(wal_err)?;
+        }
     }
 
     /// The checks need the objects and the index of each live pack.
@@ -338,7 +389,7 @@ impl Push<'_> {
     /// pack has is an error.
     async fn next_record(
         &self,
-        manifest: &Manifest,
+        live: Vec<ObjectId>,
         record: &AbsentRecord,
         selected: &PushSelection,
     ) -> Result<AbsentRecord, Stop> {
@@ -347,9 +398,8 @@ impl Push<'_> {
         let not_kept: Vec<ObjectId> = required.filter(|id| !kept(id)).copied().collect();
         let excluded = selected.excluded.as_slice();
         let ids = not_kept.iter().chain(excluded).copied().collect();
-        // The serving copy can also have a pack of a lost push, which the store does not
-        // have.
-        let stored = in_live_packs(self.handle.local(), live_packs(manifest)?, ids);
+        // The view of the received pack also has the excluded blobs that the client sent.
+        let stored = in_live_packs(self.handle.local(), live, ids);
         let stored = stored.await.map_err(internal)?;
 
         let missing: Vec<&ObjectId> = not_kept.iter().filter(|id| !stored.contains(id)).collect();
@@ -383,46 +433,4 @@ fn missing_text(missing: &[&ObjectId]) -> String {
 fn new_tips(txn: &RefTransaction) -> Result<Vec<ObjectId>, Stop> {
     let updates = txn.updates.iter().filter(|u| !u.new_oid.is_empty());
     updates.map(|u| object_id(&u.new_oid)).collect()
-}
-
-/// The packs that can have a content. A derived history pack has only commits and
-/// trees, and its local copy can come later.
-fn live_packs(manifest: &Manifest) -> Result<Vec<ObjectId>, Stop> {
-    let derived = |p: &walgit_proto::v1::PackRef| {
-        p.kind == PackKind::History as i32 && p.pack_groups.is_empty() && !p.derived_from.is_empty()
-    };
-    let packs = manifest.packs.iter().filter(|p| !derived(p));
-    let ids = packs.map(|p| ObjectId::from_hex(p.checksum.as_bytes()));
-    let ids: Result<Vec<_>, _> = ids.collect();
-    ids.map_err(|e| Stop::Failed(ApiError::Internal(format!("checksum of a live pack: {e}"))))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use walgit_proto::v1::PackRef;
-
-    #[test]
-    fn only_a_derived_history_pack_without_groups_is_left_out() {
-        let pack = |n: u8, kind: PackKind, base: &str, groups: &[&str]| PackRef {
-            checksum: format!("{n:02x}").repeat(20),
-            kind: kind as i32,
-            derived_from: base.into(),
-            pack_groups: groups.iter().map(ToString::to_string).collect(),
-            ..Default::default()
-        };
-        let manifest = Manifest {
-            packs: vec![
-                pack(1, PackKind::Objects, "", &[]),
-                pack(2, PackKind::History, "base", &[]),
-                pack(3, PackKind::History, "base", &["group"]),
-                pack(4, PackKind::History, "", &[]),
-                pack(5, PackKind::Objects, "base", &[]),
-            ],
-            ..Default::default()
-        };
-        let live = live_packs(&manifest).ok().unwrap();
-        let first: Vec<u8> = live.iter().map(|id| id.as_bytes()[0]).collect();
-        assert_eq!(first, [1, 3, 4, 5]);
-    }
 }

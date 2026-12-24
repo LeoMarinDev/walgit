@@ -16,6 +16,7 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::{Instant, timeout};
 use walgit_git::content_rule::PathList;
+use walgit_git::live_packs::LivePack;
 use walgit_git::push_filter::{
     FilteredPack, PushScratch, PushSelection, ReceivedPack, in_live_packs,
 };
@@ -116,10 +117,29 @@ impl Store {
         self.cache.path().join(".push")
     }
 
+    /// Each pack that the serving copy has now.
+    fn packs(&self) -> Vec<LivePack> {
+        let names = pack_files(&self.repo).into_iter();
+        let ids = names.filter_map(|name| {
+            let id = name.strip_prefix("pack-")?.strip_suffix(".idx")?;
+            Some(oid(id))
+        });
+        ids.map(|id| live_pack(&self.repo, id)).collect()
+    }
+
     async fn scratch(&self) -> Arc<PushScratch> {
-        PushScratch::create(&self.parent(), Path::new("git"), &self.repo)
+        PushScratch::create(&self.parent(), Path::new("git"), &self.repo, self.packs())
             .await
             .unwrap()
+    }
+}
+
+fn live_pack(repo: &LocalRepo, checksum: ObjectId) -> LivePack {
+    let pack = repo.pack_path(&checksum);
+    LivePack {
+        checksum,
+        idx: pack.with_extension("idx"),
+        pack,
     }
 }
 
@@ -670,7 +690,7 @@ async fn no_attempt_stays_after_its_end() {
     // The request ends while `git` makes the filtered pack.
     let started = store.cache.path().join("started");
     let git = slow_git(store.cache.path(), &started);
-    let scratch = PushScratch::create(&store.parent(), &git, &store.repo)
+    let scratch = PushScratch::create(&store.parent(), &git, &store.repo, store.packs())
         .await
         .unwrap();
     let received = receive(&scratch, pack.clone()).await;
@@ -782,7 +802,7 @@ async fn receive_deletes_its_raw_copy_of_the_pack() {
     let received = receive(&scratch, src.pack_ids(std::slice::from_ref(&id))).await;
     assert_eq!(received.sent(), sorted(&[&id]));
     let attempt = attempts(&store.parent()).pop().unwrap();
-    assert_eq!(file_names(&attempt), ["received.git", "result.git"]);
+    assert_eq!(file_names(&attempt), ["live", "received.git", "result.git"]);
 }
 
 #[tokio::test]
@@ -835,8 +855,12 @@ async fn a_new_attempt_uses_the_new_refs_and_only_its_own_pack() {
 
     set_ref(&store.repo, "refs/heads/new", &base);
     assert!(!has_ref(&received.view));
-    scratch.reopen(&mut received).await.unwrap();
+    let refs = store.repo.refs_arc().unwrap();
+    let opened = scratch.reopen(&mut received, refs, store.packs());
+    opened.await.unwrap();
     assert!(has_ref(&received.view));
+    // A ref that comes later can name a commit that is in no live pack.
+    set_ref(&store.repo, "refs/heads/later", &base);
 
     // An equal list uses the files again, but with the new refs.
     let first_inode = inode(&first);
@@ -847,6 +871,8 @@ async fn a_new_attempt_uses_the_new_refs_and_only_its_own_pack() {
         .unwrap();
     assert_eq!(inode(&second), first_inode);
     assert!(has_ref(&second.view));
+    let refs = second.view.refs().unwrap().refs;
+    assert!(refs.iter().all(|r| r.name != "refs/heads/later"));
     assert!(second.view.has_object(&oid(&txt)) && second.view.has_object(&oid(&base)));
     assert!(!second.view.has_object(&oid(&png)));
 
@@ -863,6 +889,47 @@ async fn a_new_attempt_uses_the_new_refs_and_only_its_own_pack() {
         .unwrap();
     assert!(none.pack().is_none() && !none.view.has_object(&oid(&tip)));
     assert_eq!(pack_files(&store.repo), before);
+}
+
+#[tokio::test]
+async fn the_views_see_only_the_live_packs() {
+    let (src, base, store) = small_store().await;
+    let live = store.packs();
+    let (lost, loose) = (blob(&src, "from a lost push"), blob(&src, "loose"));
+    let pack = src.pack_ids(std::slice::from_ref(&lost));
+    let other = store.repo.ingest_pack(cursor(pack), OPTIONS).await;
+    let other = live_pack(&store.repo, other.unwrap().unwrap().checksum);
+    let (dir, file) = loose.split_at(2);
+    let source = src.dir.join(".git/objects").join(dir);
+    let target = store.repo.path().join("objects").join(dir);
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::copy(source.join(file), target.join(file)).unwrap();
+    for id in [&base, &lost, &loose] {
+        assert!(store.repo.has_object(&oid(id)), "{id}");
+    }
+
+    let txt = blob(&src, "new text");
+    let root = tree(&src, &[("100644 n.txt", &txt)]);
+    let tip = commit(&src, &root, &[&base]);
+    let ids = [&tip, &root, &txt].map(String::clone);
+    let scratch = PushScratch::create(&store.parent(), Path::new("git"), &store.repo, live)
+        .await
+        .unwrap();
+    let (mut received, selection, result) = filtered(&scratch, src.pack_ids(&ids), &tip).await;
+    let sees = |view: &LocalRepo| [&txt, &base, &lost, &loose].map(|id| view.has_object(&oid(id)));
+    assert_eq!(sees(&received.view), [true, true, false, false]);
+    assert_eq!(sees(&result.view), [true, true, false, false]);
+
+    // The next list replaces the first one.
+    let refs = store.repo.refs_arc().unwrap();
+    let opened = scratch.reopen(&mut received, refs, vec![other]);
+    opened.await.unwrap();
+    let result = scratch
+        .filter(&received, selection.keep, Some(result))
+        .await;
+    let result = result.unwrap();
+    assert_eq!(sees(&received.view), [true, false, true, false]);
+    assert_eq!(sees(&result.view), [true, false, true, false]);
 }
 
 #[tokio::test]

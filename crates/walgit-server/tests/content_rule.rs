@@ -3424,6 +3424,7 @@ async fn upstream_follow_refuses_a_repository_with_a_record() {
 // ---------------------------------------------------------------------------
 
 const WS: &str = "refs/heads/ws";
+const NEXT: &str = "refs/heads/next";
 
 /// `main` of `o/r` is at `c3`, and the list excludes images.
 async fn front_without_images(
@@ -4475,6 +4476,159 @@ async fn a_push_that_loses_against_its_own_commit_stores_no_second_pack() {
     assert!(events[1].contains(second), "{events:?}");
 }
 
+/// A push of `first` loses its ref on a host, so its pack stays there and no manifest
+/// names it. Then a push of `tip` leaves out `lost`, which only this pack has.
+async fn push_after_a_lost_push(src: &Source, name: &str, first: &str, tip: &str, lost: &str) {
+    let server = front_with(|_| {}).await;
+    drop(repo_without_images(&server, src, name).await);
+    let (state, link, base, _cache) = counted(&server).await;
+    let winner = commit_files(src, &src.c3, &[("b.txt", Some("winner\n"))]);
+    let body = |name: &str, tip: &str, omit: &[&str]| {
+        push_body(&[(name, "", tip)], &pack_without(src, tip, &src.c3, omit))
+    };
+    let (first_body, winner_body) = (body(WS, first, &[]), body(WS, &winner, &[]));
+
+    let gate = link.gate_next("put", keys::MANIFEST);
+    let other = async {
+        step("publish", gate.entered()).await;
+        let report = send_push(&server.base_url, name, winner_body).await;
+        assert!(report.contains(&format!("ok {WS}\n")), "{report}");
+        gate.release();
+    };
+    let (report, ()) = tokio::join!(send_push(&base, name, first_body), other);
+    assert!(report.contains(&format!("ng {WS} ")), "{report}");
+
+    let id = RepoId::new("o", name).unwrap();
+    let copy = step("open", state.registry.open(&id)).await.unwrap();
+    let sibling = server.start_sibling_with(|c| c.cache.mode = walgit_config::CacheMode::Disk);
+    let sibling = step("start sibling", sibling).await.unwrap();
+    assert!(has(&objects(&copy), lost));
+    let fresh = open(&sibling, name).await;
+    assert!(!has(&objects(&fresh), lost));
+
+    let report = send_push(&base, name, body(NEXT, tip, &[lost])).await;
+    let refused = format!("ng {NEXT} connectivity: ");
+    let line = report.lines().find(|line| line.contains(&refused));
+    assert!(line.is_some_and(|line| line.contains(lost)), "{report}");
+    let fresh = open(&sibling, name).await;
+    assert_eq!(ref_at(&fresh, NEXT), None);
+
+    let report = send_push(&base, name, body(NEXT, tip, &[])).await;
+    assert!(report.contains(&format!("ok {NEXT}\n")), "{report}");
+    let fresh = open(&sibling, name).await;
+    assert_eq!(ref_at(&fresh, NEXT).as_deref(), Some(tip));
+    assert!(has(&objects(&fresh), lost));
+    assert_eq!(audit(&sibling.state, &fresh, &[]).await.0.problems, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_does_not_take_a_commit_from_a_lost_push() {
+    let src = source();
+    let first = commit_files(&src, &src.c3, &[("b.txt", Some("first\n"))]);
+    let second = commit_files(&src, &first, &[("b.txt", Some("second\n"))]);
+    push_after_a_lost_push(&src, "lost-commit", &first, &second, &first).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_does_not_take_a_tree_from_a_lost_push() {
+    let src = source();
+    let first = commit_files(&src, &src.c3, &[("b.txt", Some("first\n"))]);
+    let tree = tree_of(&src, &first);
+    let next = commit_tree(&src, &tree, Some(&src.c3));
+    push_after_a_lost_push(&src, "lost-tree", &first, &next, &tree).await;
+}
+
+/// A commit on `c3` and the body of its push to `WS`.
+fn parent_push(src: &Source) -> (String, Vec<u8>) {
+    let parent = commit_files(src, &src.c3, &[("b.txt", Some("parent\n"))]);
+    let pack = pack_without(src, &parent, &src.c3, &[]);
+    let body = push_body(&[(WS, "", &parent)], &pack);
+    (parent, body)
+}
+
+/// Sends a child of `parent` to `NEXT`, without `parent` and only up to the middle of its
+/// pack. The server then has its links to the live packs.
+async fn half_child(
+    server: &Server,
+    handle: &RepoHandle,
+    src: &Source,
+    parent: &str,
+) -> (HalfPush, String) {
+    let attempts = server.state.cfg.cache.dir.join(".push");
+    let uploads = || {
+        let entries = std::fs::read_dir(&attempts).into_iter().flatten();
+        let mut paths = entries.flatten().map(|entry| entry.path());
+        paths.any(|path| path.join("raw.pack").exists())
+    };
+    let tip = commit_files(src, parent, &[("b.txt", Some("child\n"))]);
+    let pack = pack_without(src, &tip, parent, &[]);
+    let body = push_body(&[(NEXT, "", &tip)], &pack);
+    wait_until("the earlier uploads end", || !uploads()).await;
+    let half = HalfPush::send(server, handle, body, pack.len()).await;
+    wait_until("the upload starts", uploads).await;
+    (half, tip)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_sees_the_packs_that_arrive_during_its_upload() {
+    let src = source();
+    let server = front_with(|c| c.wal.prefetch_packs = false).await;
+    let sibling = server.start_sibling_with(|c| c.cache.mode = walgit_config::CacheMode::Disk);
+    let sibling = step("start sibling", sibling).await.unwrap();
+    for (name, other) in [("same-host", &server), ("other-host", &sibling)] {
+        let handle = repo_without_images(&server, &src, name).await;
+        let (parent, body) = parent_push(&src);
+        let (half, tip) = half_child(&server, &handle, &src, &parent).await;
+        let report = send_push(&other.base_url, name, body).await;
+        assert!(report.contains(&format!("ok {WS}\n")), "{name}: {report}");
+        if name == "other-host" {
+            // Another request brings the manifest without its new pack.
+            drop(step("sync refs", handle.sync_refs()).await.unwrap());
+            let manifest = handle.manifest();
+            let mut packs = manifest.packs.iter().map(|p| oid(&p.checksum));
+            assert!(packs.any(|id| !handle.local().pack_path(&id).exists()));
+        }
+
+        let report = half.end().await;
+        assert!(report.contains(&format!("ok {NEXT}\n")), "{name}: {report}");
+        let fresh = open(&sibling, name).await;
+        assert_eq!(ref_at(&fresh, NEXT).as_deref(), Some(&*tip), "{name}");
+        assert!(has(&objects(&fresh), &parent), "{name}");
+    }
+}
+
+/// The local copy has the refs of the publish and still the manifest from before it.
+async fn push_in_the_gap_of_a_publish() {
+    let src = source();
+    let server = front_with(|_| {}).await;
+    let handle = repo_without_images(&server, &src, "gap").await;
+    let (parent, body) = parent_push(&src);
+    let (half, tip) = half_child(&server, &handle, &src, &parent).await;
+    let before = handle.manifest().revision;
+    let push = async {
+        wait_until("the gap", || ref_at(&handle, WS).is_some()).await;
+        assert_eq!(handle.manifest().revision, before);
+        half.end().await
+    };
+    let (first, second) = tokio::join!(send_push(&server.base_url, "gap", body), push);
+    assert!(first.contains(&format!("ok {WS}\n")), "{first}");
+    assert!(second.contains(&format!("ok {NEXT}\n")), "{second}");
+    assert_eq!(ref_at(&handle, NEXT), Some(tip));
+}
+
+/// In its own process, because the gap applies to each publish of a process.
+#[test]
+fn a_push_during_a_publish_on_the_same_host_is_accepted() {
+    const GAP: &str = "WALGIT_TEST_PUBLISH_GAP_MS";
+    if std::env::var_os(GAP).is_some() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(push_in_the_gap_of_a_publish());
+        return;
+    }
+    let test = "a_push_during_a_publish_on_the_same_host_is_accepted";
+    run_in_own_process(test, GAP, "1500");
+}
+
 /// The other push makes the repository too large for the cache of the first host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_attempt_checks_the_host_again() {
@@ -5139,9 +5293,14 @@ fn a_drain_stops_the_walk_of_a_fetch() {
         stop_fetch(&src, &src.c3, &tip, "diff-tree", End::Drain);
         return;
     }
+    run_in_own_process("a_drain_stops_the_walk_of_a_fetch", CHILD, "1");
+}
+
+/// Runs one test of this file again, with this environment variable.
+fn run_in_own_process(test: &str, key: &str, value: &str) {
     let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "a_drain_stops_the_walk_of_a_fetch"])
-        .env(CHILD, "1")
+        .args(["--exact", test])
+        .env(key, value)
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&child.stdout);

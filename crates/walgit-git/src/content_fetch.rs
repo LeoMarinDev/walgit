@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::Instant;
 
+use crate::live_packs::{LivePack, link_live_packs};
 use crate::remote_access::{
     Limit, PrivateDir, RemoteAccess, RemoteCommand, RemoteError, base_command,
 };
@@ -22,12 +23,6 @@ use crate::{AbsentSet, GitError, IngestedPack, LocalRepo, ObjectId, RepoId};
 /// Name prefix of the directories of [`Scratch`], for
 /// [`clear_leftovers`](crate::remote_access::clear_leftovers).
 pub const FETCH_PREFIX: &str = "fetch-";
-
-/// A pack that the captured manifest names.
-pub struct LivePack {
-    pub pack: PathBuf,
-    pub idx: PathBuf,
-}
 
 /// Limits of one fetch. `stop` ends the work without a result.
 pub struct Watch<'a> {
@@ -160,36 +155,17 @@ impl Scratch {
         let scratch = Arc::clone(self);
         blocking(move || {
             let live = scratch.live_dir().join("pack");
-            std::fs::remove_dir_all(&live)?;
-            std::fs::create_dir(&live)?;
-            for LivePack { pack, idx } in &packs {
-                let target = link_into(&live, pack)?;
+            link_live_packs(&packs, &live)?;
+            for LivePack { checksum, .. } in &packs {
                 // Without this mark, `git` copies local objects that a received pack
                 // names into a second pack, and that pack has file contents.
-                std::fs::write(target.with_extension("promisor"), b"")?;
-                // Last, because `git` finds a pack by its index.
-                link_into(&live, idx)?;
+                std::fs::write(live.join(format!("pack-{checksum}.promisor")), b"")?;
             }
             drop(guard);
             Ok(())
         })
         .await
     }
-}
-
-/// A link in `dir` with the file name of `file`. For a symlink, this is a symlink to its
-/// target: the target can be relative, or on a file system that permits no hard link.
-fn link_into(dir: &Path, file: &Path) -> Result<PathBuf, GitError> {
-    let name = file
-        .file_name()
-        .ok_or_else(|| GitError::InvalidInput("a pack path without a file name".into()))?;
-    let target = dir.join(name);
-    if std::fs::symlink_metadata(file)?.is_symlink() {
-        std::os::unix::fs::symlink(std::fs::canonicalize(file)?, &target)?;
-    } else {
-        std::fs::hard_link(file, &target)?;
-    }
-    Ok(target)
 }
 
 async fn blocking<T: Send + 'static>(

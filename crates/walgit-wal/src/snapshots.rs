@@ -161,6 +161,20 @@ pub(crate) async fn checkpoint_snapshot(
 }
 
 impl RepoHandle {
+    /// All local refs and the manifest of the same state, without a request to the store.
+    /// A publish and a sync change the refs before the manifest, both under this lock.
+    pub async fn refs_and_manifest(
+        &self,
+    ) -> Result<(Arc<walgit_git::RefSnapshotData>, Arc<Manifest>), WalError> {
+        let _sync = self.sync_mutex.lock().await;
+        let manifest = self.manifest();
+        let local = self.local.clone();
+        let refs = tokio::task::spawn_blocking(move || local.refs_arc())
+            .await
+            .map_err(|e| WalError::Corrupt(e.to_string()))??;
+        Ok((refs, manifest))
+    }
+
     pub async fn fetch_view(&self) -> Result<FetchView, WalError> {
         let _sync = self.sync_mutex.lock().await;
         let manifest = self.manifest();
