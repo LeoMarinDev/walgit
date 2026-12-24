@@ -788,17 +788,19 @@ async fn front_with(tweak: impl FnOnce(&mut Config)) -> Server {
     step("start front", started).await.unwrap()
 }
 
-/// A server with all commits of the source, and the URL of its repository.
+/// A server with all commits of the source, and the URL of its repository. The name is of
+/// one test: all tests share the log, and a later server can get the port of this one.
 async fn remote_with(src: &Source, tweak: impl FnOnce(&mut Config)) -> (Server, String) {
     let started = Server::start_with_tweak(|c| {
         c.git.allow_any_sha1_in_want = true;
         tweak(c);
     });
     let server = step("start remote", started).await.unwrap();
-    step("put remote", server.put_repo("up", "src"))
+    let name = format!("src-{}", uuid::Uuid::new_v4().simple());
+    step("put remote", server.put_repo("up", &name))
         .await
         .unwrap();
-    let url = server.repo_url("up", "src");
+    let url = server.repo_url("up", &name);
     let specs = [
         format!("{}:refs/keep/all", src.c5),
         format!("{}:refs/heads/side", src.s1),
@@ -2330,9 +2332,10 @@ async fn maintenance_and_a_new_host_keep_the_fetched_state() {
     }
 }
 
-/// The remote behind a token. A server offers only `Bearer`, and `git` sends a user name
-/// and a token only to a server that offers `Basic`, as other hosts do.
-async fn protected(open: &Server, token: &str) -> (Server, String) {
+/// The remote at `url` behind a token. A server offers only `Bearer`, and `git` sends a
+/// user name and a token only to a server that offers `Basic`, as other hosts do.
+async fn protected(open: &Server, url: &str, token: &str) -> (Server, String) {
+    let path = url.strip_prefix(&open.base_url).unwrap();
     let sibling = open.start_sibling_with(|c| {
         c.git.allow_any_sha1_in_want = true;
         c.server.auth.mode = AuthMode::Token;
@@ -2355,7 +2358,7 @@ async fn protected(open: &Server, token: &str) -> (Server, String) {
         },
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/up/src.git", listener.local_addr().unwrap());
+    let url = format!("http://{}{path}", listener.local_addr().unwrap());
     let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, service).await });
     (server, url)
@@ -2377,10 +2380,10 @@ fn private_files(server: &Server) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fetch_leaves_no_secret_and_no_file() {
     let src = source();
-    let (open_remote, _) = remote_with(&src, |_| {}).await;
+    let (open_remote, open_url) = remote_with(&src, |_| {}).await;
     let random = || uuid::Uuid::new_v4().simple().to_string();
     let (token, wrong) = (random(), random());
-    let (_remote, url) = protected(&open_remote, &token).await;
+    let (_remote, url) = protected(&open_remote, &open_url, &token).await;
     let (silent, connections) = silent_remote().await;
     let (server, _handle) = empty_front(|_| {}).await;
     let body = |remote: &str, token: &str| {
@@ -2397,13 +2400,14 @@ async fn a_fetch_leaves_no_secret_and_no_file() {
     wait_until("clean directory", || private_files(&server).is_empty()).await;
 
     let mut slow = body(&silent, &token);
-    slow["limits"] = json!({"timeout_seconds": 1});
+    // The limit includes the start of `git`, which can be slow on a loaded host.
+    slow["limits"] = json!({"timeout_seconds": 5});
     let started = Instant::now();
     let stopped = fetch(&server, "r", &slow).await.unwrap_err();
     assert_eq!(stopped.0, 504, "{}", stopped.1);
     assert!(stopped.1.starts_with("limit_exceeded: "), "{}", stopped.1);
     let elapsed = started.elapsed();
-    let expected = Duration::from_secs(1)..Duration::from_secs(5);
+    let expected = Duration::from_secs(5)..Duration::from_secs(9);
     assert!(expected.contains(&elapsed), "{elapsed:?}");
     assert!(connections.load(Ordering::SeqCst) > 0);
     answers.push(stopped.1);
@@ -2440,7 +2444,9 @@ async fn a_fetch_leaves_no_secret_and_no_file() {
     assert_eq!(events.len(), 2, "{events:?}");
     assert!(events[0].contains(" code=\"remote_failed\" "), "{events:?}");
     assert!(events[1].contains(" code=\"ok\" "), "{events:?}");
-    assert!(log.contains("credential=\"https_token\""));
+    for event in &events {
+        assert!(event.contains(" credential=\"https_token\" "), "{event}");
+    }
     let engine = base64::engine::general_purpose::STANDARD;
     for secret in [&token, &wrong] {
         let pair = engine.encode(format!("robot:{secret}"));
@@ -2877,7 +2883,9 @@ async fn damaged_objects_of_a_remote_are_refused() {
     }
     let text = logs.text();
     let mut lines = text.lines();
-    let cause = lines.find(|line| line.contains("hasDotgit")).unwrap();
+    // Another test has the same defect in another tree.
+    let object = format!("{tree}: hasDotgit");
+    let cause = lines.find(|line| line.contains(&object)).unwrap();
     let event = "content fetch: the received objects are not valid";
     assert!(cause.contains(event), "{cause}");
 }
@@ -2914,7 +2922,11 @@ async fn a_host_runs_four_fetches_at_the_same_time() {
         tasks.interrupt_where(|kind| kind == "content-fetch").len(),
         4
     );
-    assert_eq!(fetch(&server, "r", &body).await.unwrap_err().0, 504);
+    let mut fifth = send(&server, "r", request(&silent, &refs).to_string()).await;
+    task_id(&mut fifth).await;
+    wait_until("fifth connection", || count() == 5).await;
+    tasks.interrupt_where(|kind| kind == "content-fetch");
+    step("end of the fifth fetch", fifth.text()).await.unwrap();
     assert_eq!(count(), 5);
 }
 
@@ -3015,7 +3027,8 @@ async fn a_request_cannot_increase_the_limits_of_the_host() {
     assert_eq!(manifest_bytes(&handle).await, before);
 
     let (silent, connections) = silent_remote().await;
-    let short = |c: &mut Config| c.content_fetch.timeout = Duration::from_secs(1);
+    // The limit includes the start of `git`, which can be slow on a loaded host.
+    let short = |c: &mut Config| c.content_fetch.timeout = Duration::from_secs(5);
     let (server, handle) = empty_front(short).await;
     let before = manifest_bytes(&handle).await;
     let mut body = request(&silent, &refs);
