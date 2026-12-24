@@ -47,8 +47,12 @@ const FULL: CompactRequest = CompactRequest {
 };
 
 /// Every await is bounded so a hang names the step instead of stalling CI.
-async fn step<T>(name: &str, work: impl Future<Output = T>) -> T {
-    let limited = tokio::time::timeout(Duration::from_secs(30), work).await;
+fn step<T>(name: &str, work: impl Future<Output = T>) -> impl Future<Output = T> {
+    step_within(Duration::from_secs(30), name, work)
+}
+
+async fn step_within<T>(limit: Duration, name: &str, work: impl Future<Output = T>) -> T {
+    let limited = tokio::time::timeout(limit, work).await;
     assert!(limited.is_ok(), "step timed out: {name}");
     limited.unwrap()
 }
@@ -859,7 +863,10 @@ async fn fetch_at(base: &str, name: &str, body: &Value) -> Result<Value, (u64, S
 
 async fn outcome(answer: reqwest::Response) -> Result<Value, (u64, String)> {
     let status = answer.status();
-    let text = step("read fetch", answer.text()).await.unwrap();
+    // A fetch can make ten attempts with pauses. On a busy host they need about 30 s.
+    let limit = Duration::from_mins(2);
+    let text = step_within(limit, "read fetch", answer.text()).await;
+    let text = text.unwrap();
     if !status.is_success() {
         return Err((status.as_u16().into(), text));
     }
@@ -5158,21 +5165,19 @@ impl Walks {
         }
     }
 
-    /// No process and no blocking thread is active 1 s after `end`. The drop of a runtime
-    /// waits for its blocking threads.
+    /// No process and no blocking thread is active 3 s after `end`. The drop of a runtime
+    /// waits for its blocking threads. On a busy host, both need up to 1.2 s.
     fn check_end(&self, runtime: tokio::runtime::Runtime, end: Instant) {
-        while !self.running().is_empty() && end.elapsed() < Duration::from_secs(1) {
+        let limit = Duration::from_secs(3);
+        while !self.running().is_empty() && end.elapsed() < limit {
             std::thread::sleep(Duration::from_millis(10));
         }
         let left = self.running();
         self.stop();
         assert_eq!(left, []);
         drop(runtime);
-        assert!(
-            end.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            end.elapsed()
-        );
+        let time = end.elapsed();
+        assert!(time < limit, "{time:?}");
     }
 }
 
@@ -5206,7 +5211,12 @@ fn stop_fetch(src: &Source, from: &str, tip: &str, command: &str, end: End) {
         let task = begin_fetch(&handle);
         let reporter = task.reporter();
         let mut req = direct_request(&url, &ssh, fetch_ref(MAIN, tip, "", from));
-        req.timeout = Duration::from_secs(4);
+        // On a busy host, a walk starts up to 8 s after its fetch. Only `End::Limit` waits
+        // for the limit.
+        req.timeout = Duration::from_secs(match end {
+            End::Limit => 15,
+            End::Drop | End::Drain => 60,
+        });
         let mut fetch = Box::pin(content_fetch::run(&server.state, &handle, req, &reporter));
         let early = tokio::select! {
             result = &mut fetch => Some(result.map_err(|e| (e.code, e.status, e.text))),
@@ -5259,7 +5269,7 @@ fn a_fetch_stops_its_walk_at_the_time_limit() {
         .map(|n| format!("100644 blob {}\tn{n}\n", src.a1))
         .collect();
     let last = git(src.dir.path(), &["mktree"], &blobs.concat());
-    let tip = commit_tree(&src, &repeated(&src, 7, &last), None);
+    let tip = commit_tree(&src, &repeated(&src, 8, &last), None);
     stop_fetch(&src, &tip, &tip, "ls-tree", End::Limit);
 }
 
@@ -5267,7 +5277,7 @@ fn a_fetch_stops_its_walk_at_the_time_limit() {
 #[test]
 fn a_fetch_stops_a_walk_without_output_at_the_time_limit() {
     let src = source();
-    let tip = commit_tree(&src, &repeated(&src, 9, &empty_tree(&src)), None);
+    let tip = commit_tree(&src, &repeated(&src, 10, &empty_tree(&src)), None);
     stop_fetch(&src, &tip, &tip, "ls-tree", End::Limit);
     let tree = repeated(&src, 8, &empty_tree(&src));
     let tip = commit_tree(&src, &tree, Some(&src.c3));

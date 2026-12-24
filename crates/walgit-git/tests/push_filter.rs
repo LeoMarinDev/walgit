@@ -856,11 +856,11 @@ async fn a_new_attempt_uses_the_new_refs_and_only_its_own_pack() {
     set_ref(&store.repo, "refs/heads/new", &base);
     assert!(!has_ref(&received.view));
     let refs = store.repo.refs_arc().unwrap();
+    // A ref that comes later can name a commit that is in no live pack.
+    set_ref(&store.repo, "refs/heads/later", &base);
     let opened = scratch.reopen(&mut received, refs, store.packs());
     opened.await.unwrap();
     assert!(has_ref(&received.view));
-    // A ref that comes later can name a commit that is in no live pack.
-    set_ref(&store.repo, "refs/heads/later", &base);
 
     // An equal list uses the files again, but with the new refs.
     let first_inode = inode(&first);
