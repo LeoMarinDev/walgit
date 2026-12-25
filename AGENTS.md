@@ -138,7 +138,7 @@ machines whose "disk" is 20 GiB of tmpfs, next to a long tail of small repositor
 | `checkpoints/<seq>/checkpoint.pb`, `refs.pb` | Folded state at `seq`: live pack set + full `RefSnapshot`. Cold start = snapshot + tail, never full replay. |
 | `leases/<name>.pb` | CAS lease with TTL heartbeat: `compact`. The only cross-instance mutex. |
 | `cache/api/v1/<sha1>.json` | Shared render cache of immutable web API answers. |
-| `policy.json` | Per-repo push policy (rule language, not on the WAL). `docs/POLICY.md`. Missing = allow-all. |
+| `policy.json` | Per-repo push policy (rule language, not on the WAL). `docs/POLICY.md`. Missing = allow-all, except for a host `[policy] baseline`, which applies to every repository as well. |
 | `fsck.pb` | Last connectivity audit (`FsckReport`), written by the maintainer's `fsck` unit, consumed by `repair` (`docs/INTEGRITY.md`). Excludes permitted absent blobs (D50). |
 | `absent/<sha256>.pb` | Immutable list of the blobs that the repository permits to be absent, with the content ranges and the path list (D50). The manifest names the current one. |
 | `events/cursor.json` | Durable acknowledged WAL sequence of the events bridge; advanced only after the webhook acknowledged (D32). |
@@ -314,7 +314,8 @@ Unrelated constraints remain in force. The current design target and migration g
   tasks, policy, settings) so the repository prefix determines placement. The browser lane is
   `/{o}/{r}/api-browser/…`; `/api/v1` is non-repository discovery, identity and owner listing. No aliases.
 - **D16** Push authorization is a per-repo **rule language** at `repos/<o>/<r>/policy.json` (`docs/POLICY.md`).
-  Envelope `version` + `groups` + `rules`; `protect` = AND. Empty/missing = anyone with write may move any ref.
+  Envelope `version` + `groups` + `rules`; `protect` = AND. Empty/missing = anyone with write may move any ref
+  (unless the host has a baseline: *host baseline push policy*, below).
 - **D17 (historical; superseded by D42)** `bundles.require` refuses only **unbounded** zero-have fetches (no `deepen*`, no `filter`): that is a
   full clone and belongs to bundle-uri. Bounded zero-have fetches (CI's `--depth`/`--filter`) go to upload-pack.
   git never retries a failed bundle download and then falls back to a zero-have fetch; a principal that fetched
@@ -576,6 +577,20 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   attempt verifies only the index of a pack that is new or has a changed descriptor since the attempt before. The
   conservation rule of D49 stays, and each attempt still checks every current tip against its resulting live
   inventory. A tip that an earlier attempt found in a pack counts only while the result has this pack.
+
+- **D58 — host baseline push policy (2026-09-30).** `[policy] baseline =
+  "<path>"` names one more document in the D16 language, read at startup with the `policy.json` parser and
+  validator (unreadable or invalid = no start, `walgit config check` fails) and held in memory (0 store
+  requests). **Both apply:** a push is judged against the baseline, then the repository's own `policy.json`,
+  and must pass both — the `protect` AND carried across documents, so order only picks the named rule
+  (`rejected by baseline rule '<name>'` first). Each document resolves `group:` against its own roster. Not
+  "own replaces baseline": the language has no admitting effect, so AND lets a repository add restrictions and
+  never lift one, and no per-repo write (nor `PUT` of an empty document) can drop the host's protection;
+  exceptions are the operator's. Host-only like auth: not a settings section, same file on every host that
+  runs receive-pack. `GET …/policy` stays the repository's document; `GET …/policy/effective` lists the layers;
+  dry-run judges after the baseline. The overlapping-bypass check stays per document (`docs/POLICY.md`).
+  The filtered push (D50) and the content fetch (D52) are judged in the same way; follow (D33) and the
+  import are not.
 
 ## 5. Working rules
 

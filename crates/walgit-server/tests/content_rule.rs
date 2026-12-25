@@ -3001,12 +3001,15 @@ async fn put_rule(server: &Server, matches: Value, protect: Value) {
     put_rule_in(server, "r", matches, protect).await;
 }
 
-async fn put_rule_in(server: &Server, name: &str, matches: Value, protect: Value) {
+fn one_rule(matches: &Value, protect: &Value) -> String {
     let rule = json!({"name": "lock", "match": matches, "effect": {"protect": protect}});
-    let policy = json!({"version": 1, "rules": [rule]});
+    json!({"version": 1, "rules": [rule]}).to_string()
+}
+
+async fn put_rule_in(server: &Server, name: &str, matches: Value, protect: Value) {
     let put = reqwest::Client::new()
         .put(format!("{}/o/{name}/policy", server.base_url))
-        .body(policy.to_string())
+        .body(one_rule(&matches, &protect))
         .send();
     assert_eq!(step("put policy", put).await.unwrap().status(), 204);
 }
@@ -3047,6 +3050,22 @@ async fn the_ref_policy_applies_to_a_fetch() {
 
 /// A second server on the same store. The token of each caller is `<name>-token`.
 async fn with_callers(server: &Server, names: &[&str]) -> Server {
+    with_callers_and(server, names, |_| {}).await
+}
+
+/// `with_callers` on a host with one rule as `[policy] baseline`.
+async fn with_baseline(server: &Server, names: &[&str], matches: Value, protect: Value) -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("policy-baseline.json");
+    std::fs::write(&file, one_rule(&matches, &protect)).unwrap();
+    with_callers_and(server, names, |c| c.policy.baseline = Some(file)).await
+}
+
+async fn with_callers_and(
+    server: &Server,
+    names: &[&str],
+    tweak: impl FnOnce(&mut Config),
+) -> Server {
     let tokens = names.iter().map(|name| StaticToken {
         principal: (*name).into(),
         token: format!("{name}-token"),
@@ -3059,6 +3078,7 @@ async fn with_callers(server: &Server, names: &[&str]) -> Server {
         c.server.auth.mode = AuthMode::Token;
         c.server.auth.tokens = tokens.collect();
         c.content_fetch.private_hosts = vec!["127.0.0.1".into()];
+        tweak(c);
     });
     step("start sibling", sibling).await.unwrap()
 }
@@ -3069,6 +3089,25 @@ async fn fetch_as(server: &Server, caller: &str, body: &Value) -> Result<Value, 
         .bearer_auth(format!("{caller}-token"))
         .body(body.to_string());
     outcome(step("send with token", call.send()).await.unwrap()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_baseline_applies_to_a_fetch() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let writer = json!({"refs": ["refs/heads/**"], "principals": ["writer"]});
+    let protect = json!({"restricts": ["create"]});
+    let callers = with_baseline(&server, &["writer", "robot"], writer, protect).await;
+    let body = request(&url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+    let before = manifest_bytes(&handle).await;
+
+    let answer = fetch_as(&callers, "writer", &body).await;
+    let refused = (403, format!("policy_refused: {MAIN}"));
+    assert_eq!(answer.unwrap_err(), refused);
+    assert_eq!(manifest_bytes(&handle).await, before);
+    let answer = fetch_as(&callers, "robot", &body).await.unwrap();
+    assert_eq!(answer["refs"][0]["result"], "updated");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5393,6 +5432,32 @@ async fn the_log_and_the_event_describe_a_filtered_push() {
         pack.len(),
     );
     assert_eq!(event, expected);
+}
+
+/// The force check runs too when only the baseline has a rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_baseline_applies_to_a_filtered_push() {
+    let src = source();
+    let (server, handle) = front_without_images(&src, |_| {}).await;
+    let all = json!({"refs": ["refs/heads/**"]});
+    let protect = json!({"restricts": ["force-push"]});
+    let callers = with_baseline(&server, &["writer"], all, protect).await;
+    let send = async |old: &str, new: &str, base: &str| {
+        let body = push_body(&[(MAIN, old, new)], &pack_without(&src, new, base, &[]));
+        let request = push_request(&callers.base_url, "r", body);
+        push_report(request.bearer_auth("writer-token")).await
+    };
+
+    let next = commit_files(&src, &src.c3, &[("b.txt", Some("next\n"))]);
+    let report = send(&src.c3, &next, &src.c3).await;
+    assert!(report.contains(&format!("ok {MAIN}\n")), "{report}");
+    let files = [("a.txt", Some("a3\n")), ("b.txt", Some("rewrite\n"))];
+    let rewrite = commit_files(&src, &src.c2, &files);
+    let report = send(&next, &rewrite, &src.c2).await;
+    let refused = format!("ng {MAIN} rejected by baseline rule 'lock'\n");
+    assert!(report.contains(&refused), "{report}");
+    drop(step("sync", handle.sync()).await.unwrap());
+    assert_eq!(ref_at(&handle, MAIN).as_ref(), Some(&next));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

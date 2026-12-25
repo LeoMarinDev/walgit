@@ -314,8 +314,9 @@ impl<'a> Push<'a> {
         let policy = policy::load(&self.st.store, self.handle.id())
             .await
             .map_err(|e| ApiError::Internal(format!("load policy: {e}")))?;
+        let baseline = self.st.policy_baseline.as_ref();
         let mut forces = HashSet::new();
-        if policy.has_protect() {
+        if policy::needs_force_check(baseline, &policy) {
             for u in &self.txn.updates {
                 if policy::classify(&u.old_oid, &u.new_oid) == RefOp::Update
                     && !matches!(view.is_ancestor(&u.old_oid, &u.new_oid).await, Ok(true))
@@ -326,6 +327,7 @@ impl<'a> Push<'a> {
         }
         let is_force = |u: &walgit_proto::v1::RefUpdate| forces.contains(u.name.as_str());
         Ok(policy::evaluate(
+            baseline,
             &policy,
             &self.principal.name,
             self.txn,

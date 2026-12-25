@@ -60,7 +60,10 @@ pub fn router(state: Arc<AppState>) -> Router {
                 &format!("{base}/policy"),
                 get(repo_admin).put(repo_admin).delete(repo_admin),
             )
-            .route(&format!("{base}/policy/{{sub}}"), post(repo_admin_sub))
+            .route(
+                &format!("{base}/policy/{{sub}}"),
+                get(repo_admin_sub).post(repo_admin_sub),
+            )
             .route(
                 &format!("{base}/content-fetch"),
                 post(crate::content_fetch::content_fetch),
@@ -252,6 +255,7 @@ async fn discovery(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "POST /{owner}/{repo}/api/ops/{op}",
             "POST /{owner}/{repo}/api/content-fetch",
             "GET|PUT|DELETE /{owner}/{repo}/api/policy",
+            "GET  /{owner}/{repo}/api/policy/effective",
             "POST /{owner}/{repo}/api/policy/validate | dry-run?last=N",
             "GET|PUT|DELETE /{owner}/{repo}/api/settings",
             "GET  /{owner}/{repo}/api/settings/effective | history | describe",
@@ -376,7 +380,8 @@ async fn repo_summary(
     .await
 }
 
-/// `GET|POST /{o}/{r}/api[-browser]/settings/{sub}` (effective | history | validate) and `POST …/policy/{sub}`.
+/// `GET|POST /{o}/{r}/api[-browser]/settings/{sub}` (effective | history | validate) and
+/// `GET|POST …/policy/{sub}` (effective | validate | dry-run).
 async fn repo_admin_sub(
     State(st): State<Arc<AppState>>,
     Path((owner, name, _sub)): Path<(String, String, String)>,

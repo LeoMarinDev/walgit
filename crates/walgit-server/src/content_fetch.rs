@@ -1051,7 +1051,8 @@ impl Fetch<'_> {
         let rewritten: HashSet<_> = rewritten.map(|(r, _)| r.name.as_str()).collect();
         let force =
             |u: &RefUpdate| u.name.starts_with(STAGING) || rewritten.contains(u.name.as_str());
-        let result = crate::policy::evaluate(&policy, &self.req.principal, txn, force);
+        let baseline = self.st.policy_baseline.as_ref();
+        let result = crate::policy::evaluate(baseline, &policy, &self.req.principal, txn, force);
         let denied = result.per_ref.iter().filter(|(_, r)| r.is_err());
         let denied: Vec<_> = denied.map(|(name, _)| name.as_str()).collect();
         if denied.is_empty() {
