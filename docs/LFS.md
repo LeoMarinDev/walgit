@@ -41,8 +41,11 @@ One upstream batch per request (only the oids we lack), `BATCH_TIMEOUT` 10 s; an
 and treated as "absent" (today's behaviour), never a 5xx on the batch. Telemetry: spans `lfs.upstream.batch`
 {upstream, asked, found} and `lfs.upstream.open` {oid, size}; counter `walgit_lfs_upstream_total{op=batch|
 download|persist, result=ok|error|incomplete}`; a `lfs read-through: persisted from upstream` line per object.
+The upstream can sign its links, and its configured address can have a password: the error texts and the spans of
+the read-through show neither. The error texts of the configuration check still print the address.
 Tests: `crates/walgit-server/tests/lfs_upstream.rs` (mock upstream: upload → no actions; download → streamed +
-persisted + local afterwards; upstream 404 → 404/upload action; per-repo setting flips it on).
+persisted + local afterwards; upstream 404 → 404/upload action; per-repo setting flips it on; a failed upstream
+shows no signed link and no password).
 
 Going forward there is **no sync job**: pushes through walgit upload straight into our store; the upstream
 serves only history, and every object it serves once becomes ours.

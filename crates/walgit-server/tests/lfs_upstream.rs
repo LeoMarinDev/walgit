@@ -9,6 +9,7 @@
 //! - batch `download`: our own href; `GET objects/<oid>` streams the bytes from
 //!   the upstream and persists them into the store (second GET served locally).
 //! - upstream lacks it: 404 on download, upload action on upload.
+//! - upstream fails: no answer and no log line has a signed link or a password.
 
 mod harness;
 
@@ -27,6 +28,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use walgit_proto::keys;
 use walgit_store::ObjectStoreExt;
+
+const SIGNATURE: &str = "signature-of-the-link";
 
 struct Mock {
     oid: String,
@@ -76,6 +79,11 @@ async fn mock_media(
     (StatusCode::OK, m.body.clone())
 }
 
+/// The answer to the batch request is always a redirect to a signed link of the same route.
+async fn mock_moved() -> axum::response::Redirect {
+    axum::response::Redirect::temporary(&format!("batch?X-Amz-Signature={SIGNATURE}"))
+}
+
 async fn start_mock(body: Vec<u8>) -> Result<(Arc<Mock>, String)> {
     let oid = hex::encode(Sha256::digest(&body));
     let mock = Arc::new(Mock {
@@ -87,6 +95,7 @@ async fn start_mock(body: Vec<u8>) -> Result<(Arc<Mock>, String)> {
     });
     let app = Router::new()
         .route("/lfs/objects/batch", post(mock_batch))
+        .route("/moved/objects/batch", post(mock_moved))
         .route("/media/{oid}", get(mock_media))
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -237,7 +246,8 @@ async fn upstream_objects_are_present_for_upload_and_streamed_then_persisted_for
 async fn upstream_is_a_per_repo_setting() -> Result<()> {
     let body = b"lfs via settings".to_vec();
     let (mock, mock_base) = start_mock(body.clone()).await?;
-    let server = Server::start().await?;
+    // `Server::start` sets the subscriber of the program, which another test here needs.
+    let server = Server::start_with_tweak(|_| {}).await?;
     server.put_repo("o", "r").await?;
     let client = reqwest::Client::new();
     let batch_url = format!("{}/o/r.git/info/lfs/objects/batch", server.base_url);
@@ -273,5 +283,54 @@ async fn upstream_is_a_per_repo_setting() -> Result<()> {
         .await?;
     assert!(r["objects"][0].get("actions").is_none(), "{r}");
     assert_eq!(mock.batches.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// An upstream can sign the link of an object, and the configured address can have a password.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_upstream_shows_no_signed_link_and_no_password() -> Result<()> {
+    const PASSWORD: &str = "password-of-the-upstream";
+    // The server logs on other threads, so the subscriber is for the full program.
+    let logs = tempfile::NamedTempFile::new()?;
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(Mutex::new(logs.reopen()?))
+        .init();
+    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let refused = free.local_addr()?;
+    drop(free);
+
+    let (mock, mock_base) = start_mock(b"signed".to_vec()).await?;
+    // The mock appends the path of the object to this text.
+    *mock.base.lock().unwrap() = format!("http://{refused}/?X-Amz-Signature={SIGNATURE}&object=");
+    let mut shown = Vec::new();
+    for (upstream, status) in [
+        (format!("{mock_base}/lfs"), StatusCode::SERVICE_UNAVAILABLE),
+        (format!("{mock_base}/moved"), StatusCode::NOT_FOUND),
+        (
+            format!("https://robot:{PASSWORD}@{refused}/lfs"),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let server = Server::start_with_tweak(move |c| c.upstream.lfs = Some(upstream)).await?;
+        server.put_repo("o", "r").await?;
+        let object = format!(
+            "{}/o/r.git/info/lfs/objects/{}?size={}",
+            server.base_url,
+            mock.oid,
+            mock.body.len()
+        );
+        let answer = reqwest::get(&object).await?;
+        assert_eq!(answer.status(), status);
+        shown.push(answer.text().await?);
+    }
+    assert_eq!(mock.batches.load(Ordering::SeqCst), 1);
+
+    let log = std::fs::read_to_string(logs.path())?;
+    assert!(log.contains("lfs upstream batch failed"), "{log}");
+    shown.extend(log.lines().map(ToOwned::to_owned));
+    shown.retain(|text| text.contains(SIGNATURE) || text.contains(PASSWORD));
+    assert!(shown.is_empty(), "{shown:#?}");
     Ok(())
 }

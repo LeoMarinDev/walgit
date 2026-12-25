@@ -91,7 +91,7 @@ impl Upstream {
     /// Ask the upstream which of `objects` it can serve (`operation=download`).
     /// Returns only the objects it has; any failure is logged and yields an
     /// empty map (the caller then behaves as if there were no upstream).
-    #[tracing::instrument(name = "lfs.upstream.batch", skip_all, fields(upstream = %upstream, asked = objects.len(), found = tracing::field::Empty))]
+    #[tracing::instrument(name = "lfs.upstream.batch", skip_all, fields(upstream = %without_credential(upstream), asked = objects.len(), found = tracing::field::Empty))]
     pub async fn batch(
         &self,
         upstream: &str,
@@ -146,10 +146,11 @@ impl Upstream {
                 base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
             req = req.header("Authorization", format!("Basic {basic}"));
         }
-        let resp = req.send().await?;
+        // After a redirect the error can name a signed link. The span has the address.
+        let resp = req.send().await.map_err(reqwest::Error::without_url)?;
         let status = resp.status();
         anyhow::ensure!(status.is_success(), "upstream batch: HTTP {status}");
-        let parsed: BatchResp = resp.json().await?;
+        let parsed: BatchResp = resp.json().await.map_err(reqwest::Error::without_url)?;
         let asked: HashMap<&str, u64> = objects.iter().map(|(o, s)| (o.as_str(), *s)).collect();
         let mut out = HashMap::new();
         for o in parsed.objects {
@@ -197,7 +198,8 @@ impl Upstream {
             }
             Err(e) => {
                 metrics::counter!("walgit_lfs_upstream_total", "op" => "download", "result" => "error").increment(1);
-                return Err(e.into());
+                // The upstream can sign the link, and the caller puts this text into its answer.
+                return Err(e.without_url().into());
             }
         };
         let len = resp.content_length().unwrap_or(obj.size);
@@ -219,4 +221,15 @@ impl Upstream {
         anyhow::ensure!(!v.is_empty(), "upstream.token_env {env_name:?} is empty");
         Ok(v)
     }
+}
+
+/// The configured address for a log line. It can contain a user name and a password.
+fn without_credential(upstream: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(upstream) else {
+        return "not a URL".into();
+    };
+    // Both calls fail only for a URL without a host, which has no credential.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.into()
 }
