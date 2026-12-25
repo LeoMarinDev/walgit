@@ -75,6 +75,9 @@ pub struct FaultPlan {
     pub p_stale_304: f64,
     /// Body streams (get) end early with `Retryable` after some bytes.
     pub p_truncate: f64,
+    /// `get` reports the size 0, as S3 and GCS do for an answer without a `Content-Length`.
+    /// Honours `only_keys`.
+    pub no_length: bool,
     /// The op's future never completes.
     pub p_hang: f64,
     /// Every op hangs forever (hard partition). Pending ops keep hanging.
@@ -508,11 +511,20 @@ impl ObjectStore for FaultStore {
 
     async fn get(&self, key: &str, opts: GetOptions) -> Result<GetResult> {
         let conditional = opts.if_none_match.is_some();
-        let late = {
+        let (late, no_length) = {
             let plan = self.plan();
-            plan.delay_after.filter(|_| Self::in_scope(&plan, key))
+            let in_scope = Self::in_scope(&plan, key);
+            (
+                plan.delay_after.filter(|_| in_scope),
+                plan.no_length && in_scope,
+            )
         };
-        let r = self.get_inner(key, opts, conditional).await;
+        let mut r = self.get_inner(key, opts, conditional).await;
+        if let Ok(GetResult::Object { meta, .. }) = &mut r
+            && no_length
+        {
+            meta.size = 0;
+        }
         self.land_in_flight(key).await;
         if let Some(d) = late {
             self.log(format!(

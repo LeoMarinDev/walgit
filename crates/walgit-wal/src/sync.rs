@@ -959,28 +959,14 @@ pub(crate) async fn replay_log(
     // — per segment that was k × 500 ms on a 500 k-ref repo (2026-08-21,
     // test/refs500k: 2 tail entries = 1 s of every cold refs sync). One
     // rewrite per sync, and the tail's GETs overlap instead of serializing.
-    let keys: Vec<String> = segments.iter().map(|s| s.key.clone()).collect();
-    let mut fetched: Vec<Option<bytes::Bytes>> = Vec::with_capacity(keys.len());
-    for chunk in keys.chunks(16) {
+    let mut fetched: Vec<Option<bytes::Bytes>> = Vec::with_capacity(segments.len());
+    for chunk in segments.chunks(16) {
         let futs: Vec<_> = chunk
             .iter()
-            .map(|key| {
+            .map(|seg| {
                 let store = store.clone();
-                let key = key.clone();
-                async move {
-                    let res = store.get(&key, GetOptions::default()).await?;
-                    Ok::<Option<bytes::Bytes>, WalError>(match res {
-                        GetResult::Object { meta, body } => Some(
-                            walgit_store::util::collect(
-                                body,
-                                usize::try_from(meta.size)
-                                    .map_err(|e| WalError::Corrupt(e.to_string()))?,
-                            )
-                            .await?,
-                        ),
-                        GetResult::NotModified { .. } => None,
-                    })
-                }
+                let seg = (*seg).clone();
+                async move { crate::log_reader::segment_bytes(&store, &seg).await }
             })
             .collect();
         for r in futures::future::join_all(futs).await {

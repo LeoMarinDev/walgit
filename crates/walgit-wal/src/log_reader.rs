@@ -25,6 +25,41 @@ pub(crate) async fn read_log_impl(
     read_log_manifest(handle, &manifest, from_seq, to_seq).await
 }
 
+/// The bytes of a listed segment. `None`: the store answered that nothing changed.
+///
+/// The object must have the size the manifest committed: exactly `size` once sealed, at
+/// least `size` while appendable. Any other size is another writer's object at a key the
+/// committed one no longer holds, and replaying it would fold an uncommitted entry. An
+/// object of the same size passes, because the manifest has no digest of a segment.
+///
+/// The bytes that arrived decide, not `meta.size`: it is 0 for an answer without a length.
+pub(crate) async fn segment_bytes(
+    store: &walgit_store::Prefixed,
+    seg: &walgit_proto::v1::LogSegmentRef,
+) -> Result<Option<bytes::Bytes>, WalError> {
+    let GetResult::Object { meta, body } = store.get(&seg.key, GetOptions::default()).await? else {
+        return Ok(None);
+    };
+    let size_hint = usize::try_from(meta.size).map_err(|e| WalError::Corrupt(e.to_string()))?;
+    let bytes = walgit_store::util::collect(body, size_hint).await?;
+    let actual = bytes.len() as u64;
+    let ok = if seg.sealed {
+        actual == seg.size
+    } else {
+        actual >= seg.size
+    };
+    if ok {
+        Ok(Some(bytes))
+    } else {
+        Err(WalError::Corrupt(format!(
+            "log segment {} is {actual} bytes but the manifest committed {}{}",
+            seg.key,
+            if seg.sealed { "" } else { "at least " },
+            seg.size
+        )))
+    }
+}
+
 pub(crate) async fn read_log_manifest(
     handle: &RepoHandle,
     manifest: &walgit_proto::v1::Manifest,
@@ -47,16 +82,8 @@ pub(crate) async fn read_log_manifest(
 
     let mut entries = Vec::new();
     for seg in &segments {
-        let res = handle.store.get(&seg.key, GetOptions::default()).await?;
-        let bytes = match res {
-            GetResult::Object { meta, body } => {
-                walgit_store::util::collect(
-                    body,
-                    usize::try_from(meta.size).map_err(|e| WalError::Corrupt(e.to_string()))?,
-                )
-                .await?
-            }
-            GetResult::NotModified { .. } => continue,
+        let Some(bytes) = segment_bytes(&handle.store, seg).await? else {
+            continue;
         };
 
         let (seg_entries, _) = walgit_proto::frame::decode_entries(&bytes)
