@@ -153,11 +153,13 @@ async fn a_tip_without_its_own_bitmap_keeps_the_index() {
 async fn only_a_stale_index_lock_is_removed() {
     let root = tempfile::tempdir().unwrap();
     let (repo, [_, last], packs) = one_pack(root.path(), 2).await;
+    let commit = last.parse().unwrap();
+    repo.write_verified_midx(&packs, commit, ()).await.unwrap();
     let lock = repo.path().join("objects/pack/multi-pack-index.lock");
     let file = std::fs::File::create(&lock).unwrap();
-    let commit = last.parse().unwrap();
     assert!(repo.write_verified_midx(&packs, commit, ()).await.is_err());
     assert!(lock.exists(), "a live writer keeps its lock");
+    walgit_git::midx::verify_files(&repo).expect("the files of the earlier write stay");
     let old = std::time::SystemTime::now() - std::time::Duration::from_hours(2);
     file.set_modified(old).unwrap();
     repo.write_verified_midx(&packs, commit, ()).await.unwrap();
@@ -183,56 +185,92 @@ async fn only_a_stale_index_lock_is_removed_for_a_history_pack() {
     assert!(repo.path().join("objects/pack/multi-pack-index").is_file());
 }
 
-/// A `git` first in `PATH` that fails `rev-list --test-bitmap` with the text of the file
-/// `answer`. Like Git, it gives a translated text in another locale.
+/// A `git` first in `PATH`. A file beside it selects each fault:
+/// - `answer`: `rev-list --test-bitmap` fails with this text. Like Git, it gives a translated
+///   text in another locale.
+/// - `damage-bitmap`: a good write of the index is followed by damage to the bitmap.
+/// - `refuse-index`: `multi-pack-index verify` fails.
 #[cfg(unix)]
-const BITMAP_ANSWER: &str = r#"#!/bin/sh
+const GIT_WITH_FAULTS: &str = r#"#!/bin/sh
 tools="${PATH%%:*}"
 PATH="${PATH#*:}"
-case " $* " in *" --test-bitmap "*)
+case " $* " in
+*" --test-bitmap "*)
+  [ -e "$tools/answer" ] || exec git "$@"
   [ "$LC_ALL" = C ] || { echo "fatal: aucun bitmap" >&2; exit 128; }
   cat "$tools/answer" >&2
   exit 128;;
+*" multi-pack-index write "*)
+  git "$@" || exit
+  [ -e "$tools/damage-bitmap" ] || exit 0
+  while [ "$1" != -C ]; do shift; done
+  for bitmap in "$2"/objects/pack/multi-pack-index-*.bitmap; do
+    chmod u+w "$bitmap" && echo damage >>"$bitmap" || exit
+  done
+  exit 0;;
+*" multi-pack-index verify "*)
+  [ ! -e "$tools/refuse-index" ] || { echo "error: refused index" >&2; exit 1; };;
 esac
 exec git "$@"
 "#;
+
+/// Run the test `name` again in a child process that has `GIT_WITH_FAULTS` first in its `PATH`.
+/// The process of the other tests keeps its `PATH`. The child gets the directory of the faults,
+/// and the parent gets `None` after the child passed.
+#[cfg(unix)]
+fn in_child_with_faults(name: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = std::env::var("PATH").unwrap();
+    let first = std::path::PathBuf::from(path.split(':').next().unwrap());
+    if first.join("git-with-faults").exists() {
+        return Some(first);
+    }
+    let tools = tempfile::tempdir().unwrap();
+    std::fs::write(tools.path().join("git-with-faults"), "").unwrap();
+    let git = tools.path().join("git");
+    std::fs::write(&git, GIT_WITH_FAULTS).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A child of another test can hold the file open for writing until its exec.
+    while let Err(e) = std::process::Command::new(&git).arg("version").output() {
+        assert_eq!(e.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env("PATH", format!("{}:{path}", tools.path().display()))
+        .env("LC_ALL", "fr_FR.UTF-8")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&child.stdout);
+    let passed = child.status.success() && text.contains("1 passed");
+    assert!(passed, "{text}{}", String::from_utf8_lossy(&child.stderr));
+    None
+}
+
+/// The names of the index, its bitmaps and its `.rev` files.
+#[cfg(unix)]
+fn index_files(repo: &LocalRepo) -> Vec<String> {
+    let files = std::fs::read_dir(repo.path().join("objects/pack")).unwrap();
+    let mut names: Vec<_> = files
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("multi-pack-index"))
+        .collect();
+    names.sort();
+    names
+}
 
 /// Only a tip without its own bitmap is harmless. A bitmap that disagrees with the graph
 /// would give a client an incomplete pack, and Git uses each bitmap that it finds.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_bitmap_that_fails_its_graph_walk_is_refused() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let path = std::env::var("PATH").unwrap();
-    let tools = std::path::PathBuf::from(path.split(':').next().unwrap());
-    if !tools.join("answers-test-bitmap").exists() {
-        let tools = tempfile::tempdir().unwrap();
-        std::fs::write(tools.path().join("answers-test-bitmap"), "").unwrap();
-        let git = tools.path().join("git");
-        std::fs::write(&git, BITMAP_ANSWER).unwrap();
-        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // A child of another test can hold the file open for writing until its exec.
-        while let Err(e) = std::process::Command::new(&git).arg("version").output() {
-            assert_eq!(e.kind(), std::io::ErrorKind::ExecutableFileBusy);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        // The process of the other tests keeps its `PATH`.
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_bitmap_that_fails_its_graph_walk_is_refused"])
-            .env("PATH", format!("{}:{path}", tools.path().display()))
-            .env("LC_ALL", "fr_FR.UTF-8")
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&child.stdout);
-        let passed = child.status.success() && text.contains("1 passed");
-        assert!(passed, "{text}{}", String::from_utf8_lossy(&child.stderr));
+    let Some(tools) = in_child_with_faults("a_bitmap_that_fails_its_graph_walk_is_refused") else {
         return;
-    }
+    };
     let root = tempfile::tempdir().unwrap();
     let (repo, [_, last], packs) = one_pack(root.path(), 2).await;
     let commit: walgit_git::ObjectId = last.parse().unwrap();
     let no_own_bitmap = format!("fatal: commit '{commit}' doesn't have an indexed bitmap");
-    let index = repo.path().join("objects/pack/multi-pack-index");
     for (answer, accepted) in [
         (no_own_bitmap.clone(), true),
         ("fatal: failed to load bitmap indexes".into(), false),
@@ -244,10 +282,50 @@ async fn a_bitmap_that_fails_its_graph_walk_is_refused() {
         std::fs::write(tools.join("answer"), &answer).unwrap();
         let result = repo.write_verified_midx(&packs, commit, ()).await;
         assert_eq!(result.is_ok(), accepted, "{answer}: {result:?}");
-        let files = std::fs::read_dir(index.parent().unwrap()).unwrap();
-        let mut names = files.map(|e| e.unwrap().file_name().into_string().unwrap());
-        let bitmap = names.any(|n| n.starts_with("multi-pack-index-") && n.ends_with(".bitmap"));
+        let files = index_files(&repo);
+        let bitmap = files.iter().any(|name| name.ends_with(".bitmap"));
         assert_eq!(bitmap, accepted, "{answer}: the bitmap file");
-        assert!(index.is_file(), "{answer}: the index stays");
+        let index = files.iter().any(|name| name == "multi-pack-index");
+        assert!(index, "{answer}: the index stays");
+    }
+}
+
+/// Git uses each index and each bitmap that it finds, also a damaged one. A write with the
+/// fault `fault` must fail with `text` and leave none of them, and the next write makes them.
+#[cfg(unix)]
+async fn a_refused_index_leaves_no_file(tools: &std::path::Path, fault: &str, text: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let (repo, [_, last], packs) = one_pack(root.path(), 2).await;
+    let commit: walgit_git::ObjectId = last.parse().unwrap();
+    let good = repo.write_verified_midx(&packs, commit, ()).await.unwrap();
+    let files = index_files(&repo);
+    assert_eq!(files.len(), 2, "the index and its bitmap: {files:?}");
+    // An older Git writes this file beside the bitmap.
+    std::fs::write(good.bitmap_path.with_extension("rev"), "").unwrap();
+
+    std::fs::write(tools.join(fault), "").unwrap();
+    let refused = repo.write_verified_midx(&packs, commit, ()).await;
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains(text), "{error}");
+    assert_eq!(index_files(&repo), Vec::<String>::new());
+
+    std::fs::remove_file(tools.join(fault)).unwrap();
+    repo.write_verified_midx(&packs, commit, ()).await.unwrap();
+    assert_eq!(index_files(&repo), files);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_damaged_bitmap_leaves_no_index_file() {
+    if let Some(tools) = in_child_with_faults("a_damaged_bitmap_leaves_no_index_file") {
+        a_refused_index_leaves_no_file(&tools, "damage-bitmap", "index checksum mismatch").await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_index_that_git_refuses_leaves_no_index_file() {
+    if let Some(tools) = in_child_with_faults("an_index_that_git_refuses_leaves_no_index_file") {
+        a_refused_index_leaves_no_file(&tools, "refuse-index", "refused index").await;
     }
 }

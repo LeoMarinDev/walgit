@@ -163,9 +163,10 @@ pass and before each new copy: it needs the kernel lock of the attempt, and a jo
 hours protects the attempt that it names.
 
 Maintain a real MIDX bitmap for segmented native Git reuse and verify that a bitmap was produced; a successful
-MIDX command is insufficient evidence. A bitmap that fails its graph walk is removed, because Git uses each
-bitmap that it finds. A failed MIDX write does not stop a unit before its seal; reads then use the ordinary
-traversal. Set native `pack.allowPackReuse=single`: Git 2.47.3 with `multi` can write a pack with wrong delta
+MIDX command is insufficient evidence. Git uses each index and each bitmap that it finds, so a failed check
+removes them: the index and the bitmap after a failed file check, only the bitmap after a failed graph walk.
+A failed MIDX write does not stop a unit before its seal; reads then use the ordinary traversal.
+Set native `pack.allowPackReuse=single`: Git 2.47.3 with `multi` can write a pack with wrong delta
 offsets, which a client cannot index. Each `git` process also gets the value as an argument, so a copy that
 still has `multi` in its configuration does not use it.
 A repository with an absent-blob record gets no MIDX bitmap, because Git needs the full closure to write one.

@@ -166,8 +166,10 @@ impl LocalRepo {
             .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
-    /// Drop disposable indexes before removing an indexed pack or switching to
-    /// remote-only data. Caller excludes readers and runs off the async runtime.
+    /// Remove the MIDX, its bitmaps and its `.rev` files. Caller runs off the async runtime.
+    ///
+    /// An active reader can continue: an open file stays readable, and each pack keeps its own
+    /// index. A caller that also removes a pack must exclude readers for that reason.
     pub fn invalidate_midx(&self) -> Result<(), GitError> {
         let dir = self.path().join("objects/pack");
         for entry in std::fs::read_dir(dir)? {
@@ -233,17 +235,26 @@ impl LocalRepo {
                 ]),
                 Some(input.as_bytes()),
             )?;
-            let verified = verify_files(&repo)?;
-            checked(
-                git_command()
-                    .arg("-C")
-                    .arg(repo.path())
-                    .args(["multi-pack-index", "verify"]),
-                None,
-            )?;
+            let verified = verify_files(&repo)
+                .and_then(|verified| {
+                    checked(
+                        git_command()
+                            .arg("-C")
+                            .arg(repo.path())
+                            .args(["multi-pack-index", "verify"]),
+                        None,
+                    )?;
+                    Ok(verified)
+                })
+                .inspect_err(|_| {
+                    // Git uses each index and each bitmap that it finds, also a damaged one.
+                    if let Err(error) = repo.invalidate_midx() {
+                        let path = repo.path().display();
+                        warn!(%path, %error, "a refused MIDX stays on the disk");
+                    }
+                })?;
             if let Err(refused) = test_bitmap(&repo, &commit) {
-                // Git uses each bitmap that it finds. The index stays: it passed its own check,
-                // and a reader can have it open.
+                // Git uses each bitmap that it finds. The index stays, because it passed its check.
                 if let Err(error) = std::fs::remove_file(&verified.bitmap_path) {
                     let path = verified.bitmap_path.display();
                     warn!(%path, %error, "a refused MIDX bitmap stays on the disk");
