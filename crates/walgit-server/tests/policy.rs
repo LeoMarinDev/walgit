@@ -137,3 +137,61 @@ async fn protected_main_rejects_force_and_delete() -> TestResult {
     git_in(&src, &["push", "--force", "origin", "other:main"])?;
     Ok(())
 }
+
+/// `HEAD` names `refs/heads/main`, so a push to it must not go around the rule of that branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pushed_head_does_not_move_a_protected_branch() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    git_in(&src, &["push", &server.repo_url("t", "r"), "main"])?;
+    let old = git_in(&src, &["rev-parse", "HEAD"])?.trim().to_owned();
+    let put = reqwest::Client::new()
+        .put(format!("{}/t/r/policy", server.base_url))
+        .header("content-type", "application/json")
+        .body(PROTECT_MAIN.replace("\"delete\"", "\"update\", \"delete\""))
+        .send()
+        .await?;
+    assert_eq!(put.status(), 204);
+
+    git_in(&src, &["commit", "--allow-empty", "-m", "moved"])?;
+    let new = git_in(&src, &["rev-parse", "HEAD"])?.trim().to_owned();
+    git_in(&src, &["tag", "base", &old])?;
+    git_in(&src, &["bundle", "create", "-q", "moved", "base..main"])?;
+    let bundle = std::fs::read(src.join("moved"))?;
+    let start = bundle.windows(4).position(|w| w == b"PACK");
+    let pack = &bundle[start.context("a bundle holds a pack")?..];
+
+    let main = raw_push(&server, "refs/heads/main", &old, &new, pack).await?;
+    assert!(main.contains("rejected by rule 'lock-main'"), "{main}");
+    let head = raw_push(&server, "HEAD", &old, &new, pack).await?;
+    assert!(head.contains("ng HEAD funny refname"), "{head}");
+
+    let cold = server.start_sibling_with(|_| {}).await?;
+    for host in [&server, &cold] {
+        let refs = host.ls_remote("t", "r").await?;
+        assert!(refs.contains(&old) && !refs.contains(&new), "{refs}");
+    }
+    Ok(())
+}
+
+/// Send one ref update as it is. The `git` client completes the name `HEAD` before a push.
+async fn raw_push(
+    server: &Server,
+    name: &str,
+    old: &str,
+    new: &str,
+    pack: &[u8],
+) -> anyhow::Result<String> {
+    let line = format!("{old} {new} {name}\0report-status agent=raw/1\n");
+    let mut body = format!("{:04x}{line}0000", line.len() + 4).into_bytes();
+    body.extend_from_slice(pack);
+    let answer = reqwest::Client::new()
+        .post(format!("{}/t/r.git/git-receive-pack", server.base_url))
+        .header("content-type", "application/x-git-receive-pack-request")
+        .body(body)
+        .send()
+        .await?;
+    Ok(answer.text().await?)
+}
