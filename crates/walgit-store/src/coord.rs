@@ -246,16 +246,8 @@ impl LeaseGuard {
     /// already stolen (the desired end state — no one holds it in our name).
     pub async fn release(self) -> Result<(), CoordError> {
         self.released.store(true, Ordering::SeqCst);
-        match self
-            .store
-            .delete(&self.key, Some(self.version.clone()))
-            .await
-        {
-            Ok(()) | Err(StoreError::PreconditionFailed { .. } | StoreError::NotFound { .. }) => {
-                Ok(())
-            }
-            Err(e) => Err(CoordError::Store(e)),
-        }
+        let version = self.version.clone();
+        delete_own(self.store.as_ref(), &self.key, version, &self.unresolved).await
     }
 
     /// Spawn a background task that calls [`heartbeat`](Self::heartbeat) every
@@ -310,11 +302,34 @@ impl Drop for LeaseGuard {
         let store = self.store.clone();
         let key = self.key.clone();
         let version = self.version.clone();
+        let unresolved = std::mem::take(&mut self.unresolved);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             drop(handle.spawn(async move {
-                let _ = store.delete(&key, Some(version)).await;
+                let _ = delete_own(store.as_ref(), &key, version, &unresolved).await;
             }));
         }
+    }
+}
+
+/// Delete the lease of a guard: the one at `version`, or the heartbeat of `unresolved` that
+/// landed in its place. No other lease goes. One read is enough, because all these heartbeats
+/// were conditional on `version`: after one of them, no other can land.
+async fn delete_own(
+    store: &dyn ObjectStore,
+    key: &str,
+    version: Version,
+    unresolved: &[Lease],
+) -> Result<(), CoordError> {
+    let mut deleted = store.delete(key, Some(version)).await;
+    if matches!(deleted, Err(StoreError::PreconditionFailed { .. }))
+        && let Some((meta, stored)) = get_message::<Lease>(store, key).await?
+        && unresolved.contains(&stored)
+    {
+        deleted = store.delete(key, Some(meta.version)).await;
+    }
+    match deleted {
+        Ok(()) | Err(StoreError::PreconditionFailed { .. } | StoreError::NotFound { .. }) => Ok(()),
+        Err(e) => Err(CoordError::Store(e)),
     }
 }
 
@@ -708,6 +723,106 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored, stolen, "the other holder's lease is untouched");
+    }
+
+    /// End a guard with `release` or with a drop, which deletes the lease in its own task.
+    async fn end(guard: LeaseGuard, by_drop: bool) {
+        if !by_drop {
+            guard.release().await.unwrap();
+            return;
+        }
+        drop(guard);
+        let runtime = tokio::runtime::Handle::current().metrics();
+        while runtime.num_alive_tasks() > 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A guard whose last heartbeat landed, but its answer was lost.
+    async fn guard_with_an_unknown_heartbeat(key: &str) -> (Arc<FaultStore>, LeaseGuard) {
+        let ttl = Duration::from_mins(1);
+        let link = FaultStore::new(dyn_store(), "holder", 1);
+        let mut guard = try_acquire(link.clone() as DynStore, key, "a", "compact", ttl)
+            .await
+            .unwrap()
+            .unwrap();
+        link.set(FaultPlan {
+            p_err_after: 1.0,
+            ..Default::default()
+        });
+        guard.heartbeat(ttl).await.unwrap_err();
+        link.heal();
+        (link, guard)
+    }
+
+    /// The stored lease is ours, so the next holder must not wait until it expires.
+    #[tokio::test]
+    async fn a_guard_that_ends_after_an_unknown_heartbeat_frees_the_lease() {
+        let key = "leases/compact.pb";
+        for by_drop in [false, true] {
+            let (link, guard) = guard_with_an_unknown_heartbeat(key).await;
+            end(guard, by_drop).await;
+            let next = try_acquire(link.clone(), key, "b", "compact", Duration::from_mins(1));
+            let next = next.await.unwrap();
+            assert!(next.is_some(), "the lease stays (by_drop: {by_drop})");
+        }
+    }
+
+    /// The end of a guard must not free the lease of the next holder.
+    #[tokio::test]
+    async fn a_guard_that_ends_after_an_unknown_heartbeat_keeps_the_lease_of_another() {
+        let key = "leases/compact.pb";
+        for by_drop in [false, true] {
+            let (link, guard) = guard_with_an_unknown_heartbeat(key).await;
+            let store = link.inner();
+            let (meta, ours) = get_message::<Lease>(store.as_ref(), key)
+                .await
+                .unwrap()
+                .unwrap();
+            let stolen = Lease {
+                holder: "b".into(),
+                ..ours
+            };
+            store
+                .put_bytes(key, stolen.encode_to_vec(), PutMode::Update(meta.version))
+                .await
+                .unwrap();
+            end(guard, by_drop).await;
+            let stored = get_message::<Lease>(store.as_ref(), key).await.unwrap();
+            let stored = stored.map(|(_, lease)| lease);
+            assert_eq!(stored, Some(stolen), "by_drop: {by_drop}");
+        }
+    }
+
+    /// The next holder can also take the lease after the read that found it to be ours.
+    #[tokio::test]
+    async fn a_guard_that_ends_keeps_a_lease_taken_after_its_read() {
+        let key = "leases/compact.pb";
+        for by_drop in [false, true] {
+            let (link, guard) = guard_with_an_unknown_heartbeat(key).await;
+            let store = link.inner();
+            let (meta, ours) = get_message::<Lease>(store.as_ref(), key)
+                .await
+                .unwrap()
+                .unwrap();
+            let stolen = Lease {
+                holder: "b".into(),
+                ..ours
+            };
+            // The link holds this PUT back and applies it right after the next read: the guard's.
+            link.set(FaultPlan {
+                p_cas_conflict_late: 1.0,
+                ..Default::default()
+            });
+            link.put_bytes(key, stolen.encode_to_vec(), PutMode::Update(meta.version))
+                .await
+                .unwrap_err();
+            link.heal();
+            end(guard, by_drop).await;
+            let stored = get_message::<Lease>(store.as_ref(), key).await.unwrap();
+            let stored = stored.map(|(_, lease)| lease);
+            assert_eq!(stored, Some(stolen), "by_drop: {by_drop}");
+        }
     }
 
     #[tokio::test]
