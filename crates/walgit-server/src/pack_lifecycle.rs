@@ -140,6 +140,30 @@ mod planner_tests {
             assert_eq!(selected.len(), 4096);
         }
     }
+
+    /// Packs that almost fill the budget leave a few bytes: `sort` would write one
+    /// temporary file for each small group of lines.
+    #[test]
+    fn the_sort_buffer_stays_in_a_useful_range() {
+        const MIB: u64 = 1024 * 1024;
+        for (available, buffer) in [
+            (1, MIB),
+            (MIB - 1, MIB),
+            (5 * MIB, 5 * MIB),
+            (u64::MAX, 64 * MIB),
+        ] {
+            assert_eq!(sort_memory(available), buffer, "{available}");
+        }
+    }
+}
+
+/// Below this, `sort` writes a temporary file for each small group of lines.
+const MIN_SORT_MEMORY_BYTES: u64 = 1024 * 1024;
+const MAX_SORT_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The buffer of `sort`, from the bytes that the packs leave in the budget.
+fn sort_memory(available: u64) -> u64 {
+    available.clamp(MIN_SORT_MEMORY_BYTES, MAX_SORT_MEMORY_BYTES)
 }
 
 fn age(pack: &PackRef, manifest: &Manifest, now: SystemTime) -> Duration {
@@ -566,7 +590,7 @@ pub async fn run(
     };
     let delta = cfg.packs.delta_budget(cpu, memory)?;
     let resources = pack_segments::Resources {
-        sort_memory_bytes: memory.clamp(1, 64 * 1024 * 1024),
+        sort_memory_bytes: sort_memory(memory),
         delta_memory_bytes: delta
             .window_memory_per_thread
             .saturating_mul(delta.threads as u64),
