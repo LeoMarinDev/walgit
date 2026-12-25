@@ -84,7 +84,24 @@ pub async fn batch(
     if !st.cfg.lfs.enabled {
         return Err(ApiError::NotFound("lfs disabled".into()));
     }
-    let _ = st.auth.require_read(headers).await.map_err(auth_err)?;
+    match body.operation.as_str() {
+        "upload" => {
+            let principal = st.auth.authenticate(headers).await.map_err(auth_err)?;
+            if !principal.write {
+                // An LFS client gets a credential after a 401 only.
+                return Err(if principal.anonymous {
+                    ApiError::Unauthorized
+                } else {
+                    ApiError::Forbidden
+                });
+            }
+        }
+        "download" => {
+            st.auth.require_read(headers).await.map_err(auth_err)?;
+        }
+        _ => return Err(ApiError::BadRequest("unsupported LFS operation".into())),
+    }
+
     not_served_here(st, &route.id)?;
     let handle = open_repo(st, &route.id, false).await?;
     let store = handle.store().clone();

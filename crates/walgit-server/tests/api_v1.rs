@@ -631,3 +631,53 @@ async fn policy_and_settings_writes_require_admin() -> TestResult {
     assert_eq!(st, 200, "{text}");
     Ok(())
 }
+
+#[tokio::test]
+async fn lfs_upload_batch_requires_write_and_rejects_unknown_operations() -> TestResult {
+    let server = Server::start_with_tweak(|c| {
+        c.server.auth.mode = walgit_config::AuthMode::Token;
+        c.server.auth.anonymous_read = false;
+        c.server.auth.tokens = [("read-only", false), ("writer", true)]
+            .map(|(name, write)| walgit_config::StaticToken {
+                principal: name.into(),
+                token: name.into(),
+                token_env: None,
+                write,
+                admin: false,
+            })
+            .into();
+    })
+    .await?;
+    let url = format!("{}/o/r.git/info/lfs/objects/batch", server.base_url);
+    let client = reqwest::Client::new();
+    let made = client
+        .put(format!("{}/o/r/api", server.base_url))
+        .bearer_auth("writer")
+        .send()
+        .await?;
+    assert_eq!(made.status(), 201);
+    let mut wrong = Vec::new();
+    for (token, op, status) in [
+        (Some("read-only"), "download", 200),
+        (Some("read-only"), "upload", 403),
+        (Some("read-only"), "unknown", 400),
+        (Some("writer"), "upload", 200),
+        // 401 makes an LFS client ask its credential helper and try again; 403 ends the push.
+        (None, "upload", 401),
+        (None, "download", 401),
+    ] {
+        let mut request = client
+            .post(&url)
+            .json(&serde_json::json!({"operation": op, "objects": []}));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let answer = request.send().await?;
+        let challenge = answer.headers().contains_key("www-authenticate");
+        if answer.status() != status || challenge != (status == 401) {
+            wrong.push((token, op, status, answer.status(), challenge));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    Ok(())
+}
