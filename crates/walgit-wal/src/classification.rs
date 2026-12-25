@@ -351,7 +351,7 @@ impl RepoHandle {
                     }
                     return Ok(());
                 }
-                Err(StoreError::PreconditionFailed { .. }) => {
+                Err(StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. }) => {
                     tokio::time::sleep(std::time::Duration::from_millis(
                         5 + u64::from(attempt) * 7,
                     ))
@@ -379,7 +379,9 @@ impl RepoHandle {
         snapshots: &[CoverageSnapshot],
         lease: &tokio::sync::Mutex<walgit_store::coord::LeaseGuard>,
     ) -> Result<u64, WalError> {
-        use crate::publish::{ClaimOutcome, claim_log_slot, drop_own_slot, sweep_burned};
+        use crate::publish::{
+            ClaimOutcome, claim_log_slot, drop_own_slot, resolve_refused_cas, sweep_burned,
+        };
         use walgit_proto::v1::{EntryKind, LogEntry, LogSegmentRef};
         use walgit_proto::{frame, keys, time};
         if inputs.is_empty()
@@ -535,7 +537,11 @@ impl RepoHandle {
                 .await;
             let committed = match result {
                 Ok(meta) => Some((updated, meta.version)),
-                Err(StoreError::PreconditionFailed { .. }) => None,
+                Err(e @ (StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. })) => {
+                    resolve_refused_cas(&self.store, &slot, &e)
+                        .await
+                        .map_err(WalError::CommitUnknown)?
+                }
                 Err(error) => match crate::publish::cas_landed(&self.store, &slot).await? {
                     Some(pair) => Some(pair),
                     None => return Err(error.into()),
@@ -544,8 +550,13 @@ impl RepoHandle {
             if let Some((committed, version)) = committed {
                 let _sync = self.sync_mutex.lock().await;
                 let applied = self.state.lock().applied_seq;
-                if committed.head_seq > seq && applied < committed.head_seq {
-                    crate::sync::apply_delta(self, &committed, &version).await?;
+                if committed.head_seq > seq
+                    && applied < committed.head_seq
+                    && let Err(e) = crate::sync::apply_delta(self, &committed, &version).await
+                {
+                    tracing::warn!(repo = %self.id, seq, error = %e, "landed seal catch-up failed; next sync repairs it");
+                    self.manifest_version.lock().take();
+                    return Ok(seq);
                 }
                 if self.adopt_manifest(Arc::new(committed.clone()), version.clone()) {
                     let mut state = self.state.lock();

@@ -48,7 +48,7 @@ pub enum CoordError {
 /// aborts with `Ok(None)`. Returning `Some(new)` writes `new` with `Create` if
 /// the object was absent or `Update(version)` if it existed. On
 /// `PreconditionFailed` the loop re-reads and retries (counted); on `Retryable`
-/// it sleeps with jittered backoff then retries. After `max_retries` retries
+/// or `Conflict` it sleeps with jittered backoff then retries. After `max_retries` retries
 /// the error is [`CoordError::RetriesExhausted`].
 pub async fn cas_update<T, F>(
     store: &dyn ObjectStore,
@@ -85,7 +85,7 @@ where
                 }
                 // re-read on next iteration
             }
-            Err(StoreError::Retryable(_)) => {
+            Err(StoreError::Retryable(_) | StoreError::Conflict { .. }) => {
                 attempts += 1;
                 if attempts > max_retries {
                     return Err(CoordError::RetriesExhausted {
@@ -322,7 +322,9 @@ pub async fn try_acquire(
                     ttl,
                     0,
                 ))),
-                Err(StoreError::PreconditionFailed { .. }) => Ok(None),
+                Err(StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. }) => {
+                    Ok(None)
+                }
                 Err(e) => Err(CoordError::Store(e)),
             }
         }
@@ -349,7 +351,9 @@ pub async fn try_acquire(
                         ttl,
                         epoch,
                     ))),
-                    Err(StoreError::PreconditionFailed { .. }) => Ok(None),
+                    Err(StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. }) => {
+                        Ok(None)
+                    }
                     Err(e) => Err(CoordError::Store(e)),
                 }
             } else {

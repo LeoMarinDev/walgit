@@ -19,7 +19,7 @@ Read `AGENTS.md` first (design §1–§2, decisions §3; the original layout/pha
   `frame::{encode_entries,decode_entries}` (uvarint-framed log encoding); `time::*`; `keys::POLICY` / `policy_key` (`policy.json` rule language, `docs/POLICY.md`).
 - `walgit-store`: `ObjectStore` trait (`Version` opaque CAS token, `GetOptions{if_none_match,if_match,range}`,
   `GetResult::{NotModified,Object}`, `PutMode::{Overwrite,Create,Update(Version)}`, `PutBody::{Bytes,Stream,File}`,
-  `PutOptions`, `StoreError::{NotFound,PreconditionFailed{current},Retryable,InvalidArgument,Other}`,
+  `PutOptions`, `StoreError::{NotFound,PreconditionFailed{current},Conflict,Retryable,InvalidArgument,Other}`,
   `ObjectStoreExt`, `Prefixed`, `memory::MemoryStore`, `util::{collect,once,file_stream,backoff,retry}`),
   placeholder modules `coord.rs`, `gcs.rs`, `s3.rs`.
 - `walgit-config`: `Config` for walgit.toml (+ `WALGIT__` env overrides, `PORT`); `Config::with_settings` accepts
@@ -246,8 +246,8 @@ pub enum GitError { Io, Gix(Box<dyn Error+Send+Sync>), Pack, RefConflict{name,ex
 
 ```rust
 /// Generic read-modify-write CAS loop on a protobuf object. `f(None)` when absent. Returning `None` from `f`
-/// aborts with Ok(None). Retries on PreconditionFailed (re-reading) up to `max_retries`, on Retryable with
-/// backoff. Returns the written meta + value.
+/// aborts with Ok(None). Retries on PreconditionFailed (re-reading) up to `max_retries`, on Retryable
+/// and Conflict with backoff. Returns the written meta + value.
 pub async fn cas_update<T: prost::Message + Default, F>(store: &dyn ObjectStore, key: &str, max_retries: u32, f: F)
     -> Result<Option<(ObjectMeta, T)>, CoordError>
   where F: FnMut(Option<&T>) -> Result<Option<T>, CoordError>;

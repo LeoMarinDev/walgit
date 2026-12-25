@@ -16,7 +16,7 @@ use prost::Message;
 use walgit_git::{AbsentSet, IngestOptions, IngestedPack, ObjectFormat, RepoId};
 use walgit_proto::keys;
 use walgit_proto::v1::{ContentRange, Manifest, RefTransaction, RefUpdate};
-use walgit_store::fault::FaultStore;
+use walgit_store::fault::{FaultPlan, FaultStore};
 use walgit_store::memory::MemoryStore;
 use walgit_store::{DynStore, ObjectStore, ObjectStoreExt, PutMode};
 use walgit_wal::{AbsentRecord, AbsentUpdate, PublishResult, Registry, RepoHandle, WalError};
@@ -256,6 +256,44 @@ async fn first_record_lands_with_pack_and_refs() {
             Err(other) => panic!("{case}: {other}"),
         }
     }
+}
+
+/// The CAS of a changed record lands, but the store answers 412. The push is durable, so the
+/// writer must keep its segment and its record.
+#[tokio::test]
+async fn a_landed_cas_answered_412_keeps_the_record() {
+    let truth = MemoryStore::shared();
+    let link = FaultStore::new(truth.clone(), "landed-412", 1);
+    let work = WorkRepo::new();
+    let (one, c1) = with_record(link.clone(), &work, &[Z]).await;
+    let handle = &one.handle;
+    let (c2, _) = work.commit("second");
+    let pack = ingest(handle, work.pack(&format!("{c2}\n^{c1}\n"))).await;
+
+    let landed_412 = FaultPlan {
+        p_cas_fail_after: 1.0,
+        ..Default::default()
+    };
+    link.set(landed_412.with_only(&[keys::MANIFEST]));
+    let pushed = publish(handle, Some(pack), txn(MAIN, &c1, &c2), record(&[Z, Y])).await;
+    link.heal();
+
+    let cold = open(truth.clone()).await.unwrap();
+    let manifest = cold.handle.manifest();
+    for segment in &manifest.log_segments {
+        let found = cold.handle.store().head(&segment.key).await.unwrap();
+        assert!(found.is_some(), "the manifest lists {}", segment.key);
+    }
+    assert_eq!(pushed.unwrap().seq, 2);
+    assert_eq!(manifest.head_seq, 2);
+    assert_eq!(manifest.absent_blobs, handle.manifest().absent_blobs);
+    assert_eq!(stored_blobs(truth.clone()).await, [Y, Z]);
+
+    // The writer holds the record that landed, so its next change is not a conflict.
+    let next = txn("refs/heads/next", "", &c2);
+    let again = publish(handle, None, next, record(&[Z])).await;
+    assert_eq!(again.unwrap().seq, 3);
+    assert_eq!(stored_blobs(truth).await, [Z]);
 }
 
 #[tokio::test]

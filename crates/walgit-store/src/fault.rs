@@ -19,6 +19,8 @@
 //! Fault kinds (see [`FaultPlan`]): latency, transient error *before* the op
 //! (nothing applied), transient error *after* a mutation (applied, response
 //! lost — the one that breaks "PUT then CAS" protocols), spurious CAS failure,
+//! a CAS answered 412 after it applied (a client library retrying a write that landed),
+//! a CAS answered 409 that lands later (an earlier attempt was still in flight),
 //! stale 304, truncated bodies, hanging futures, black hole, missing objects,
 //! and panics (a process crash in the middle of a protocol step).
 //!
@@ -58,6 +60,16 @@ pub struct FaultPlan {
     pub p_err_after: f64,
     /// Conditional PUT/DELETE answers `PreconditionFailed` without applying.
     pub p_cas_fail: f64,
+    /// Conditional mutation applied, then `PreconditionFailed` returned: what a client library's
+    /// own retry of a write that landed (first reply lost) answers. S3's SDK retries in standard
+    /// mode; GCS retries uploads that carry a precondition as idempotent.
+    pub p_cas_fail_after: f64,
+    /// Conditional PUT answered with a conflict (S3's 409) while it is still in flight: the store
+    /// applies it right after the next `get` of the key, so that read does not see it.
+    pub p_cas_conflict_late: f64,
+    /// The plan that replaces this one after the first CAS fault: what the writer meets when it
+    /// reads back what happened.
+    pub after_cas_fault: Option<Box<FaultPlan>>,
     /// `get` with `if_none_match` answers `NotModified` regardless of the
     /// real version (a replica that never sees anyone else's writes).
     pub p_stale_304: f64,
@@ -121,6 +133,8 @@ pub struct Stats {
     pub err_before: AtomicU64,
     pub err_after: AtomicU64,
     pub cas_fail: AtomicU64,
+    pub cas_fail_after: AtomicU64,
+    pub cas_conflict_late: AtomicU64,
     pub stale_304: AtomicU64,
     pub truncate: AtomicU64,
     pub hang: AtomicU64,
@@ -133,6 +147,8 @@ impl Stats {
         self.err_before.load(Ordering::Relaxed)
             + self.err_after.load(Ordering::Relaxed)
             + self.cas_fail.load(Ordering::Relaxed)
+            + self.cas_fail_after.load(Ordering::Relaxed)
+            + self.cas_conflict_late.load(Ordering::Relaxed)
             + self.stale_304.load(Ordering::Relaxed)
             + self.truncate.load(Ordering::Relaxed)
             + self.hang.load(Ordering::Relaxed)
@@ -141,11 +157,13 @@ impl Stats {
     }
     pub fn summary(&self) -> String {
         format!(
-            "ops={} err_before={} err_after={} cas_fail={} stale_304={} truncate={} hang={} denied={} panics={}",
+            "ops={} err_before={} err_after={} cas_fail={} cas_fail_after={} cas_conflict_late={} stale_304={} truncate={} hang={} denied={} panics={}",
             self.ops.load(Ordering::Relaxed),
             self.err_before.load(Ordering::Relaxed),
             self.err_after.load(Ordering::Relaxed),
             self.cas_fail.load(Ordering::Relaxed),
+            self.cas_fail_after.load(Ordering::Relaxed),
+            self.cas_conflict_late.load(Ordering::Relaxed),
             self.stale_304.load(Ordering::Relaxed),
             self.truncate.load(Ordering::Relaxed),
             self.hang.load(Ordering::Relaxed),
@@ -191,6 +209,8 @@ pub struct FaultStore {
     fired_panics: Mutex<Vec<String>>,
     trace: Mutex<Option<Vec<String>>>,
     gate: Mutex<Option<(String, String, Arc<OperationGate>)>>,
+    /// The PUT that `p_cas_conflict_late` holds back.
+    in_flight: Mutex<Option<(String, PutBody, PutOptions)>>,
 }
 
 /// Deterministically pause one operation before it touches the truth store.
@@ -214,6 +234,8 @@ enum Decision {
     ErrBefore,
     ErrAfter,
     CasFail,
+    CasFailAfter,
+    CasConflictLate,
     Stale,
     Truncate(usize),
     Hang,
@@ -231,6 +253,7 @@ impl FaultStore {
             fired_panics: Mutex::new(Vec::new()),
             trace: Mutex::new(None),
             gate: Mutex::new(None),
+            in_flight: Mutex::new(None),
         })
     }
     pub fn name(&self) -> &str {
@@ -375,6 +398,16 @@ impl FaultStore {
         } else if mutation && conditional && roll[2] < plan.p_cas_fail {
             self.stats.cas_fail.fetch_add(1, Ordering::Relaxed);
             Decision::CasFail
+        } else if mutation && conditional && roll[2] < plan.p_cas_fail + plan.p_cas_fail_after {
+            // Shares the CAS roll: a plan without this fault keeps every seeded sequence.
+            self.stats.cas_fail_after.fetch_add(1, Ordering::Relaxed);
+            Decision::CasFailAfter
+        } else if op == "put"
+            && conditional
+            && roll[2] < plan.p_cas_fail + plan.p_cas_fail_after + plan.p_cas_conflict_late
+        {
+            self.stats.cas_conflict_late.fetch_add(1, Ordering::Relaxed);
+            Decision::CasConflictLate
         } else if mutation && roll[3] < plan.p_err_after {
             self.stats.err_after.fetch_add(1, Ordering::Relaxed);
             Decision::ErrAfter
@@ -387,12 +420,19 @@ impl FaultStore {
         } else {
             Decision::Proceed
         };
+        if let Decision::CasFail | Decision::CasFailAfter | Decision::CasConflictLate = d
+            && let Some(next) = plan.after_cas_fault
+        {
+            self.set(*next);
+        }
         if !matches!(d, Decision::Proceed) {
             let what = match &d {
                 Decision::Hang => "hang",
                 Decision::ErrBefore => "err-before",
                 Decision::CasFail => "cas-fail",
                 Decision::ErrAfter => "err-after",
+                Decision::CasFailAfter => "cas-fail-after (applied)",
+                Decision::CasConflictLate => "cas-conflict (lands later)",
                 Decision::Stale => "stale-304",
                 Decision::Truncate(_) => "truncate",
                 _ => "?",
@@ -400,6 +440,18 @@ impl FaultStore {
             self.log(format!("{} {op} {key}: {what}", self.name));
         }
         d
+    }
+
+    /// Apply the PUT that `p_cas_conflict_late` holds for `key`. Its own condition still decides.
+    async fn land_in_flight(&self, key: &str) {
+        let held = self.in_flight.lock().take_if(|(held, ..)| held == key);
+        if let Some((key, body, opts)) = held {
+            let landed = self.inner.put(&key, body, opts).await.is_ok();
+            self.log(format!(
+                "{} put {key}: in-flight write landed={landed}",
+                self.name
+            ));
+        }
     }
 
     fn retryable(&self, op: &str, key: &str, when: &str) -> StoreError {
@@ -461,6 +513,7 @@ impl ObjectStore for FaultStore {
             plan.delay_after.filter(|_| Self::in_scope(&plan, key))
         };
         let r = self.get_inner(key, opts, conditional).await;
+        self.land_in_flight(key).await;
         if let Some(d) = late {
             self.log(format!(
                 "{} get {key}: answer delivered {d:?} late (conditional={conditional})",
@@ -493,6 +546,17 @@ impl ObjectStore for FaultStore {
                 let _ = self.inner.put(key, body, opts).await?;
                 Err(self.retryable("put", key, "after (applied)"))
             }
+            Decision::CasFailAfter => {
+                let _ = self.inner.put(key, body, opts).await?;
+                Err(StoreError::PreconditionFailed {
+                    key: key.into(),
+                    current: None,
+                })
+            }
+            Decision::CasConflictLate => {
+                *self.in_flight.lock() = Some((key.into(), body, opts));
+                Err(StoreError::Conflict { key: key.into() })
+            }
             _ => self.inner.put(key, body, opts).await,
         }
     }
@@ -509,6 +573,13 @@ impl ObjectStore for FaultStore {
             Decision::ErrAfter => {
                 self.inner.delete(key, if_version).await?;
                 Err(self.retryable("delete", key, "after (applied)"))
+            }
+            Decision::CasFailAfter => {
+                self.inner.delete(key, if_version).await?;
+                Err(StoreError::PreconditionFailed {
+                    key: key.into(),
+                    current: None,
+                })
             }
             _ => self.inner.delete(key, if_version).await,
         }
@@ -572,6 +643,13 @@ impl ObjectStore for FaultStore {
                 let _ = self.inner.compose(dest, sources, opts).await?;
                 Err(self.retryable("compose", dest, "after (applied)"))
             }
+            Decision::CasFailAfter => {
+                let _ = self.inner.compose(dest, sources, opts).await?;
+                Err(StoreError::PreconditionFailed {
+                    key: dest.into(),
+                    current: None,
+                })
+            }
             _ => self.inner.compose(dest, sources, opts).await,
         }
     }
@@ -623,9 +701,11 @@ impl FaultStore {
                 }
                 r @ GetResult::NotModified { .. } => Ok(r),
             },
-            Decision::Proceed | Decision::ErrAfter | Decision::CasFail => {
-                self.inner.get(key, opts).await
-            }
+            Decision::Proceed
+            | Decision::ErrAfter
+            | Decision::CasFail
+            | Decision::CasFailAfter
+            | Decision::CasConflictLate => self.inner.get(key, opts).await,
         }
     }
 }

@@ -262,7 +262,7 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
                 crate::state::save_state(handle.local.path(), &handle.state.lock().clone())?;
                 return Ok(cp_ref);
             }
-            Err(StoreError::PreconditionFailed { .. }) => {
+            Err(StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. }) => {
                 attempts += 1;
                 if attempts >= max_retries {
                     return Err(WalError::Retry { attempts });

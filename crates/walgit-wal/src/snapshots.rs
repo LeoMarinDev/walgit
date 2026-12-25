@@ -81,11 +81,14 @@ pub(crate) async fn put_snapshot(
 ) -> Result<(), WalError> {
     match store.put_bytes(key, bytes.clone(), PutMode::Create).await {
         Ok(_) => Ok(()),
-        Err(StoreError::PreconditionFailed { .. }) => {
-            let (_, existing) = store
-                .get_bytes(key)
-                .await?
-                .ok_or_else(|| WalError::Corrupt(format!("snapshot disappeared: {key}")))?;
+        Err(e @ (StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. })) => {
+            let Some((_, existing)) = store.get_bytes(key).await? else {
+                return Err(if e.is_conflict() {
+                    e.into()
+                } else {
+                    WalError::Corrupt(format!("snapshot disappeared: {key}"))
+                });
+            };
             if existing.as_ref() != bytes {
                 return Err(WalError::Corrupt(format!(
                     "snapshot content mismatch: {key}"

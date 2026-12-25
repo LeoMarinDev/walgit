@@ -1616,7 +1616,7 @@ pub(crate) fn wal_err(e: walgit_wal::WalError) -> ApiError {
         walgit_wal::WalError::TooLarge { .. } => ApiError::ServiceUnavailable(e.to_string()),
         // A store call that timed out / was throttled: fail fast, let the
         // client retry (never hang the request on the bucket).
-        walgit_wal::WalError::Store(se) if se.is_retryable() => {
+        walgit_wal::WalError::Store(se) if se.is_retryable() || se.is_conflict() => {
             ApiError::ServiceUnavailable(format!("object store: {se}"))
         }
         _ => ApiError::Internal(format!("wal: {e}")),

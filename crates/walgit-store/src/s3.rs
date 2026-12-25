@@ -310,10 +310,13 @@ fn classify_put_error(
 ) -> StoreError {
     let code = err_code(err).unwrap_or("");
     match code {
-        "PreconditionFailed" | "ConditionalRequestConflict" => StoreError::PreconditionFailed {
+        "PreconditionFailed" => StoreError::PreconditionFailed {
             key: key.into(),
             current: None,
         },
+        // The SDK may have sent this request before and lost the reply: the write in progress can
+        // be our own.
+        "ConditionalRequestConflict" => StoreError::Conflict { key: key.into() },
         _ => classify_error("s3 put error", err),
     }
 }
@@ -1121,6 +1124,12 @@ mod tests {
             classify_put_error("k", &put_error(&client).await),
             StoreError::PreconditionFailed { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_conditional_conflict_is_not_a_failed_precondition() {
+        let client = fake_s3(409, "ConditionalRequestConflict").await;
+        assert!(classify_put_error("k", &put_error(&client).await).is_conflict());
     }
 
     #[tokio::test]

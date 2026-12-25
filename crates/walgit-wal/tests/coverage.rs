@@ -9,7 +9,11 @@ use walgit_proto::v1::{
     Checkpoint, CheckpointRef, Manifest, PackAudience, PackGroupCoverage, PackKind, PackRef, Ref,
     RefSnapshot,
 };
-use walgit_store::{ObjectStoreExt, PutMode, memory::MemoryStore};
+use walgit_store::{
+    ObjectStoreExt, PutMode,
+    fault::{FaultPlan, FaultStore},
+    memory::MemoryStore,
+};
 use walgit_wal::{CoverageSnapshot, PackClassification, Registry, RepoHandle};
 
 fn config(dir: &std::path::Path) -> Config {
@@ -278,6 +282,216 @@ async fn replacement_seal_requires_exact_outputs_and_keeps_inputs_until_success(
             .unwrap(),
         seq
     );
+}
+
+/// What [`seal_under`] leaves behind.
+struct Sealed {
+    store: Arc<MemoryStore>,
+    handle: Arc<RepoHandle>,
+    /// Checksum of the pack that the seal retires.
+    replaced: String,
+    result: Result<u64, walgit_wal::WalError>,
+    _cache: tempfile::TempDir,
+}
+
+/// Seal the replacement of one pack while the store follows `plan` and `meanwhile` runs beside it.
+async fn seal_under(
+    plan: FaultPlan,
+    meanwhile: impl AsyncFnOnce(&Arc<MemoryStore>, &FaultStore),
+) -> Sealed {
+    let store = MemoryStore::shared();
+    let dir = tempfile::tempdir().unwrap();
+    let link = FaultStore::new(store.clone(), "seal", 1);
+    let registry = Registry::new(link.clone(), Arc::new(config(dir.path())));
+    let h = registry.create(&id(), ObjectFormat::Sha1).await.unwrap();
+    h.publish_settings("", "test", "generation").await.unwrap();
+    let mut manifest = (*h.manifest()).clone();
+    let input = real_pack(&store, &["conserved"]).await;
+    let mut output = real_pack(&store, &["conserved", "extra"]).await;
+    output.published_at = Some(walgit_proto::time::now());
+    output.pack_groups = vec!["_retained".into()];
+    output.audience = PackAudience::Retained as i32;
+    output.ref_policy = h.effective_config().refs.policy_identity();
+    manifest.packs = vec![input.clone()];
+    manifest.revision += 1;
+    seed(&store, &manifest).await;
+    let captured = h.publication_view().await.unwrap();
+    manifest.packs.push(output.clone());
+    manifest.revision += 1;
+    seed(&store, &manifest).await;
+    let lease = tokio::sync::Mutex::new(
+        walgit_store::coord::try_acquire(
+            store.clone(),
+            "test-seal-lease",
+            "test",
+            "seal",
+            std::time::Duration::from_mins(1),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+    );
+    link.set(plan);
+    // `meanwhile` comes first: it arms its gates before the seal touches the store.
+    let ((), result) = futures::join!(
+        meanwhile(&store, &link),
+        h.seal_pack_replacement(
+            &captured,
+            std::slice::from_ref(&input.checksum),
+            std::slice::from_ref(&output),
+            &[],
+            &lease,
+        )
+    );
+    link.heal();
+    Sealed {
+        store,
+        handle: h,
+        replaced: input.checksum,
+        result,
+        _cache: dir,
+    }
+}
+
+/// `plan` for the manifest only.
+fn on_manifest(plan: FaultPlan) -> FaultPlan {
+    FaultPlan {
+        only_keys: Some(vec!["manifest.pb".into()]),
+        ..plan
+    }
+}
+
+/// The committed manifest, after a check that each segment it lists exists.
+async fn committed_manifest(store: &Arc<MemoryStore>) -> Manifest {
+    let (_, bytes) = store
+        .get_bytes(&format!("{}manifest.pb", id().store_prefix()))
+        .await
+        .unwrap()
+        .unwrap();
+    let committed = Manifest::decode(bytes.as_ref()).unwrap();
+    for segment in &committed.log_segments {
+        assert!(
+            store
+                .get_bytes(&format!("{}{}", id().store_prefix(), segment.key))
+                .await
+                .unwrap()
+                .is_some(),
+            "manifest lists {} but it is gone",
+            segment.key
+        );
+    }
+    committed
+}
+
+/// A client library retrying the seal's manifest CAS after its first reply was lost gets 412 from
+/// the seal's own landed write. Like every other publisher, the seal must find its segment listed
+/// and keep it: deleting it leaves the committed manifest pointing at a missing log segment.
+#[tokio::test]
+async fn a_landed_seal_answered_412_keeps_the_commit() {
+    let sealed = seal_under(
+        on_manifest(FaultPlan {
+            p_cas_fail_after: 1.0,
+            ..Default::default()
+        }),
+        async |_, _| {},
+    )
+    .await;
+    let committed = committed_manifest(&sealed.store).await;
+    let seq = sealed.result.expect("a durable seal must be acknowledged");
+    assert_eq!(committed.head_seq, seq);
+    assert!(
+        committed
+            .retired_packs
+            .iter()
+            .any(|p| p.checksum == sealed.replaced)
+    );
+    let reader_dir = tempfile::tempdir().unwrap();
+    let reader = fresh(&sealed.store, config(reader_dir.path())).await;
+    drop(reader.sync_refs().await.unwrap());
+    assert_eq!(reader.manifest().head_seq, seq);
+}
+
+/// The store answers 409 while an earlier attempt of the seal's CAS is in flight, and that attempt
+/// lands after the seal has read the manifest. The outcome is unknown, so the segment stays.
+#[tokio::test]
+async fn a_seal_answered_409_that_lands_later_keeps_its_segment() {
+    let sealed = seal_under(
+        on_manifest(FaultPlan {
+            p_cas_conflict_late: 1.0,
+            ..Default::default()
+        }),
+        async |_, _| {},
+    )
+    .await;
+    let committed = committed_manifest(&sealed.store).await;
+    assert!(
+        committed
+            .retired_packs
+            .iter()
+            .any(|p| p.checksum == sealed.replaced)
+    );
+    assert!(matches!(
+        sealed.result,
+        Err(walgit_wal::WalError::CommitUnknown(_))
+    ));
+}
+
+/// The CAS answers 412 and the manifest read that must explain it fails: the seal cannot know
+/// whether it landed, and says so.
+#[tokio::test]
+async fn a_seal_that_cannot_read_the_manifest_back_is_unknown() {
+    let sealed = seal_under(
+        on_manifest(FaultPlan {
+            p_cas_fail: 1.0,
+            after_cas_fault: Some(Box::new(on_manifest(FaultPlan {
+                p_err_before: 1.0,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }),
+        async |_, _| {},
+    )
+    .await;
+    assert!(
+        matches!(sealed.result, Err(walgit_wal::WalError::CommitUnknown(_))),
+        "{:?}",
+        sealed.result
+    );
+}
+
+/// The seal lands, another commit lands on top, and the replay of that commit fails. The seal is
+/// durable, so it is acknowledged; the next sync repairs the local copy.
+#[tokio::test]
+async fn a_landed_seal_is_acknowledged_when_its_catch_up_fails() {
+    let sealed = seal_under(
+        on_manifest(FaultPlan {
+            p_cas_fail_after: 1.0,
+            ..Default::default()
+        }),
+        async |store, link| {
+            let cas = link.gate_next("put", "manifest.pb");
+            cas.entered().await;
+            let evidence = link.gate_next("get", "manifest.pb");
+            cas.release();
+            evidence.entered().await;
+            let cache = tempfile::tempdir().unwrap();
+            let other = fresh(store, config(cache.path())).await;
+            other.publish_settings("", "test", "on top").await.unwrap();
+            let on_top = committed_manifest(store).await.log_segments.pop().unwrap();
+            link.set(FaultPlan {
+                p_err_before: 1.0,
+                only_keys: Some(vec![on_top.key]),
+                ..Default::default()
+            });
+            evidence.release();
+        },
+    )
+    .await;
+    let committed = committed_manifest(&sealed.store).await;
+    let seq = sealed.result.expect("a durable seal must be acknowledged");
+    assert_eq!(committed.head_seq, seq + 1);
+    drop(sealed.handle.sync_refs().await.unwrap());
+    assert_eq!(sealed.handle.manifest().head_seq, seq + 1);
 }
 
 #[tokio::test]

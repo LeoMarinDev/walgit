@@ -845,11 +845,12 @@ async fn put_snapshot_candidate(store: &Prefixed, key: &str, bytes: Vec<u8>) -> 
         .await
     {
         Ok(_) => Ok(()),
-        Err(StoreError::PreconditionFailed { .. }) => {
-            let (_, existing) = store
-                .get_bytes(key)
-                .await?
-                .with_context(|| format!("candidate {key} disappeared after Create conflict"))?;
+        Err(e @ (StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. })) => {
+            let Some((_, existing)) = store.get_bytes(key).await? else {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "candidate {key} is absent after its Create was refused"
+                )));
+            };
             anyhow::ensure!(
                 existing.as_ref() == bytes.as_slice(),
                 "immutable candidate {key} has conflicting bytes"

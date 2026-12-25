@@ -160,7 +160,7 @@ impl Bridge {
                 Ok(_) => {}
                 // Another bridge instance advanced it: our emission was a
                 // duplicate (dedup key), theirs stands.
-                Err(StoreError::PreconditionFailed { .. }) => {
+                Err(StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. }) => {
                     tracing::warn!(repo = %id, "events bridge: cursor CAS lost (two bridges?)");
                 }
                 Err(e) => return Err(e.into()),

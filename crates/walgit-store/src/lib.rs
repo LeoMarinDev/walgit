@@ -166,6 +166,11 @@ pub enum StoreError {
         key: String,
         current: Option<Version>,
     },
+    /// The store refused a conditional write because another write of the key was in progress (S3's
+    /// 409). That write can be an earlier attempt of the same request, so unlike
+    /// `PreconditionFailed` this proves nothing: our bytes may still land.
+    #[error("conditional write of {key} conflicts with a write in progress, which may still land")]
+    Conflict { key: String },
     /// Transient: caller may retry with backoff.
     #[error("retryable store error: {0}")]
     Retryable(#[source] anyhow::Error),
@@ -181,6 +186,9 @@ impl StoreError {
     }
     pub fn is_precondition_failed(&self) -> bool {
         matches!(self, StoreError::PreconditionFailed { .. })
+    }
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, StoreError::Conflict { .. })
     }
     pub fn is_retryable(&self) -> bool {
         matches!(self, StoreError::Retryable(_))
@@ -503,6 +511,9 @@ impl ObjectStore for Prefixed {
             // the protocol working, not a failure: never `outcome=error`.
             Err(e) if e.is_precondition_failed() => {
                 span.record("outcome", "precondition_failed");
+            }
+            Err(e) if e.is_conflict() => {
+                span.record("outcome", "conflict");
             }
             Err(e) => {
                 span.record("outcome", "error");

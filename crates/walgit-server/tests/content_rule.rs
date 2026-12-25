@@ -5085,10 +5085,13 @@ async fn a_record_that_changes_in_each_attempt_stops_the_push() {
             gate.entered().await;
             let n = changes.fetch_add(1, Ordering::SeqCst);
             permit(&handle, &format!("refs/private/{n}"), &src.c3, &old, &paths).await;
-            // The lost publish reads the manifest, and the next attempt reads it after its pause.
-            let read = link.gate_next("get", keys::MANIFEST);
-            std::mem::replace(&mut gate, read).release();
-            gate.entered().await;
+            // The lost publish reads the manifest two times: to look for its own segment, and to
+            // sync. The next attempt reads it after its pause.
+            for _ in 0..2 {
+                let read = link.gate_next("get", keys::MANIFEST);
+                std::mem::replace(&mut gate, read).release();
+                gate.entered().await;
+            }
             let read = link.gate_next("get", keys::MANIFEST);
             let lost = Instant::now();
             std::mem::replace(&mut gate, read).release();
