@@ -49,7 +49,7 @@ async fn verifies_real_multi_pack_bitmap_and_rejects_missing_or_corrupt_bytes() 
         assert!(verified.bitmap_path.is_file());
         assert_eq!(
             common::run_git(repo.path(), &["config", "pack.allowPackReuse"]).trim(),
-            "multi"
+            "single"
         );
         common::run_git(repo.path(), &["fsck", "--strict"]);
         let bytes = std::fs::read(&verified.bitmap_path).unwrap();
@@ -73,5 +73,181 @@ async fn verifies_real_multi_pack_bitmap_and_rejects_missing_or_corrupt_bytes() 
         repo.remove_pack(packs.first().unwrap()).unwrap();
         assert!(!repo.path().join("objects/pack/multi-pack-index").exists());
         assert!(!verified.bitmap_path.exists());
+    }
+}
+
+/// One pack with `commits` commits; returns the first and the last commit.
+async fn one_pack(
+    root: &std::path::Path,
+    commits: usize,
+) -> (LocalRepo, [String; 2], Vec<walgit_git::ObjectId>) {
+    let source = common::SourceRepo::with_object_format("sha1");
+    let first = source.head();
+    for step in 1..commits {
+        source.commit_file("file", &step.to_string(), "next");
+    }
+    let id = RepoId::new("test", "bitmap").unwrap();
+    let repo = LocalRepo::init(root, &id, ObjectFormat::Sha1).unwrap();
+    let options = IngestOptions {
+        fsck: true,
+        thin: false,
+        max_bytes: None,
+    };
+    let pack = repo
+        .ingest_pack(common::cursor(source.pack(&["HEAD"], &[], false)), options)
+        .await
+        .unwrap()
+        .unwrap();
+    let last = source.head();
+    common::run_git(repo.path(), &["update-ref", "refs/heads/main", &last]);
+    (repo, [first, last], vec![pack.checksum])
+}
+
+/// Git gives a bitmap to the newest 100 commits and to a selection of the older ones.
+#[tokio::test]
+async fn a_tip_without_its_own_bitmap_keeps_the_index() {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    let root = tempfile::tempdir().unwrap();
+    let id = RepoId::new("test", "bitmap").unwrap();
+    let repo = LocalRepo::init(root.path(), &id, ObjectFormat::Sha1).unwrap();
+    let mut history = String::new();
+    for i in 1..=400 {
+        let at = 1_700_000_000 + i * 60;
+        let text = i.to_string();
+        writeln!(
+            history,
+            "commit refs/heads/main\ncommitter T <t@example.com> {at} +0000\ndata 1\nc\nM 100644 inline f\ndata {}\n{text}",
+            text.len()
+        )
+        .unwrap();
+    }
+    let mut import = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = import.stdin.take().unwrap();
+    stdin.write_all(history.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(import.wait().unwrap().success());
+    common::run_git(repo.path(), &["repack", "-adq"]);
+    let packs: Vec<walgit_git::ObjectId> = std::fs::read_dir(repo.path().join("objects/pack"))
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let id = name.strip_prefix("pack-")?.strip_suffix(".idx")?;
+            Some(id.parse().unwrap())
+        })
+        .collect();
+    let old = common::run_git(repo.path(), &["rev-list", "--max-parents=0", "main"]);
+    repo.write_verified_midx(&packs, old.trim().parse().unwrap(), ())
+        .await
+        .unwrap();
+    walgit_git::midx::verify_files(&repo).unwrap();
+}
+
+#[tokio::test]
+async fn only_a_stale_index_lock_is_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let (repo, [_, last], packs) = one_pack(root.path(), 2).await;
+    let lock = repo.path().join("objects/pack/multi-pack-index.lock");
+    let file = std::fs::File::create(&lock).unwrap();
+    let commit = last.parse().unwrap();
+    assert!(repo.write_verified_midx(&packs, commit, ()).await.is_err());
+    assert!(lock.exists(), "a live writer keeps its lock");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_hours(2);
+    file.set_modified(old).unwrap();
+    repo.write_verified_midx(&packs, commit, ()).await.unwrap();
+}
+
+/// A sync writes the index of a history pack, and a stopped writer must not block it either.
+#[tokio::test]
+async fn only_a_stale_index_lock_is_removed_for_a_history_pack() {
+    let root = tempfile::tempdir().unwrap();
+    let (repo, _, packs) = one_pack(root.path(), 2).await;
+    let history = repo
+        .pack_path(packs.first().unwrap())
+        .with_extension("history");
+    std::fs::write(history, "0".repeat(40)).unwrap();
+    repo.refresh().unwrap();
+    let lock = repo.path().join("objects/pack/multi-pack-index.lock");
+    let file = std::fs::File::create(&lock).unwrap();
+    repo.write_history_midx().await.unwrap_err();
+    assert!(lock.exists(), "a live writer keeps its lock");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_hours(2);
+    file.set_modified(old).unwrap();
+    repo.write_history_midx().await.unwrap();
+    assert!(repo.path().join("objects/pack/multi-pack-index").is_file());
+}
+
+/// A `git` first in `PATH` that fails `rev-list --test-bitmap` with the text of the file
+/// `answer`. Like Git, it gives a translated text in another locale.
+#[cfg(unix)]
+const BITMAP_ANSWER: &str = r#"#!/bin/sh
+tools="${PATH%%:*}"
+PATH="${PATH#*:}"
+case " $* " in *" --test-bitmap "*)
+  [ "$LC_ALL" = C ] || { echo "fatal: aucun bitmap" >&2; exit 128; }
+  cat "$tools/answer" >&2
+  exit 128;;
+esac
+exec git "$@"
+"#;
+
+/// Only a tip without its own bitmap is harmless. A bitmap that disagrees with the graph
+/// would give a client an incomplete pack, and Git uses each bitmap that it finds.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bitmap_that_fails_its_graph_walk_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = std::env::var("PATH").unwrap();
+    let tools = std::path::PathBuf::from(path.split(':').next().unwrap());
+    if !tools.join("answers-test-bitmap").exists() {
+        let tools = tempfile::tempdir().unwrap();
+        std::fs::write(tools.path().join("answers-test-bitmap"), "").unwrap();
+        let git = tools.path().join("git");
+        std::fs::write(&git, BITMAP_ANSWER).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A child of another test can hold the file open for writing until its exec.
+        while let Err(e) = std::process::Command::new(&git).arg("version").output() {
+            assert_eq!(e.kind(), std::io::ErrorKind::ExecutableFileBusy);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The process of the other tests keeps its `PATH`.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_bitmap_that_fails_its_graph_walk_is_refused"])
+            .env("PATH", format!("{}:{path}", tools.path().display()))
+            .env("LC_ALL", "fr_FR.UTF-8")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&child.stdout);
+        let passed = child.status.success() && text.contains("1 passed");
+        assert!(passed, "{text}{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (repo, [_, last], packs) = one_pack(root.path(), 2).await;
+    let commit: walgit_git::ObjectId = last.parse().unwrap();
+    let no_own_bitmap = format!("fatal: commit '{commit}' doesn't have an indexed bitmap");
+    let index = repo.path().join("objects/pack/multi-pack-index");
+    for (answer, accepted) in [
+        (no_own_bitmap.clone(), true),
+        ("fatal: failed to load bitmap indexes".into(), false),
+        ("fatal: revision walk setup failed".into(), false),
+        ("fatal: mismatch in bitmap results".into(), false),
+        // The next good write makes the bitmap again.
+        (no_own_bitmap, true),
+    ] {
+        std::fs::write(tools.join("answer"), &answer).unwrap();
+        let result = repo.write_verified_midx(&packs, commit, ()).await;
+        assert_eq!(result.is_ok(), accepted, "{answer}: {result:?}");
+        let files = std::fs::read_dir(index.parent().unwrap()).unwrap();
+        let mut names = files.map(|e| e.unwrap().file_name().into_string().unwrap());
+        let bitmap = names.any(|n| n.starts_with("multi-pack-index-") && n.ends_with(".bitmap"));
+        assert_eq!(bitmap, accepted, "{answer}: the bitmap file");
+        assert!(index.is_file(), "{answer}: the index stays");
     }
 }

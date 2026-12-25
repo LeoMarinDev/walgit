@@ -2,6 +2,9 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use tracing::warn;
 
 use crate::{GitError, LocalRepo, ObjectId, ge, git_command};
 
@@ -36,6 +39,52 @@ fn checked(command: &mut Command, input: Option<&[u8]>) -> Result<(), GitError> 
         });
     }
     Ok(())
+}
+
+/// Remove a `multi-pack-index.lock` left behind by a crashed writer.
+///
+/// The age is the only check. Git holds the lock for the complete write, and it does
+/// not touch the file while it computes the bitmap. A live write of more than one hour
+/// thus loses its lock to a second writer; `verify_files` then refuses a mix of files.
+pub(crate) fn clear_stale_midx_lock(repo: &LocalRepo) {
+    let lock = repo.path().join("objects/pack/multi-pack-index.lock");
+    let Ok(meta) = std::fs::metadata(&lock) else {
+        return;
+    };
+    let stale = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age > Duration::from_hours(1));
+    if stale {
+        let _ = std::fs::remove_file(&lock);
+    }
+}
+
+/// Walk the graph from `commit` and compare the result with the bitmap.
+///
+/// Git's bitmap writer selects a subset of commits, so a branch tip is not guaranteed
+/// to have a bitmap. That leaves ordinary traversal available and must not fail the
+/// caller's pack lifecycle. Each other failure can be a bitmap that disagrees with the
+/// graph, which would give a client an incomplete pack.
+fn test_bitmap(repo: &LocalRepo, commit: &ObjectId) -> Result<(), GitError> {
+    let walk = checked(
+        git_command()
+            .env("LC_ALL", "C") // the text of the error is compared below
+            .arg("-C")
+            .arg(repo.path())
+            .args(["rev-list", "--test-bitmap", &commit.to_string()]),
+        None,
+    );
+    match walk {
+        Err(GitError::Subprocess { stderr, .. })
+            if stderr.contains("doesn't have an indexed bitmap") =>
+        {
+            warn!(%commit, "no MIDX bitmap for this commit; ordinary traversal remains active");
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 fn file_digest(path: &Path, kind: gix_hash::Kind) -> Result<ObjectId, GitError> {
@@ -173,6 +222,7 @@ impl LocalRepo {
                     ));
                 }
             }
+            clear_stale_midx_lock(&repo);
             let input = format!("{}\n", names.join("\n"));
             checked(
                 git_command().arg("-C").arg(repo.path()).args([
@@ -191,19 +241,20 @@ impl LocalRepo {
                     .args(["multi-pack-index", "verify"]),
                 None,
             )?;
-            checked(
-                git_command().arg("-C").arg(repo.path()).args([
-                    "rev-list",
-                    "--test-bitmap",
-                    &commit.to_string(),
-                ]),
-                None,
-            )?;
+            if let Err(refused) = test_bitmap(&repo, &commit) {
+                // Git uses each bitmap that it finds. The index stays: it passed its own check,
+                // and a reader can have it open.
+                if let Err(error) = std::fs::remove_file(&verified.bitmap_path) {
+                    let path = verified.bitmap_path.display();
+                    warn!(%path, %error, "a refused MIDX bitmap stays on the disk");
+                }
+                return Err(refused);
+            }
             checked(
                 git_command().arg("-C").arg(repo.path()).args([
                     "config",
                     "pack.allowPackReuse",
-                    "multi",
+                    "single",
                 ]),
                 None,
             )?;

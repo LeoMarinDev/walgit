@@ -2404,6 +2404,7 @@ impl LocalRepo {
             .ok_or_else(|| GitError::InvalidInput("no pack names".into()))?
             .clone();
         let input = format!("{}\n", names.join("\n"));
+        midx::clear_stale_midx_lock(self);
         let out = git_command()
             .current_dir(&self.inner.path)
             .env("GIT_DIR", &self.inner.path)

@@ -162,9 +162,12 @@ removes its scratch at its end. A sweep removes the scratch of a stopped unit at
 pass and before each new copy: it needs the kernel lock of the attempt, and a journal that is younger than 24
 hours protects the attempt that it names.
 
-Maintain a real MIDX bitmap for segmented native Git reuse and verify that a bitmap was produced. Set native
-`pack.allowPackReuse=multi`; a successful MIDX command or ordinary `true` setting is insufficient evidence.
-A failed MIDX write does not stop a unit before its seal; reads then use the ordinary traversal.
+Maintain a real MIDX bitmap for segmented native Git reuse and verify that a bitmap was produced; a successful
+MIDX command is insufficient evidence. A bitmap that fails its graph walk is removed, because Git uses each
+bitmap that it finds. A failed MIDX write does not stop a unit before its seal; reads then use the ordinary
+traversal. Set native `pack.allowPackReuse=single`: Git 2.47.3 with `multi` can write a pack with wrong delta
+offsets, which a client cannot index. Each `git` process also gets the value as an argument, so a copy that
+still has `multi` in its configuration does not use it.
 A repository with an absent-blob record gets no MIDX bitmap, because Git needs the full closure to write one.
 Side-files accelerate reads but never establish object existence by themselves.
 
