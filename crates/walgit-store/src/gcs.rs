@@ -12,9 +12,11 @@ use futures::StreamExt;
 
 use google_cloud_auth::credentials::Builder as AuthBuilder;
 use google_cloud_gax::error::rpc::Code;
+use google_cloud_gax::retry_policy::{NeverRetry, RetryPolicyExt};
 use google_cloud_storage::builder::storage::SignedUrlBuilder;
 use google_cloud_storage::client::{Storage, StorageControl};
 use google_cloud_storage::model_ext::ReadRange;
+use google_cloud_storage::read_resume_policy::ReadResumePolicyExt;
 use google_cloud_storage::signed_url::UrlStyle;
 use google_cloud_storage::streaming_source::StreamingSource;
 
@@ -33,11 +35,11 @@ const LIST_PAGE_SIZE: i32 = 1000;
 /// Per-call deadlines. A GCS call that neither answers nor fails must not hang a
 /// request forever (seen in prod: one metadata GET took 27 minutes and the
 /// request with it). Every RPC below is bounded; a timed-out call surfaces as
-/// [`StoreError::Retryable`] ("exceeded deadline") so the caller fails fast
-/// (503) or retries. Metadata/control calls are quick (p99 ~80 ms); body reads
-/// and uploads get time proportional to their size.
-/// Mid-stream resumes per bulk read before the error is surfaced.
-const BULK_RESUME_ATTEMPTS: u32 = 5;
+/// [`StoreError::Retryable`] ("exceeded deadline") so the caller answers 503
+/// or retries. A deadline limits one attempt: a metadata read that times out in
+/// each of its `store.max_retries` + 1 attempts takes about 99 s with the default
+/// of 8. Metadata/control calls are quick (p99 ~80 ms); body reads and uploads get
+/// time proportional to their size.
 const META_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 const READ_OPEN_DEADLINE: std::time::Duration = std::time::Duration::from_mins(1);
 /// Per chunk of a streaming body read (not the whole stream).
@@ -45,8 +47,6 @@ const READ_CHUNK_DEADLINE: std::time::Duration = std::time::Duration::from_mins(
 const PUT_MIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Uploads get this many bytes per second on top of `PUT_MIN_DEADLINE` (1 MiB/s floor).
 const PUT_BYTES_PER_SEC: u64 = 1024 * 1024;
-/// Idempotent metadata reads that time out are retried once after a short jittered pause.
-const READ_RETRIES: u32 = 1;
 
 fn put_deadline(bytes: u64) -> std::time::Duration {
     PUT_MIN_DEADLINE + std::time::Duration::from_secs(bytes / PUT_BYTES_PER_SEC)
@@ -66,8 +66,8 @@ fn deadline_error(op: &str, key: &str, deadline: std::time::Duration) -> StoreEr
 
 /// Run a GCS call under `deadline`; the client error keeps its meaning through
 /// `map_error` (`NotFound` / `PreconditionFailed` / `NotModified`), a timeout becomes
-/// [`deadline_error`]. `retries` extra attempts are made only when the deadline
-/// fired (the call is idempotent for every caller that passes > 0).
+/// [`deadline_error`]. `retries` extra attempts are made for deadlines and
+/// transient service errors (the call is idempotent for every caller that passes > 0).
 async fn call<T, F, Fut>(
     op: &'static str,
     key: &str,
@@ -83,6 +83,9 @@ where
     loop {
         match tokio::time::timeout(deadline, make()).await {
             Ok(Ok(v)) => return Ok(v),
+            Ok(Err(e)) if is_retryable(&e) && attempt < retries => {
+                tracing::warn!(op, key, attempt, error = %e, "retrying transient gcs error");
+            }
             Ok(Err(e)) => return Err(GcsCallError::Gcs(e)),
             Err(_) => {
                 if attempt >= retries {
@@ -95,17 +98,15 @@ where
                     deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
                     "gcs call exceeded deadline, retrying"
                 );
-                attempt += 1;
-                let jitter = 100
-                    + u64::from(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.subsec_nanos())
-                            % 400,
-                    );
-                tokio::time::sleep(std::time::Duration::from_millis(jitter)).await;
             }
         }
+        let delay = crate::util::backoff(
+            attempt,
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(2),
+        );
+        attempt += 1;
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -159,6 +160,7 @@ pub struct GcsStore {
     bucket_resource: String, // "projects/_/buckets/{bucket}"
     signing_signer: Option<google_cloud_auth::signer::Signer>,
     signing_service_account: Option<String>,
+    max_retries: u32,
 }
 
 impl GcsStore {
@@ -211,6 +213,7 @@ impl GcsStore {
 
         let control = StorageControl::builder()
             .with_endpoint(endpoint)
+            .with_retry_policy(NeverRetry)
             .build()
             .await?;
 
@@ -234,6 +237,7 @@ impl GcsStore {
             bucket_resource,
             signing_signer,
             signing_service_account: cfg.gcs.signing_service_account.clone(),
+            max_retries: cfg.max_retries,
         })
     }
 
@@ -266,6 +270,7 @@ impl GcsStore {
             permits: self.bulk_permits.clone(),
             endpoint: std::env::var("WALGIT_GCS_HTTP_ENDPOINT")
                 .unwrap_or_else(|_| "https://storage.googleapis.com".into()),
+            max_retries: self.max_retries,
         }
     }
 
@@ -335,7 +340,7 @@ impl GcsStore {
         let req = google_cloud_storage::model::GetObjectRequest::new()
             .set_bucket(self.bucket_resource.clone())
             .set_object(key.to_owned());
-        match call("head", key, META_DEADLINE, READ_RETRIES, || {
+        match call("head", key, META_DEADLINE, self.max_retries, || {
             self.control.get_object().with_request(req.clone()).send()
         })
         .await
@@ -352,9 +357,10 @@ impl GcsStore {
     /// response body", a chunk deadline — prod 2026-08-21 ×6, aborting a
     /// history-pack install) the wrapper re-issues the request for the bytes
     /// not yet delivered (`Range: bytes=<pos>-<end>`, pinned to the same
-    /// generation so a rewritten object can never be spliced), up to
-    /// `BULK_RESUME_ATTEMPTS` times with jittered backoff.
-    /// `walgit_remote_chunk_retries_total` counts the resumes.
+    /// generation so a rewritten object can never be spliced). A first request
+    /// that fails with a transient error repeats too. Both share the limit
+    /// `store.max_retries`, with jittered backoff.
+    /// `walgit_remote_chunk_retries_total` counts the extra attempts.
     async fn bulk_http_read(
         &self,
         key: &str,
@@ -381,7 +387,17 @@ impl BulkHttp {
             attempts: u32,
         }
 
-        let (size, generation, first) = self.open(key, range.clone(), if_generation_match).await?;
+        let mut attempts = 0;
+        let (size, generation, first) = loop {
+            match self.open(key, range.clone(), if_generation_match).await {
+                Err(e) if e.is_retryable() && attempts < self.max_retries => {
+                    attempts += 1;
+                    tracing::warn!(key, attempt = attempts, error = %e, "gcs bulk read failed before its body; retrying");
+                    bulk_retry_pause(attempts).await;
+                }
+                opened => break opened?,
+            }
+        };
         let end = range.as_ref().map_or(size, |r| r.end);
         let start = range.as_ref().map_or(0, |r| r.start);
         let this = self.clone();
@@ -390,7 +406,7 @@ impl BulkHttp {
         let st = St {
             inner: first,
             pos: start,
-            attempts: 0,
+            attempts,
         };
         let body: ByteStream = Box::pin(futures::stream::unfold(
             (st, this, key_owned),
@@ -402,7 +418,7 @@ impl BulkHttp {
                             return Some((Ok(b), (st, this, key)));
                         }
                         None => {
-                            if end > 0 && st.pos < end && st.attempts < BULK_RESUME_ATTEMPTS {
+                            if end > 0 && st.pos < end && st.attempts < this.max_retries {
                                 // Short body without an error: resume too.
                                 tracing::warn!(key = %key, pos = st.pos, end, "gcs bulk read ended early; resuming");
                             } else {
@@ -410,22 +426,18 @@ impl BulkHttp {
                             }
                         }
                         Some(Err(e)) => {
-                            if st.attempts >= BULK_RESUME_ATTEMPTS || st.pos >= end {
+                            if st.attempts >= this.max_retries || st.pos >= end {
                                 return Some((Err(e), (st, this, key)));
                             }
                             tracing::warn!(key = %key, pos = st.pos, end, attempt = st.attempts + 1, error = %e, "gcs bulk read failed mid-stream; resuming from the bytes received");
                         }
                     }
                     st.attempts += 1;
-                    metrics::counter!("walgit_remote_chunk_retries_total").increment(1);
-                    let backoff = std::time::Duration::from_millis(
-                        200 * (1u64 << st.attempts.min(5)) + rand::random::<u64>() % 250,
-                    );
-                    tokio::time::sleep(backoff).await;
+                    bulk_retry_pause(st.attempts).await;
                     match this.open(&key, Some(st.pos..end), generation).await {
                         Ok((_, _, s)) => st.inner = s,
                         Err(e) => {
-                            if st.attempts >= BULK_RESUME_ATTEMPTS {
+                            if st.attempts >= this.max_retries {
                                 return Some((Err(e), (st, this, key)));
                             }
                             // Try again after the next backoff (loop: inner is exhausted → None arm).
@@ -437,6 +449,15 @@ impl BulkHttp {
         ));
         Ok((size, generation, body))
     }
+}
+
+/// Count one extra attempt of a bulk read and wait before it. `attempt` starts at 1.
+async fn bulk_retry_pause(attempt: u32) {
+    metrics::counter!("walgit_remote_chunk_retries_total").increment(1);
+    let backoff = std::time::Duration::from_millis(
+        200 * (1u64 << attempt.min(5)) + rand::random::<u64>() % 250,
+    );
+    tokio::time::sleep(backoff).await;
 }
 
 /// The bulk HTTPS read path, detached from the store so a body stream can
@@ -451,12 +472,13 @@ pub(crate) struct BulkHttp {
     /// JSON API endpoint (`https://storage.googleapis.com`; tests point it at
     /// a local server that cuts bodies).
     endpoint: String,
+    max_retries: u32,
 }
 
 impl BulkHttp {
     /// Test constructor: no credentials, any endpoint.
     #[cfg(test)]
-    pub(crate) fn for_tests(endpoint: String, bucket: String) -> Self {
+    pub(crate) fn for_tests(endpoint: String, bucket: String, max_retries: u32) -> Self {
         BulkHttp {
             clients: vec![reqwest::Client::new()],
             next: std::sync::Arc::default(),
@@ -464,6 +486,7 @@ impl BulkHttp {
             bucket,
             permits: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
             endpoint,
+            max_retries,
         }
     }
 
@@ -515,7 +538,7 @@ impl BulkHttp {
             );
         }
         let resp = match tokio::time::timeout(READ_OPEN_DEADLINE, req.send()).await {
-            Ok(r) => r.map_err(StoreError::other)?,
+            Ok(r) => r.map_err(StoreError::retryable)?,
             Err(_) => return Err(deadline_error("read", key, READ_OPEN_DEADLINE)),
         };
         let status = resp.status();
@@ -591,7 +614,7 @@ impl GcsStore {
             return Ok(self.bulk_http_read(key, range, None).await?.2);
         }
         let (client, permit) = self.data_client(key, range.is_some()).await;
-        let mut builder = client.read_object(self.bucket_resource.clone(), key.to_owned());
+        let mut builder = small_read(client, &self.bucket_resource, key, self.max_retries);
         if let Some(ref r) = range {
             builder = builder.set_read_range(range_to_read_range(r));
         }
@@ -687,7 +710,7 @@ impl ObjectStore for GcsStore {
                     .set_object(key.to_owned())
                     .set_if_generation_not_match(generation);
 
-                let result = match call("get", key, META_DEADLINE, READ_RETRIES, || {
+                let result = match call("get", key, META_DEADLINE, self.max_retries, || {
                     self.control.get_object().with_request(req.clone()).send()
                 })
                 .await
@@ -738,7 +761,7 @@ impl ObjectStore for GcsStore {
             return Ok(GetResult::Object { meta, body });
         }
         let (client, permit) = self.data_client(key, opts.range.is_some()).await;
-        let mut builder = client.read_object(self.bucket_resource.clone(), key.to_owned());
+        let mut builder = small_read(client, &self.bucket_resource, key, self.max_retries);
 
         if let Some(v) = &opts.if_match {
             if let Some(generation) = parse_generation(v) {
@@ -777,7 +800,7 @@ impl ObjectStore for GcsStore {
         let req = google_cloud_storage::model::GetObjectRequest::new()
             .set_bucket(self.bucket_resource.clone())
             .set_object(key.to_owned());
-        match call("head", key, META_DEADLINE, READ_RETRIES, || {
+        match call("head", key, META_DEADLINE, self.max_retries, || {
             self.control.get_object().with_request(req.clone()).send()
         })
         .await
@@ -914,6 +937,7 @@ impl ObjectStore for GcsStore {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<ObjectMeta>>(32);
         let control = self.control.clone();
         let bucket_resource = self.bucket_resource.clone();
+        let max_retries = self.max_retries;
         let prefix = prefix.to_owned();
         let start_after = start_after.map(std::borrow::ToOwned::to_owned);
 
@@ -938,7 +962,7 @@ impl ObjectStore for GcsStore {
                 }
 
                 let list_key = format!("{prefix}/list");
-                let resp = match call("list", &list_key, META_DEADLINE, READ_RETRIES, || {
+                let resp = match call("list", &list_key, META_DEADLINE, max_retries, || {
                     control.list_objects().with_request(req.clone()).send()
                 })
                 .await
@@ -991,7 +1015,7 @@ impl ObjectStore for GcsStore {
                 "list_prefixes",
                 &list_key,
                 META_DEADLINE,
-                READ_RETRIES,
+                self.max_retries,
                 || self.control.list_objects().with_request(req.clone()).send(),
             )
             .await
@@ -1069,6 +1093,26 @@ fn range_to_read_range(range: &std::ops::Range<u64>) -> ReadRange {
     let offset = range.start;
     let limit = range.end.saturating_sub(range.start);
     ReadRange::segment(offset, limit)
+}
+
+/// A read through the client library, which resumes a broken body itself. The body resumes
+/// at most `max_retries` times, and each request makes at most `max_retries` extra attempts.
+fn small_read(
+    client: &Storage,
+    bucket_resource: &str,
+    key: &str,
+    max_retries: u32,
+) -> google_cloud_storage::builder::storage::ReadObject {
+    let attempts = max_retries.saturating_add(1);
+    client
+        .read_object(bucket_resource, key)
+        .with_retry_policy(
+            google_cloud_storage::retry_policy::RetryableErrors.with_attempt_limit(attempts),
+        )
+        // The library counts an interruption before it asks this policy, so 1 permits none.
+        .with_read_resume_policy(
+            google_cloud_storage::read_resume_policy::Recommended.with_attempt_limit(attempts),
+        )
 }
 
 /// Convert the crate's `ReadObjectResponse` into our `ByteStream`.
@@ -1226,6 +1270,63 @@ fn map_error(key: &str, e: google_cloud_storage::Error) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn metadata_read_retry_budget_is_extra_attempts() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = attempts.clone();
+        let result = call(
+            "head",
+            "k",
+            std::time::Duration::from_secs(1),
+            2,
+            move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err::<(), _>(google_cloud_gax::error::Error::service(
+                        google_cloud_gax::error::rpc::Status::default()
+                            .set_code(Code::Unavailable)
+                            .set_message("503"),
+                    ))
+                }
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "initial read plus two configured retries"
+        );
+
+        attempts.store(0, std::sync::atomic::Ordering::SeqCst);
+        let seen = attempts.clone();
+        let result = call(
+            "delete",
+            "k",
+            std::time::Duration::from_secs(1),
+            0,
+            move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err::<(), _>(google_cloud_gax::error::Error::service(
+                        google_cloud_gax::error::rpc::Status::default()
+                            .set_code(Code::Unavailable)
+                            .set_message("503"),
+                    ))
+                }
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a zero retry budget makes exactly one attempt"
+        );
+    }
 
     #[test]
     fn gen_version_formats_decimal() {
@@ -1509,6 +1610,108 @@ mod resume_tests {
     use futures::StreamExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    const BUSY: &str = "503 Busy\r\nContent-Length: 0\r\n\r\n";
+    const WHOLE: &str = "200 OK\r\nContent-Length: 9\r\nx-goog-generation: 7\r\n\r\n012345678";
+    /// The connection closes after 5 of the 9 bytes.
+    const CUT: &str = "200 OK\r\nContent-Length: 9\r\nx-goog-generation: 7\r\n\r\n01234";
+    /// The answer to a resume after `CUT`, and the same one closed after 2 of its 4 bytes.
+    const REST: &str = "206 Partial Content\r\nContent-Length: 4\r\n\
+        Content-Range: bytes 5-8/9\r\nx-goog-generation: 7\r\n\r\n5678";
+    const CUT_REST: &str = "206 Partial Content\r\nContent-Length: 4\r\n\
+        Content-Range: bytes 5-8/9\r\nx-goog-generation: 7\r\n\r\n56";
+
+    /// A "GCS" that gives one answer to each connection, in order. The count is the requests.
+    async fn answering(answers: &'static [&'static str]) -> (String, std::sync::Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            for answer in answers {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                assert!(sock.read(&mut buf).await.unwrap() > 0);
+                seen.fetch_add(1, Ordering::SeqCst);
+                let answer = format!(
+                    "HTTP/1.1 {}",
+                    answer.replacen("\r\n", "\r\nConnection: close\r\n", 1)
+                );
+                sock.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (endpoint, requests)
+    }
+
+    async fn whole_body(body: ByteStream) -> Result<Bytes> {
+        crate::util::collect(body, 0).await
+    }
+
+    /// The open and the body of one bulk read share `store.max_retries`.
+    #[tokio::test]
+    async fn a_failed_open_of_a_bulk_read_uses_the_retry_limit() {
+        let cases: [(u32, &'static [&'static str], bool, usize); 5] = [
+            (0, &[BUSY, WHOLE], false, 1),
+            // The connection closes before the answer is complete.
+            (1, &["", WHOLE], true, 2),
+            (1, &[BUSY, WHOLE], true, 2),
+            (1, &[BUSY, CUT, REST], false, 2),
+            (2, &[BUSY, CUT, REST], true, 3),
+        ];
+        let mut wrong = Vec::new();
+        for (max_retries, answers, complete, expected) in cases {
+            let (endpoint, requests) = answering(answers).await;
+            let bulk = BulkHttp::for_tests(endpoint, "b".into(), max_retries);
+            let read = match bulk.read("k", None, None).await {
+                Ok((_, _, body)) => whole_body(body).await,
+                Err(e) => Err(e),
+            };
+            let made = requests.load(Ordering::SeqCst);
+            let right = match &read {
+                Ok(body) => complete && body == "012345678",
+                Err(e) => !complete && e.is_retryable(),
+            };
+            if !right || made != expected {
+                wrong.push(format!(
+                    "max_retries {max_retries}: {made} requests, {read:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A small object goes through the client library, which resumes a broken body itself.
+    #[tokio::test]
+    async fn a_broken_body_of_a_small_object_uses_the_retry_limit() {
+        let cases: [(u32, &'static [&'static str], bool, usize); 3] = [
+            (0, &[CUT, REST], false, 1),
+            (1, &[CUT, REST], true, 2),
+            (1, &[CUT, CUT_REST, REST], false, 2),
+        ];
+        let mut wrong = Vec::new();
+        for (max_retries, answers, complete, expected) in cases {
+            let (endpoint, requests) = answering(answers).await;
+            let client = Storage::builder()
+                .with_endpoint(endpoint)
+                .with_credentials(google_cloud_auth::credentials::anonymous::Builder::new().build())
+                .build()
+                .await
+                .unwrap();
+            let answer = small_read(&client, "projects/_/buckets/b", "k", max_retries)
+                .send()
+                .await
+                .unwrap();
+            let read = whole_body(unfold_response("k", answer, None)).await;
+            let made = requests.load(Ordering::SeqCst);
+            if read.is_ok() != complete || made != expected {
+                wrong.push(format!(
+                    "max_retries {max_retries}: {made} requests, {read:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A "GCS" that serves a 3000-byte object but cuts the connection after
     /// 1000 bytes of the FIRST two responses; honours `Range` and
     /// `ifGenerationMatch`. The resuming reader must deliver all 3000 bytes
@@ -1582,7 +1785,7 @@ mod resume_tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let bulk = BulkHttp::for_tests(format!("http://{addr}"), "b".into());
+        let bulk = BulkHttp::for_tests(format!("http://{addr}"), "b".into(), 2);
         let (size, generation, mut body) = bulk.read("k", None, None).await.unwrap();
         assert_eq!((size, generation), (3000, Some(7)));
         let mut got = Vec::new();

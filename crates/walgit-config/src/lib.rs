@@ -236,6 +236,8 @@ pub struct StoreConfig {
     pub prefix: String,
     pub gcs: GcsConfig,
     pub s3: S3Config,
+    /// Extra attempts for a read that fails with a transient error; zero gives one attempt. GCS
+    /// also resumes an interrupted body within this limit, S3 does not. Writes do not use it.
     pub max_retries: u32,
     /// Objects larger than this use resumable/multipart upload.
     pub multipart_threshold: ByteSize,

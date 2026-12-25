@@ -56,14 +56,59 @@ use crate::{
     Result, StoreError, Version, util,
 };
 
+/// Attempts for each write. No caller repeats a failed write, so one 503 must
+/// not end a push. A repeat can turn a landed conditional write into a 412;
+/// the manifest CAS and the leases read back what is stored to resolve it.
+const WRITE_ATTEMPTS: u32 = 3;
+
 /// S3-compatible object store.
 pub struct S3Store {
+    /// Writes, with [`WRITE_ATTEMPTS`]. `store.max_retries` does not apply.
     client: S3Client,
+    /// Idempotent metadata reads use the configured retry budget.
+    read_client: S3Client,
     bucket: String,
     /// reqwest client for streaming GETs via presigned URLs.
     http: reqwest::Client,
     multipart_threshold: u64,
     multipart_part_size: u64,
+    max_retries: u32,
+}
+
+/// The client for writes and the client for metadata reads.
+fn clients(
+    cfg: &walgit_config::S3Config,
+    creds: &aws_sdk_s3::config::Credentials,
+    max_retries: u32,
+) -> (S3Client, S3Client) {
+    let config = |retry_config| {
+        let mut config = aws_sdk_s3::Config::builder()
+            .region(aws_sdk_s3::config::Region::new(cfg.region.clone()))
+            .credentials_provider(creds.clone())
+            .force_path_style(cfg.force_path_style)
+            .retry_config(retry_config)
+            .behavior_version_latest();
+        if !cfg.endpoint.is_empty() {
+            config = config.endpoint_url(&cfg.endpoint);
+        }
+        config
+    };
+    let retries = aws_sdk_s3::config::retry::RetryConfig::standard;
+    // The SDK limits the retries of all clients of one partition with one quota. Failed
+    // reads must not use the quota of the writes: a push would then end at its first 503.
+    let read_partition = aws_sdk_s3::config::retry::RetryPartition::new("walgit-read");
+    let writes = config(retries().with_max_attempts(WRITE_ATTEMPTS));
+    let reads = config(
+        retries()
+            .with_max_attempts(max_retries.saturating_add(1))
+            .with_initial_backoff(std::time::Duration::from_millis(100))
+            .with_max_backoff(std::time::Duration::from_secs(2)),
+    )
+    .retry_partition(read_partition);
+    (
+        S3Client::from_conf(writes.build()),
+        S3Client::from_conf(reads.build()),
+    )
 }
 
 impl S3Store {
@@ -86,27 +131,17 @@ impl S3Store {
             &secret_key,
             std::env::var("AWS_SESSION_TOKEN").ok(),
         );
-        let region = aws_sdk_s3::config::Region::new(cfg.s3.region.clone());
-
-        let mut s3_config = aws_sdk_s3::Config::builder()
-            .region(region)
-            .credentials_provider(creds)
-            .force_path_style(cfg.s3.force_path_style)
-            .behavior_version_latest();
-
-        if !cfg.s3.endpoint.is_empty() {
-            s3_config = s3_config.endpoint_url(&cfg.s3.endpoint);
-        }
-
-        let client = S3Client::from_conf(s3_config.build());
+        let (client, read_client) = clients(&cfg.s3, &creds, cfg.max_retries);
         let http = reqwest::Client::builder().build()?;
 
         Ok(S3Store {
             client,
+            read_client,
             bucket: cfg.bucket.clone(),
             http,
             multipart_threshold: cfg.multipart_threshold.as_u64(),
             multipart_part_size: cfg.multipart_part_size.as_u64(),
+            max_retries: cfg.max_retries,
         })
     }
 
@@ -118,9 +153,6 @@ impl S3Store {
     // ---- GET via presigned URL + reqwest (true streaming) ---------------
 
     async fn presigned_get(&self, key: &str, opts: &GetOptions) -> Result<reqwest::Response> {
-        let presigning = PresigningConfig::expires_in(Duration::from_mins(1))
-            .map_err(|e| StoreError::other(anyhow::anyhow!("presigning config: {e}")))?;
-
         let mut builder = self.client.get_object().bucket(&self.bucket).key(key);
 
         if let Some(v) = &opts.if_none_match {
@@ -133,19 +165,54 @@ impl S3Store {
             builder = builder.range(Self::range_header(r));
         }
 
-        let presigned = builder
-            .presigned(presigning)
-            .await
-            .map_err(|e| StoreError::other(anyhow::anyhow!("presigning get: {e}")))?;
+        let mut attempt = 0u32;
+        loop {
+            // Sign each attempt: the attempts together can take longer than one URL is valid.
+            let presigning = PresigningConfig::expires_in(Duration::from_mins(1))
+                .map_err(|e| StoreError::other(anyhow::anyhow!("presigning config: {e}")))?;
+            let presigned = builder
+                .clone()
+                .presigned(presigning)
+                .await
+                .map_err(|e| StoreError::other(anyhow::anyhow!("presigning get: {e}")))?;
 
-        let mut req = self.http.get(presigned.uri());
-        for (name, value) in presigned.headers() {
-            req = req.header(name, value);
+            let mut req = self.http.get(presigned.uri());
+            for (name, value) in presigned.headers() {
+                req = req.header(name, value);
+            }
+            match req.send().await {
+                Ok(response)
+                    if matches!(response.status().as_u16(), 429 | 500..=599)
+                        && attempt < self.max_retries =>
+                {
+                    tracing::warn!(
+                        key,
+                        attempt,
+                        status = %response.status(),
+                        "retrying transient s3 get"
+                    );
+                }
+                Ok(response) => return Ok(response),
+                // The text of the error has the signed URL, which gives access to the object.
+                Err(error) if attempt < self.max_retries => {
+                    let error = error.without_url();
+                    tracing::warn!(key, attempt, %error, "retrying failed s3 get");
+                }
+                Err(error) => {
+                    let error = error.without_url();
+                    return Err(StoreError::retryable(anyhow::anyhow!(
+                        "s3 get http: {error}"
+                    )));
+                }
+            }
+            let delay = util::backoff(
+                attempt,
+                std::time::Duration::from_millis(100),
+                std::time::Duration::from_secs(2),
+            );
+            attempt += 1;
+            tokio::time::sleep(delay).await;
         }
-
-        req.send()
-            .await
-            .map_err(|e| StoreError::retryable(anyhow::anyhow!("s3 get http: {e}")))
     }
 
     fn get_result_from_response(key: &str, resp: reqwest::Response) -> Result<GetResult> {
@@ -265,8 +332,9 @@ fn is_transient_status(status: u16) -> bool {
 
 /// Whether an SDK failure is worth another attempt at walgit's layer.
 ///
-/// The SDK retries transient failures itself (standard mode, three attempts)
-/// and surfaces what it could not absorb — but those leftovers are still
+/// The SDK retries transient failures itself (standard mode: [`WRITE_ATTEMPTS`]
+/// for a write, `store.max_retries` + 1 attempts for a HEAD or a LIST) and
+/// surfaces what it could not absorb — but those leftovers are still
 /// transient, and walgit has its own, longer-horizon retry above them:
 /// `coord::cas_update` backs off and re-reads the manifest on `Retryable`, and
 /// `smart::wal_err` turns it into a 503 the git client can retry rather than a
@@ -340,7 +408,7 @@ impl ObjectStore for S3Store {
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>> {
         let resp = self
-            .client
+            .read_client
             .head_object()
             .bucket(&self.bucket)
             .key(key)
@@ -479,7 +547,7 @@ impl ObjectStore for S3Store {
         prefix: &str,
         start_after: Option<&str>,
     ) -> BoxStream<'static, Result<ObjectMeta>> {
-        let client = self.client.clone();
+        let client = self.read_client.clone();
         let bucket = self.bucket.clone();
         let prefix = prefix.to_owned();
         let start_after = start_after.map(std::borrow::ToOwned::to_owned);
@@ -559,7 +627,7 @@ impl ObjectStore for S3Store {
         let mut continuation_token: Option<String> = None;
         loop {
             let mut builder = self
-                .client
+                .read_client
                 .list_objects_v2()
                 .bucket(&self.bucket)
                 .prefix(prefix)
@@ -1010,18 +1078,29 @@ mod tests {
     use aws_sdk_s3::error::SdkError;
     use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error;
     use aws_sdk_s3::operation::put_object::PutObjectError;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A fake S3 that answers every request with one status and error code.
     /// Bound on an ephemeral port; the accept loop dies with the test runtime.
     async fn fake_s3(status: u16, code: &'static str) -> S3Client {
+        let (endpoint, _) = counting_fake_s3(status, code).await;
+        client_for(&endpoint)
+    }
+
+    async fn counting_fake_s3(status: u16, code: &'static str) -> (String, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = attempts.clone();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = seen.clone();
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut buf = [0u8; 8192];
                     let _ = sock.read(&mut buf).await;
+                    seen.fetch_add(1, Ordering::SeqCst);
                     let body = format!(
                         "<?xml version=\"1.0\"?><Error><Code>{code}</Code><Message>fake</Message></Error>"
                     );
@@ -1034,21 +1113,212 @@ mod tests {
                 });
             }
         });
-        client_for(&format!("http://127.0.0.1:{port}"))
+        (format!("http://127.0.0.1:{port}"), attempts)
     }
 
     /// SDK retries are disabled so each test observes exactly the error the
     /// service produced; walgit's own retry layer is what these tests cover.
     fn client_for(endpoint: &str) -> S3Client {
+        client_for_attempts(endpoint, 1)
+    }
+
+    fn client_for_attempts(endpoint: &str, max_attempts: u32) -> S3Client {
         let conf = aws_sdk_s3::config::Config::builder()
             .region(aws_sdk_s3::config::Region::new("us-east-1"))
             .credentials_provider(static_credentials("test", "test", None))
             .endpoint_url(endpoint)
             .force_path_style(true)
-            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+            .retry_config(
+                aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(max_attempts),
+            )
             .behavior_version_latest()
             .build();
         S3Client::from_conf(conf)
+    }
+
+    fn store_for_attempts(endpoint: &str, max_retries: u32) -> S3Store {
+        S3Store {
+            client: client_for_attempts(endpoint, WRITE_ATTEMPTS),
+            read_client: client_for_attempts(endpoint, max_retries.saturating_add(1)),
+            bucket: "b".into(),
+            http: reqwest::Client::new(),
+            multipart_threshold: u64::MAX,
+            multipart_part_size: 8 * 1024 * 1024,
+            max_retries,
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_follow_max_retries_and_writes_keep_their_attempts() {
+        let (endpoint, attempts) = counting_fake_s3(503, "SlowDown").await;
+        let store = store_for_attempts(&endpoint, 2);
+
+        assert!(store.head("k").await.unwrap_err().is_retryable());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        attempts.store(0, Ordering::SeqCst);
+        assert!(
+            store
+                .put(
+                    "k",
+                    PutBody::Bytes(bytes::Bytes::from_static(b"x")),
+                    PutMode::Create.into(),
+                )
+                .await
+                .unwrap_err()
+                .is_retryable()
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        attempts.store(0, Ordering::SeqCst);
+        assert!(store.delete("k", None).await.unwrap_err().is_retryable());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        attempts.store(0, Ordering::SeqCst);
+        assert!(get_error(&store).await.is_retryable());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        let zero = store_for_attempts(&endpoint, 0);
+        attempts.store(0, Ordering::SeqCst);
+        assert!(zero.head("k").await.unwrap_err().is_retryable());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        attempts.store(0, Ordering::SeqCst);
+        assert!(get_error(&zero).await.is_retryable());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    /// The SDK has one retry quota for each partition name in the process.
+    #[tokio::test]
+    async fn failed_reads_leave_the_retry_quota_of_the_writes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let puts = Arc::new(AtomicUsize::new(0));
+        let seen = puts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let read = sock.read(&mut buf).await.unwrap_or(0);
+                    let is_put = buf[..read].starts_with(b"PUT");
+                    let status = if is_put && seen.fetch_add(1, Ordering::SeqCst) > 0 {
+                        "200 OK\r\nETag: \"1\""
+                    } else {
+                        "503 Busy"
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        let cfg = walgit_config::S3Config {
+            endpoint,
+            // The other tests of this process use the quota of their own region.
+            region: "retry-quota".into(),
+            force_path_style: true,
+            ..Default::default()
+        };
+        let (client, read_client) = clients(&cfg, &static_credentials("test", "test", None), 8);
+        let store = S3Store {
+            client,
+            read_client,
+            ..store_for_attempts(&cfg.endpoint, 8)
+        };
+
+        let heads = futures::future::join_all((0..100).map(|_| store.head("k"))).await;
+        assert!(heads.iter().all(Result::is_err));
+        let body = PutBody::Bytes(Bytes::from_static(b"x"));
+        let put = store.put("k", body, PutMode::Create.into()).await;
+        assert!(
+            put.is_ok(),
+            "{put:?} after {} attempts",
+            puts.load(Ordering::SeqCst)
+        );
+    }
+
+    /// A URL is valid for one minute, and the attempts of one GET can take longer.
+    #[tokio::test]
+    async fn each_attempt_of_a_get_signs_its_own_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let store = store_for_attempts(&endpoint, 1);
+        let server = async {
+            let mut dates = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let read = sock.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                let (_, date) = request.split_once("X-Amz-Date=").unwrap();
+                dates.push(date.split(['&', ' ']).next().unwrap().to_owned());
+                // The date of a signature has a resolution of one second.
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                let busy = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                sock.write_all(busy.as_bytes()).await.unwrap();
+            }
+            dates
+        };
+        let both = Box::pin(async { tokio::join!(get_error(&store), server) });
+        let (error, dates) = tokio::time::timeout(Duration::from_secs(30), both)
+            .await
+            .expect("the GET makes a second attempt");
+        assert!(error.is_retryable());
+        assert_ne!(
+            dates[0], dates[1],
+            "the second attempt reuses the first URL"
+        );
+    }
+
+    /// A signed URL gives read access to its object while it is valid.
+    #[tokio::test]
+    async fn no_error_and_no_log_line_of_a_get_has_the_signed_url() {
+        use futures::TryStreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(logs.reopen().unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let store = store_for_attempts(&endpoint, 1);
+        let server = async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            assert!(sock.read(&mut buf).await.unwrap() > 0);
+            let short = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nshort";
+            sock.write_all(short.as_bytes()).await.unwrap();
+        };
+        let both = Box::pin(async { tokio::join!(store.get("k", GetOptions::default()), server) });
+        let (got, ()) = both.await;
+        let GetResult::Object { body, .. } = got.unwrap() else {
+            panic!("the service sends an object");
+        };
+        let broken = body.try_collect::<Vec<_>>().await.unwrap_err();
+        // The server is gone, so the port refuses each attempt.
+        let refused = get_error(&store).await;
+        assert!(broken.is_retryable() && refused.is_retryable());
+
+        let log = std::fs::read_to_string(logs.path()).unwrap();
+        assert!(log.contains("retrying failed s3 get key=\"k\""), "{log}");
+        for text in [format!("{broken:?}"), format!("{refused:?}"), log] {
+            assert!(!text.contains("X-Amz-"), "{text}");
+        }
+    }
+
+    async fn get_error(store: &S3Store) -> StoreError {
+        let got = store.get("k", GetOptions::default()).await;
+        got.err().expect("the fake service fails every request")
     }
 
     async fn put_error(client: &S3Client) -> SdkError<PutObjectError> {
