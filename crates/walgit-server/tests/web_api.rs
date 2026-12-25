@@ -501,6 +501,262 @@ async fn remote_objects_conformance() -> TestResult {
     Ok(())
 }
 
+/// `main` and `other` share no object. Some names on `main` have the form of
+/// `git describe` output (`<text>-g<object id>`) for an object of `other`.
+struct PathFixture {
+    _dir: tempfile::TempDir,
+    main: String,
+    other_commit: String,
+    other_blob: String,
+    dir_blob: String,
+}
+
+fn path_fixture(server: &Server) -> anyhow::Result<PathFixture> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let id = |rev: &str| anyhow::Ok(git_in(dir, &["rev-parse", rev])?.trim().to_string());
+    git_in(dir, &["init", "-q", "-b", "other"])?;
+    std::fs::write(dir.join("other.txt"), "other branch\n")?;
+    git_in(dir, &["add", "."])?;
+    git_in(dir, &["commit", "-q", "-m", "other"])?;
+    let other_commit = id("HEAD")?;
+    let other_blob = id("HEAD:other.txt")?;
+
+    git_in(dir, &["checkout", "-q", "--orphan", "main"])?;
+    git_in(dir, &["rm", "-q", "-r", "-f", "."])?;
+    let described = format!("d-g{other_commit}");
+    std::fs::create_dir_all(dir.join("d"))?;
+    std::fs::create_dir_all(dir.join(&described))?;
+    std::fs::write(dir.join("a.txt"), "a\n")?;
+    std::fs::write(dir.join("d/b.txt"), "b\n")?;
+    std::fs::write(dir.join(&described).join("in.txt"), "in\n")?;
+    std::fs::write(dir.join(format!("real-g{other_blob}")), "real\n")?;
+    std::fs::write(dir.join("s*"), "star\n")?;
+    std::fs::write(dir.join("s1"), "one\n")?;
+    std::fs::write(dir.join("x"), "x\n")?;
+    std::fs::write(dir.join(":y"), "colon\n")?;
+    std::os::unix::fs::symlink("a.txt", dir.join("link"))?;
+    git_in(dir, &["add", "."])?;
+    // A submodule whose commit is in this repository.
+    let gitlink = format!("160000,{other_commit},sub");
+    git_in(dir, &["update-index", "--add", "--cacheinfo", &gitlink])?;
+    git_in(dir, &["commit", "-q", "-m", "main"])?;
+    let main = id("HEAD")?;
+    let dir_blob = id("HEAD:d/b.txt")?;
+    git_in(dir, &["push", "-q", "--mirror", &server.repo_url("o", "r")])?;
+    Ok(PathFixture {
+        _dir: tmp,
+        main,
+        other_commit,
+        other_blob,
+        dir_blob,
+    })
+}
+
+/// Encode each byte that is not alphanumeric. This includes `/`, so the client
+/// does not resolve `.` and `..` before it sends the request.
+fn encoded(path: &str) -> String {
+    use std::fmt::Write as _;
+    path.bytes().fold(String::new(), |mut out, b| {
+        if b.is_ascii_alphanumeric() {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+        out
+    })
+}
+
+/// The text of a blob or the entry names of a tree. `None` is a 404.
+async fn read_path(
+    server: &Server,
+    route: &str,
+    at: &str,
+    path: &str,
+) -> anyhow::Result<Option<Value>> {
+    let url = format!("/o/r/api/{route}/{at}/{}", encoded(path));
+    let (status, text, _) = get(server, &url).await?;
+    let found = match status.as_u16() {
+        404 => None,
+        200 if route == "blob" => Some(serde_json::from_str::<Value>(&text)?["contents"].clone()),
+        200 => {
+            let body: Value = serde_json::from_str(&text)?;
+            let entries = body["entries"].as_array().unwrap();
+            Some(entries.iter().map(|e| e["name"].clone()).collect())
+        }
+        _ => anyhow::bail!("GET {url} -> {status}: {text}"),
+    };
+    if route == "blob" {
+        let (status, raw, _) = get(server, &format!("{url}?raw")).await?;
+        let raw = (status == 200).then_some(Value::String(raw));
+        anyhow::ensure!(raw == found, "{url}: ?raw {raw:?}, JSON {found:?}");
+    }
+    Ok(found)
+}
+
+/// A path names an entry in the tree of the commit and nothing else. Reports
+/// all wrong answers together.
+async fn assert_paths_stay_in_the_commit(server: &Server, fx: &PathFixture) -> TestResult {
+    use serde_json::json;
+    let (main, blob, commit) = (&fx.main, &fx.other_blob, &fx.other_commit);
+    let absent = None::<Value>;
+    let cases = [
+        // No such entry. The suffix names an object of the other branch.
+        (
+            "blob",
+            main.as_str(),
+            format!("nofile-g{blob}"),
+            absent.clone(),
+        ),
+        ("blob", "main", format!("nofile-g{blob}"), absent.clone()),
+        (
+            "blob",
+            main,
+            format!("nofile-g{}", &blob[..7]),
+            absent.clone(),
+        ),
+        (
+            "blob",
+            main,
+            format!("nofile-g{}", &blob[..4]),
+            absent.clone(),
+        ),
+        (
+            "blob",
+            main,
+            format!("nofile-g{}", blob.to_uppercase()),
+            absent.clone(),
+        ),
+        ("blob", main, format!("nofile-g{blob}^{{}}"), absent.clone()),
+        ("blob", main, format!("d/nofile-g{blob}"), absent.clone()),
+        ("tree", main, format!("nodir-g{commit}"), absent.clone()),
+        ("tree", "main", format!("nodir-g{commit}"), absent.clone()),
+        (
+            "tree",
+            main,
+            format!("nodir-g{commit}^{{tree}}"),
+            absent.clone(),
+        ),
+        // The entry exists, and its name has the same form.
+        ("blob", main, format!("real-g{blob}"), Some(json!("real\n"))),
+        (
+            "tree",
+            main,
+            format!("d-g{commit}"),
+            Some(json!(["in.txt"])),
+        ),
+        (
+            "blob",
+            main,
+            format!("d-g{commit}/in.txt"),
+            Some(json!("in\n")),
+        ),
+        // A path is not a pattern.
+        ("blob", main, ":x".into(), absent.clone()),
+        ("blob", main, ":y".into(), Some(json!("colon\n"))),
+        ("blob", main, "s*".into(), Some(json!("star\n"))),
+        // A path is not normalized.
+        ("blob", main, "./a.txt".into(), absent.clone()),
+        ("blob", main, "d/../a.txt".into(), absent.clone()),
+        ("blob", main, "../a.txt".into(), absent.clone()),
+        // The type of the entry must fit the route.
+        ("tree", main, "sub".into(), absent.clone()),
+        ("blob", main, "sub".into(), absent.clone()),
+        ("blob", main, "d".into(), absent.clone()),
+        ("tree", main, "a.txt".into(), absent.clone()),
+        ("tree", main, "link".into(), absent.clone()),
+        ("blob", main, "link".into(), Some(json!("a.txt"))),
+        // Normal reads.
+        ("blob", main, "d/b.txt".into(), Some(json!("b\n"))),
+        ("tree", main, "d".into(), Some(json!(["b.txt"]))),
+    ];
+    let mut wrong = Vec::new();
+    for (route, at, path, want) in &cases {
+        let got = read_path(server, route, at, path).await?;
+        if got != *want {
+            let at = if at == main { "<commit>" } else { at };
+            wrong.push(format!("{route} {at} {path}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} paths have a wrong answer:\n{}",
+        wrong.len(),
+        cases.len(),
+        wrong.join("\n")
+    );
+
+    let t = json(server, &format!("/o/r/api/tree/{main}/d")).await?;
+    assert_eq!(t["path"], "d");
+    assert_eq!(t["commit"]["sha"], *main);
+    assert_eq!(
+        t["entries"],
+        json!([{ "name": "b.txt", "type": "blob", "mode": "100644", "size": 2, "sha": fx.dir_blob }])
+    );
+    let t = json(server, &format!("/o/r/api/tree/{main}")).await?;
+    let names: Value = t["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].clone())
+        .collect();
+    let (dir, file) = (format!("d-g{commit}"), format!("real-g{blob}"));
+    assert_eq!(
+        names,
+        json!([
+            "d", dir, ":y", "a.txt", "link", file, "s*", "s1", "sub", "x"
+        ])
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_paths_stay_in_the_commit() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let fx = path_fixture(&server)?;
+    assert_paths_stay_in_the_commit(&server, &fx).await?;
+    assert!(
+        server.registry_has_packs("o", "r").await,
+        "this server must read the packs on its disk"
+    );
+
+    // The remote reader ignores the empty segment and finds the file.
+    assert_eq!(
+        read_path(&server, "blob", &fx.main, "d//b.txt").await?,
+        None
+    );
+
+    // A 404 does not repeat an error of git that names a local directory.
+    let url = format!("/o/r/api/blob/{}/{}", fx.main, encoded("../a.txt"));
+    let (status, text, _) = get(&server, &url).await?;
+    assert_eq!(status, 404);
+    assert!(!text.contains("repository at"), "{text}");
+
+    // A commit that the repository does not have.
+    let url = format!("/o/r/api/blob/{}/a.txt", "1".repeat(40));
+    assert_eq!(get(&server, &url).await?.0, 404);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_paths_stay_in_the_commit() -> TestResult {
+    let big = Server::start().await?;
+    big.put_repo("o", "r").await?;
+    let fx = path_fixture(&big)?;
+    let small = big
+        .start_sibling_with(|cfg| {
+            cfg.cache.max_bytes = bytesize::ByteSize::b(1);
+        })
+        .await?;
+    assert_paths_stay_in_the_commit(&small, &fx).await?;
+    assert!(
+        !small.registry_has_packs("o", "r").await,
+        "this server must read the packs from the store"
+    );
+    Ok(())
+}
+
 /// D15/D27: the repo-scoped API is `/{owner}/{repo}/api/…` (and `…/api-browser/…`);
 /// the pre-D15 `/services/api/{owner}/{repo}/…` shape is gone (no aliases —
 /// AGENTS banner).
