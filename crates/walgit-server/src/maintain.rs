@@ -232,6 +232,17 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
 /// One pass: one unit per assigned repository.
 pub async fn run_pass(state: &Arc<AppState>) -> anyhow::Result<PassReport> {
     let mut report = PassReport::default();
+    // Also for a cache in which no repository has work.
+    let swept = crate::pack_lifecycle::sweep_scratch(&state.cfg.cache.dir).await;
+    if swept.removed > 0 {
+        info!(
+            removed = swept.removed,
+            "maintenance: abandoned scratch removed"
+        );
+    }
+    if let Some(error) = swept.error {
+        warn!(%error, "maintenance: scratch sweep failed");
+    }
     let repos = state.registry.list().await?;
     for id in repos {
         if !state.cfg.placement.maintains(id.owner(), id.name()) {

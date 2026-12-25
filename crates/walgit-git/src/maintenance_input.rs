@@ -137,6 +137,93 @@ fn lock_attempt(root: &Path) -> Result<std::fs::File, GitError> {
     Ok(file)
 }
 
+const ATTEMPT_PREFIX: &str = "maintenance-input-";
+
+/// Excludes a sweep between the creation of an attempt directory and its lock.
+fn lock_parent(parent: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(".lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Result of one sweep. An attempt that cannot be removed does not stop the others.
+#[derive(Debug, Default)]
+pub struct Swept {
+    pub removed: usize,
+    /// The first error, with its path.
+    pub error: Option<std::io::Error>,
+}
+
+impl Swept {
+    /// Another process can remove an attempt first, so a missing path is no error.
+    fn fail(&mut self, path: &Path, error: &std::io::Error) {
+        if error.kind() != std::io::ErrorKind::NotFound && self.error.is_none() {
+            let message = format!("{}: {error}", path.display());
+            self.error = Some(std::io::Error::new(error.kind(), message));
+        }
+    }
+}
+
+/// Remove each attempt directory that no process owns and no journal names.
+/// `named` gives the directory names of the usable journals. The sweep reads them
+/// again under the lock of the attempt, because an owner writes its journal under it.
+pub fn sweep(
+    parent: &Path,
+    named: impl Fn() -> std::io::Result<HashSet<std::ffi::OsString>>,
+) -> Swept {
+    let mut swept = Swept::default();
+    let start = std::fs::read_dir(parent).and_then(|entries| Ok((entries, named()?)));
+    let (entries, before) = match start {
+        Ok(start) => start,
+        Err(error) => {
+            swept.fail(parent, &error);
+            return swept;
+        }
+    };
+    for entry in entries {
+        match entry.and_then(|entry| sweep_attempt(parent, &entry, &before, &named)) {
+            Ok(removed) => swept.removed += usize::from(removed),
+            Err(error) => swept.fail(parent, &error),
+        }
+    }
+    swept
+}
+
+/// Returns true if this call removed the attempt.
+fn sweep_attempt(
+    parent: &Path,
+    entry: &std::fs::DirEntry,
+    before: &HashSet<std::ffi::OsString>,
+    named: &impl Fn() -> std::io::Result<HashSet<std::ffi::OsString>>,
+) -> std::io::Result<bool> {
+    let name = entry.file_name();
+    if !name.to_string_lossy().starts_with(ATTEMPT_PREFIX)
+        || !entry.file_type()?.is_dir()
+        || before.contains(&name)
+    {
+        return Ok(false);
+    }
+    let path = entry.path();
+    let at = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let gate = lock_parent(parent)?;
+    let _owner = match lock_attempt(&path) {
+        Ok(owner) => owner,
+        Err(GitError::Io(error)) => return Err(at(error)),
+        Err(_) => return Ok(false),
+    };
+    drop(gate);
+    if named()?.contains(&name) {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(&path).map_err(at)?;
+    Ok(true)
+}
+
 /// Build and verify an isolated input ODB on a blocking worker. `source` is the
 /// bare repository directory. No loose objects, alternates, MIDX, or uncommitted
 /// packs from that directory enter the attempt. Scratch is disposable progress.
@@ -182,10 +269,12 @@ fn prepare_blocking(
         }
     }
     std::fs::create_dir_all(scratch_parent)?;
+    let gate = lock_parent(scratch_parent)?;
     let attempt = tempfile::Builder::new()
-        .prefix("maintenance-input-")
+        .prefix(ATTEMPT_PREFIX)
         .tempdir_in(scratch_parent)?;
     let lock = lock_attempt(attempt.path())?;
+    drop(gate);
     let repo = LocalRepo::init(
         attempt.path(),
         &RepoId::new("maintenance", "input")?,
@@ -436,5 +525,158 @@ mod tests {
             .await
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    #[test]
+    fn a_sweep_removes_only_attempts_without_an_owner_and_a_journal() {
+        let parent = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            let path = parent.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("data"), "x").unwrap();
+            path
+        };
+        let [free, owned, named, late, other] = [
+            "maintenance-input-free",
+            "maintenance-input-owned",
+            "maintenance-input-named",
+            "maintenance-input-late",
+            "journals",
+        ]
+        .map(make);
+        let owner = lock_attempt(&owned).unwrap();
+        let reads = std::cell::Cell::new(0);
+        let names = || {
+            reads.set(reads.get() + 1);
+            let mut names = HashSet::from(["maintenance-input-named".into()]);
+            // The owner of `late` writes its journal and stops during the sweep.
+            if reads.get() > 1 {
+                names.insert("maintenance-input-late".into());
+            }
+            Ok(names)
+        };
+        let swept = sweep(parent.path(), names);
+        assert!(swept.error.is_none(), "{:?}", swept.error);
+        assert_eq!(swept.removed, 1);
+        assert!(!free.exists());
+        for kept in [&owned, &named, &late, &other] {
+            assert!(kept.join("data").exists(), "{}", kept.display());
+        }
+        // No sweep takes the lock of a named attempt, so a resume never finds it busy.
+        assert!(!named.join(".lock").exists());
+        drop(owner);
+        // A child of another test can hold a copy of the lock until its `exec`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut removed = 0;
+        while removed < 3 && std::time::Instant::now() < deadline {
+            removed += sweep(parent.path(), || Ok(HashSet::new())).removed;
+        }
+        assert_eq!(removed, 3);
+        assert!(other.exists());
+    }
+
+    /// Root ignores the mode of a directory, so this test needs an ordinary user.
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_continues_after_an_attempt_that_it_cannot_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // `read_dir` has no fixed order, so blocked attempts alternate with free ones.
+        let attempts: Vec<_> = (0..16)
+            .map(|n| parent.path().join(format!("maintenance-input-{n}")))
+            .collect();
+        for (n, path) in attempts.iter().enumerate() {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join(".lock"), "").unwrap();
+            std::fs::write(path.join("data"), "x").unwrap();
+            mode(path, if n % 2 == 0 { 0o500 } else { 0o700 });
+        }
+        let swept = sweep(parent.path(), || Ok(HashSet::new()));
+        for path in attempts.iter().step_by(2) {
+            assert!(path.join("data").exists(), "{}", path.display());
+            mode(path, 0o700);
+        }
+        assert_eq!(swept.removed, 8);
+        let error = swept.error.expect("the sweep reports the blocked attempt");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("maintenance-input-"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_attempt_is_no_error_of_a_sweep() {
+        let parent = tempfile::tempdir().unwrap();
+        for n in 0..4 {
+            std::fs::create_dir(parent.path().join(format!("maintenance-input-{n}"))).unwrap();
+        }
+        let reads = std::cell::Cell::new(0);
+        let names = || {
+            reads.set(reads.get() + 1);
+            // Another process removes each attempt after the sweep has its lock.
+            if reads.get() > 1 {
+                for n in 0..4 {
+                    let _ = std::fs::remove_dir_all(
+                        parent.path().join(format!("maintenance-input-{n}")),
+                    );
+                }
+            }
+            Ok(HashSet::new())
+        };
+        let swept = sweep(parent.path(), names);
+        assert!(swept.error.is_none(), "{:?}", swept.error);
+        assert_eq!(swept.removed, 0);
+    }
+
+    #[test]
+    fn a_sweep_waits_for_the_creation_of_an_attempt() {
+        let parent = tempfile::tempdir().unwrap();
+        let gate = lock_parent(parent.path()).unwrap();
+        let path = parent.path().join("maintenance-input-new");
+        std::fs::create_dir(&path).unwrap();
+        let root = parent.path().to_path_buf();
+        let swept = std::thread::spawn(move || sweep(&root, || Ok(HashSet::new())));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _owner = lock_attempt(&path).unwrap();
+        drop(gate);
+        assert_eq!(swept.join().unwrap().removed, 0);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn the_creation_of_an_attempt_waits_for_a_sweep() {
+        let parent = tempfile::tempdir().unwrap();
+        let attempts = || {
+            std::fs::read_dir(parent.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with(ATTEMPT_PREFIX))
+                .count()
+        };
+        let refs = RefSnapshot {
+            object_format: "sha1".into(),
+            head_target: "refs/heads/main".into(),
+            ..Default::default()
+        };
+        // A sweep holds this lock while it takes the lock of an attempt.
+        let gate = lock_parent(parent.path()).unwrap();
+        let root = parent.path().to_path_buf();
+        let prepared = std::thread::spawn(move || prepare_blocking(&root, &root, Vec::new(), refs));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !prepared.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(attempts(), 0, "an attempt exists without the parent lock");
+        assert!(!prepared.is_finished());
+        drop(gate);
+        let input = prepared.join().unwrap().unwrap();
+        assert!(input.scratch_root().exists());
+        assert_eq!(attempts(), 1);
     }
 }

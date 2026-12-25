@@ -1,6 +1,7 @@
 //! Maintenance choices from committed pack inventory. Layout thresholds are
 //! independent of graph certificates: a missing proof never requests a full cut.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -346,6 +347,61 @@ fn journal_path(handle: &RepoHandle, cfg: &Config) -> PathBuf {
         .join(handle.id().owner())
         .join(format!("{}.json", handle.id().name()))
 }
+
+/// A journal older than this does not protect its directory. A unit that stops after the
+/// seal can leave a journal that no later unit reads.
+const JOURNAL_MAX_AGE: Duration = Duration::from_hours(24);
+
+/// Directory names of the usable journals of all repositories. Removes the old journals.
+fn named_attempts(lifecycle: &Path) -> std::io::Result<HashSet<OsString>> {
+    let mut names = HashSet::new();
+    for owner in std::fs::read_dir(lifecycle)? {
+        let owner = owner?;
+        if !owner.file_type()?.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(owner.path())? {
+            let path = file?.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let read = std::fs::read(&path)
+                .and_then(|bytes| Ok((bytes, std::fs::metadata(&path)?.modified()?)));
+            let (bytes, written) = match read {
+                Ok(found) => found,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let age = SystemTime::now().duration_since(written);
+            if age.unwrap_or_default() > JOURNAL_MAX_AGE {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if let Ok(journal) = serde_json::from_slice::<Journal>(&bytes)
+                && let Some(name) = journal.root.file_name()
+            {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Remove the scratch of the stopped units of all repositories of this cache.
+pub async fn sweep_scratch(cache: &Path) -> maintenance_input::Swept {
+    let lifecycle = cache.join("_pack-lifecycle");
+    let sweep = move || {
+        maintenance_input::sweep(&lifecycle.join("attempts"), || named_attempts(&lifecycle))
+    };
+    match tokio::task::spawn_blocking(sweep).await {
+        Ok(swept) => swept,
+        Err(error) => maintenance_input::Swept {
+            removed: 0,
+            error: Some(error.into()),
+        },
+    }
+}
+
 async fn save_journal(path: &Path, journal: &Journal) -> anyhow::Result<()> {
     tokio::fs::create_dir_all(path.parent().context("journal parent")?).await?;
     let tmp = path.with_extension("json.tmp");
@@ -585,6 +641,21 @@ pub async fn run(
             )),
         }
     }
+    if restored.is_none() {
+        // No unit can use this journal any more, so it must not protect its directory.
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+    // Before the copy of the inputs, because the copy needs the disk space.
+    let swept = sweep_scratch(&cfg.cache.dir).await;
+    if swept.removed > 0 {
+        log(format!(
+            "removed {} abandoned scratch directories",
+            swept.removed
+        ));
+    }
+    if let Some(error) = swept.error {
+        log(format!("scratch sweep failed: {error}"));
+    }
     let (mut journal, captured, mut physical) = if let Some(value) = restored {
         value
     } else {
@@ -818,10 +889,17 @@ pub async fn run(
         let oid = gix_hash::ObjectId::from_hex(commit.oid.as_bytes())?;
         handle.local().set_segmented_midx_mode(true);
         let pin = handle.pin_local_objects().await;
-        handle
+        // A MIDX only makes reads faster. A push can move the branch or hold the lock of the
+        // MIDX, and an error here would leave the outputs live beside their inputs.
+        if let Err(error) = handle
             .local()
             .write_verified_midx(&final_ids, oid, pin)
-            .await?;
+            .await
+        {
+            log(format!(
+                "segmented MIDX unavailable ({error}); ordinary traversal remains active"
+            ));
+        }
     }
     lease.lock().await.heartbeat(cfg.packs.lease_ttl).await?;
     handle

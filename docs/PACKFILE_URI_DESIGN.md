@@ -157,10 +157,14 @@ A resumable operation captures/pins, plans deterministic chunks, verifies each c
 conservation, then seals. All chunks finish before sealing. Earlier COMPACT publications retire nothing; only
 the final publication retires inputs and establishes the complete replacement proof. Intermediate manifests
 may contain old and new packs. Per-attempt closure checks reject new holes; pre-existing holes remain visible
-for repair. Scratch markers are disposable progress, not durable jobs or cross-host resume authority.
+for repair. Scratch markers are disposable progress, not durable jobs or cross-host resume authority. A unit
+removes its scratch at its end. A sweep removes the scratch of a stopped unit at the start of each maintenance
+pass and before each new copy: it needs the kernel lock of the attempt, and a journal that is younger than 24
+hours protects the attempt that it names.
 
 Maintain a real MIDX bitmap for segmented native Git reuse and verify that a bitmap was produced. Set native
 `pack.allowPackReuse=multi`; a successful MIDX command or ordinary `true` setting is insufficient evidence.
+A failed MIDX write does not stop a unit before its seal; reads then use the ordinary traversal.
 A repository with an absent-blob record gets no MIDX bitmap, because Git needs the full closure to write one.
 Side-files accelerate reads but never establish object existence by themselves.
 

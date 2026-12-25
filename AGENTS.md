@@ -217,10 +217,13 @@ runtime** and never takes the refs phase's lock (D19). `check_fits` refuses to p
   Disk-backed inventories preserve indexed objects, including unreachable objects; Git recomputes deltas
   from path-bearing object lists with explicit thread/window-memory limits. Full materialization and
   input/output headroom are required, so large jobs need sufficient disk placement.
+- A unit that stops leaves its attempt. A sweep at the start of each maintenance pass and before each new copy
+  removes an attempt that no process locks and that no journal of the last 24 hours names (D56).
 - Plan/step receipts are disposable progress. Outputs publish additively; only the final seal retires
   exact captured inputs, rechecking live descriptors and policy on each CAS attempt. An overlapping
   output checksum stays live. Readers retain local files until their guards release. MIDX bitmaps over
-  the readable inventory are verified before use. `walgit compact --base` forces the same conserving cut.
+  the readable inventory are verified before use, but a failed MIDX write does not stop a unit.
+  `walgit compact --base` forces the same conserving cut.
 - Superseded pack records and bucket bytes remain indefinitely for issued downloads; there is no timed GC knob.
 
 ### 2.5b Self-healing by construction (D22)
@@ -555,6 +558,14 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   the next fold must find. A pack without a current class never enters a fold. One unit rewrites all mixed packs
   of its batch, because its cost depends on the pack count and not on the selection. A replacement has at most
   4,096 inputs and 4,096 outputs. The forced path keeps the kind in its key, so that repeated calls end.
+
+- **D56 (2026-12-25): The kernel lock decides about scratch.** A stopped unit left its attempt directory, and a
+  later unit that could not resume it wrote its own journal over the only name of that directory. A sweep now
+  removes an attempt only if it gets the lock of the attempt and no journal younger than 24 hours names it. It
+  reads the journals before it takes a lock, so a resume never finds its attempt busy, and again under the lock.
+  The creation of an attempt and the sweep share a lock on the parent directory. A directory that cannot be
+  removed does not stop the sweep; the log has the count and the first error. A MIDX is an accelerator, so a
+  failed MIDX write never stops a unit before its seal.
 
 ## 5. Working rules
 

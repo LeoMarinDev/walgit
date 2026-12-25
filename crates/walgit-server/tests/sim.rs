@@ -2052,6 +2052,9 @@ async fn full_rebuild_leaves_exactly_one_base_even_with_a_retained_pack() -> Res
 // Resumable isolated pack cuts
 // ---------------------------------------------------------------------------
 
+/// `TEST_ABORT_AFTER` has one slot for the process, so one test at a time can use it.
+static ABORT_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Run one rebuild attempt; returns (outcome, log lines).
 async fn rebuild_attempt(
     c: &Cluster,
@@ -2080,6 +2083,7 @@ async fn rebuild_attempt(
 #[allow(clippy::many_single_char_names)]
 async fn base_rebuild_resumes_after_a_kill_between_any_two_phases() -> Result<()> {
     use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER};
+    let _slot = ABORT_SLOT.lock().await;
     let mut c = Cluster::new(33, 1).await?;
     let i = c.add_instance("ssd", &|cfg| {
         cfg.cache.mode = walgit_config::CacheMode::Disk;
@@ -2322,6 +2326,61 @@ async fn pack_count_has_a_limit() -> Result<()> {
         }
         assert!(ended, "amend={amend}: forced calls never end");
     }
+    Ok(())
+}
+
+/// The number of attempt directories, and whether the repository has a journal.
+fn lifecycle_scratch(inst: &Instance, id: &RepoId) -> (usize, bool) {
+    let root = inst.cfg.cache.dir.join("_pack-lifecycle");
+    let entries = std::fs::read_dir(root.join("attempts")).unwrap();
+    let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let attempts = names.filter(|n| n.starts_with("maintenance-input-"));
+    let journal = root.join(id.owner()).join(format!("{}.json", id.name()));
+    (attempts.count(), journal.exists())
+}
+
+/// A unit stops after each phase and the server starts again on the same disk, with and
+/// without a push before the next unit. No directory and no journal stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_units_leave_no_scratch() -> Result<()> {
+    use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER};
+    let _slot = ABORT_SLOT.lock().await;
+    let mut seed = 1200;
+    let mut left = Vec::new();
+    for push_between in [false, true] {
+        for phase in [Phase::Prepared, Phase::Step, Phase::Sealed] {
+            seed += 1;
+            let mut c = Cluster::new(seed, 1).await?;
+            let i = c.add_instance("ssd", &disk_cache);
+            let mut p = Pusher::new(0);
+            for _ in 0..3 {
+                push_file(&mut p, &c.instances[i], &c.id, true).await?;
+            }
+            *TEST_ABORT_AFTER.lock() = Some((c.id.to_string(), phase));
+            let stopped = lifecycle_unit(&c.instances[i], &c.id, false).await;
+            *TEST_ABORT_AFTER.lock() = None;
+            assert!(stopped.is_err(), "{phase:?}");
+            let scratch = lifecycle_scratch(&c.instances[i], &c.id);
+            assert_eq!(scratch, (1, true), "{phase:?}");
+            c.restart_keep_disk(i, &disk_cache);
+            if push_between {
+                push_file(&mut p, &c.instances[i], &c.id, true).await?;
+            }
+            // One unit is enough, unless a child process still holds a copy of the lock.
+            let mut scratch = (1, true);
+            for _ in 0..3 {
+                lifecycle_unit(&c.instances[i], &c.id, false).await?;
+                scratch = lifecycle_scratch(&c.instances[i], &c.id);
+                if scratch == (0, false) {
+                    break;
+                }
+            }
+            if scratch != (0, false) {
+                left.push((phase, push_between, scratch));
+            }
+        }
+    }
+    assert!(left.is_empty(), "{left:?}");
     Ok(())
 }
 

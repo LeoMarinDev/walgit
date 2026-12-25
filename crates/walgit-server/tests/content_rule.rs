@@ -34,7 +34,7 @@ use walgit_server::AppState;
 use walgit_server::content_fetch::{self, FetchRef, FetchRequest, Rewrite};
 use walgit_server::maintain::{Unit, next_unit};
 use walgit_server::ops::{self, CompactOutcome, CompactRequest, compact_repo};
-use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER, Work, plan};
+use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER, Work, plan, sweep_scratch};
 use walgit_store::fault::FaultStore;
 use walgit_store::{ObjectStore, ObjectStoreExt, PutMode};
 use walgit_wal::tasks::{TaskHandle, TaskRecord, TaskState};
@@ -6184,6 +6184,14 @@ async fn a_push_ends_if_the_check_of_a_special_file_cannot_run() {
     assert!(!has(&stored_ids(&handle).await, &bad));
 }
 
+fn attempt_count(attempts: &Path) -> usize {
+    let entries = std::fs::read_dir(attempts).unwrap();
+    let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+    names
+        .filter(|n| n.starts_with("maintenance-input-"))
+        .count()
+}
+
 /// Mixed packs, folds and a stopped unit keep each object and the record of a
 /// repository with permitted absent blobs, and the pack count falls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6231,6 +6239,8 @@ async fn lifecycle_with_an_absent_blob_record() {
         drop(step("sync", handle.sync()).await.unwrap());
     }
 
+    let attempts = server.state.cfg.cache.dir.join("_pack-lifecycle/attempts");
+    assert_eq!(attempt_count(&attempts), 0);
     let manifest = handle.manifest();
     assert_eq!(manifest.packs.len(), 5, "{:#?}", manifest.packs);
     assert!(manifest.packs.iter().all(|p| !p.pack_groups.is_empty()));
@@ -6242,4 +6252,91 @@ async fn lifecycle_with_an_absent_blob_record() {
     assert_eq!(objects(&handle), expected);
     let (found, _) = audit(&server.state, &handle, &["connectivity"]).await;
     assert_eq!(found.problems, 0, "{found:?}");
+}
+
+/// A complete unit of one repository keeps the stopped attempt of another one, which
+/// then resumes. A journal of more than 24 hours protects nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_keeps_the_scratch_of_another_repository() {
+    let _slot = ABORT_SLOT.lock().await;
+    let src = source();
+    let server = start().await;
+    let cache = server.state.cfg.cache.dir.clone();
+    let mut handles = Vec::new();
+    for name in ["one", "two", "three"] {
+        let handle = store_with(&server, &src, name, &[]).await;
+        point(&handle, MAIN, &src.c3).await;
+        handles.push(handle);
+    }
+    let stop = async |handle: &RepoHandle, phase| {
+        *TEST_ABORT_AFTER.lock() = Some((handle.id().to_string(), phase));
+        let stopped = compact(handle, FULL).await;
+        *TEST_ABORT_AFTER.lock() = None;
+        stopped.unwrap_err();
+    };
+    stop(&handles[0], Phase::Step).await;
+    compact(&handles[1], FULL).await.unwrap();
+    let lines = Mutex::new(Vec::new());
+    let log = |line: String| lines.lock().unwrap().push(line);
+    let resumed = Box::pin(compact_repo(&handles[0], FULL, &log));
+    step("resume", resumed).await.unwrap();
+    let lines = lines.into_inner().unwrap();
+    let resumed = lines.iter().any(|l| l.contains("resumed validated"));
+    assert!(resumed, "{lines:#?}");
+
+    stop(&handles[2], Phase::Sealed).await;
+    let kept = sweep_scratch(&cache).await;
+    assert_eq!(kept.removed, 0, "a new journal protects its attempt");
+    let journal = cache.join("_pack-lifecycle/o/three.json");
+    let old = SystemTime::now() - Duration::from_hours(25);
+    let file = std::fs::File::options().write(true).open(&journal).unwrap();
+    file.set_modified(old).unwrap();
+    // A child of another test can hold a copy of the lock until its `exec`.
+    let mut removed = 0;
+    for _ in 0..100 {
+        removed += sweep_scratch(&cache).await.removed;
+        if removed > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(removed, 1, "an old journal protects nothing");
+    assert!(!journal.exists());
+}
+
+/// The sync after a push also writes the MIDX. Its lock must not stop a unit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_midx_lock_does_not_stop_a_unit() {
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "lock", &[]).await;
+    point(&handle, MAIN, &src.c3).await;
+    let before = objects(&handle);
+    let midx = handle.local().path().join("objects/pack/multi-pack-index");
+    let lock = midx.with_extension("lock");
+    std::fs::write(&lock, "").unwrap();
+    let lines = Mutex::new(Vec::new());
+    let log = |line: String| lines.lock().unwrap().push(line);
+    let outcome = step("compact", Box::pin(compact_repo(&handle, FULL, &log))).await;
+    let published = matches!(outcome, Ok(CompactOutcome::Published { .. }));
+    assert!(published, "{outcome:?}");
+    let lines = lines.into_inner().unwrap();
+    let warned = lines
+        .iter()
+        .any(|l| l.contains("segmented MIDX unavailable"));
+    assert!(warned, "{lines:#?}");
+    std::fs::remove_file(&lock).unwrap();
+    drop(step("sync", handle.sync()).await.unwrap());
+    assert_eq!(objects(&handle), before);
+}
+
+/// `compact_repo` ends before a unit if a repository has no work, so the pass sweeps too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_sweeps_an_idle_cache() {
+    let server = start().await;
+    let attempts = server.state.cfg.cache.dir.join("_pack-lifecycle/attempts");
+    std::fs::create_dir_all(attempts.join("maintenance-input-old")).unwrap();
+    let pass = walgit_server::maintain::run_pass(&server.state);
+    step("pass", pass).await.unwrap();
+    assert_eq!(attempt_count(&attempts), 0);
 }
