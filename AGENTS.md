@@ -209,9 +209,10 @@ runtime** and never takes the refs phase's lock (D19). `check_fits` refuses to p
 - Assigned maintainers classify committed packs, fold compatible fresh families geometrically, freeze
   buffers by size or settlement, and re-segment by frozen-byte ratios under `leases/compact.pb`.
   Classification and coverage repair do not rewrite ordinary scoped push packs. One unit rewrites all mixed
-  packs of its batch and gives the other packs their class after the seal. A due fold comes before a
-  classification, and a fold family has all pack kinds of one group and audience (D55). Folds incorporate only
-  geometrically comparable buffers; a large buffer does not move merely because enough tiny pushes arrived.
+  packs of its batch. After the seal, it gives a new class to all other captured packs that are not mixed. A due
+  fold comes before a classification, and a fold family has all pack kinds of one group and audience (D55).
+  Folds incorporate only geometrically comparable buffers; a large buffer does not move merely because enough
+  tiny pushes arrived.
 - History/blob families and retained indexed objects share one ordinary ODB. Inputs are copied into an
   isolated attempt under `<cache.dir>/_pack-lifecycle/`, with an owned reader pin and process lock.
   Disk-backed inventories preserve indexed objects, including unreachable objects; Git recomputes deltas
@@ -605,6 +606,4 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   `WALGIT_TOKEN`); `tests/content-rule/run.sh all` (needs Docker with Compose and buildx, and `RULE_STORE_IMAGE`;
   not a part of `just ci`). Never `cargo test --workspace --no-fail-fast` in a session; wrap ad-hoc cargo in `timeout`.
 - Known flaky (find the cause, not the assertion): `fetch_from_front_that_serves_the_base_remotely` (~1 in 3
-  under the full e2e suite: base published without `has_commit_graph`) and
-  `sim::base_rebuild_resumes_after_a_kill_between_any_two_phases` (~1 in 7, shared `TEST_ABORT_AFTER`). Both
-  pass alone.
+  under the full e2e suite: base published without `has_commit_graph`). It passes alone.

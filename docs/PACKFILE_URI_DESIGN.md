@@ -131,7 +131,8 @@ frozen material accumulates. A manual base operation uses the same mechanism; th
 Lifecycle defaults include factor 2, 16 fresh packs, a one-day age arm requiring at least two packs, 14-day
 settlement, a 75% frozen target and a 0.5 re-segmentation ratio. Fresh-byte thresholds scale with repository
 size and the delivery floor. Missing scope classification or certificates is repaired independently. A unit that
-finds mixed packs rewrites all of them, and gives the other packs of its batch their class after the seal.
+finds mixed packs rewrites all of them. After the seal, it gives a new class to all other captured packs that
+are not mixed, not only to the packs of its batch.
 
 `[packs]` is the lifecycle configuration; `walgit.example.toml` documents every field. No alternate engine
 selector or retired-object timeout exists. Delta-search threads are resolved explicitly before invoking Git;

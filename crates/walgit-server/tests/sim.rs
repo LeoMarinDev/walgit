@@ -2383,6 +2383,133 @@ async fn pack_count_has_a_limit() -> Result<()> {
     Ok(())
 }
 
+/// One push that committed while a unit was at work.
+struct PushDuringUnit {
+    /// The output of the unit that was live before this push.
+    output: String,
+    before: Manifest,
+    after: Manifest,
+}
+
+fn live_packs(manifest: &Manifest) -> std::collections::BTreeSet<String> {
+    manifest.packs.iter().map(|p| p.checksum.clone()).collect()
+}
+
+/// A push commits after a unit captured its inputs and before the unit seals. The seal must
+/// retire only its inputs: the pack of the push stays live and no object goes away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_during_a_unit_loses_no_object() -> Result<()> {
+    use walgit_server::ops::{CompactOutcome, CompactRequest, compact_repo};
+    for (amend, work) in [(true, "Classify"), (false, "Fold")] {
+        let mut c = Cluster::new(1300 + u64::from(amend), 1).await?;
+        let i = c.add_instance("ssd", &disk_cache);
+        let inst = &c.instances[i];
+        let mut p = Pusher::new(0);
+        let mut commits = Vec::new();
+        for _ in 0..4 {
+            push_file(&mut p, inst, &c.id, amend).await?;
+            commits.push(p.tip.clone());
+        }
+        if !amend {
+            // The packs get their class here, so the next unit is a fold.
+            lifecycle_unit(inst, &c.id, false).await?;
+        }
+
+        // The unit waits while its log callback runs, so each push has a fixed position.
+        let captured = parking_lot::Mutex::new(None);
+        let state = parking_lot::Mutex::new((p, commits, Vec::new()));
+        let log = |line: String| {
+            let wait = tokio::runtime::Handle::current();
+            if line.starts_with("pack lifecycle ") && line.contains(": capturing ") {
+                assert!(line.contains(work), "{line}");
+                let manifest = tokio::task::block_in_place(|| wait.block_on(c.truth_manifest()));
+                *captured.lock() = Some(manifest.unwrap());
+            } else if let Some(output) = line.strip_prefix("committed additive pack ") {
+                let mut state = state.lock();
+                let (p, commits, pushes) = &mut *state;
+                let push = async {
+                    let before = c.truth_manifest().await?;
+                    push_file(p, inst, &c.id, false).await?;
+                    let after = c.truth_manifest().await?;
+                    anyhow::Ok((before, after))
+                };
+                let (before, after) = tokio::task::block_in_place(|| wait.block_on(push)).unwrap();
+                commits.push(p.tip.clone());
+                pushes.push(PushDuringUnit {
+                    output: output.to_string(),
+                    before,
+                    after,
+                });
+            }
+        };
+        let request = CompactRequest {
+            force: false,
+            rebuild_base: false,
+        };
+        let handle = inst.open(&c.id).await?;
+        let out = compact_repo(&handle, request, &log).await?;
+        assert!(matches!(out, CompactOutcome::Published { .. }), "{out:?}");
+        let captured = captured.into_inner().expect("the unit captured its inputs");
+        let (p, commits, pushes) = state.into_inner();
+        let sealed = c.truth_manifest().await?;
+
+        // The order. The seal writes its own sequence into each input that it retires.
+        let inputs: Vec<_> = sealed
+            .retired_packs
+            .iter()
+            .filter(|r| captured.packs.iter().any(|q| q.checksum == r.checksum))
+            .collect();
+        ensure!(!inputs.is_empty() && !pushes.is_empty(), "{work}: no work");
+        let seal = inputs[0].retired_seq;
+        assert!(inputs.iter().all(|r| r.retired_seq == seal), "{inputs:?}");
+        let mut arrived = Vec::new();
+        for push in &pushes {
+            let before = live_packs(&push.before);
+            let after = live_packs(&push.after);
+            // The unit makes this output from its captured inputs only.
+            assert!(before.contains(&push.output) && !live_packs(&captured).contains(&push.output));
+            assert!(captured.head_seq < push.before.head_seq);
+            assert!(push.before.head_seq < push.after.head_seq && push.after.head_seq < seal);
+            assert!(inputs.iter().all(|r| after.contains(&r.checksum)));
+            let new: Vec<_> = after.difference(&before).cloned().collect();
+            assert_eq!(new.len(), 1, "{work}: one push commits one pack");
+            assert!(!live_packs(&captured).contains(&new[0]));
+            arrived.extend(new);
+        }
+
+        // A host with an empty cache has each commit, also a commit that lost its ref.
+        let observer = c.observer();
+        let fresh = observer.open(&c.id).await?;
+        drop(fresh.sync_full().await?);
+        let mut walk = vec!["rev-list", "--objects"];
+        walk.extend(commits.iter().map(String::as_str));
+        git_line(fresh.local().path(), &walk);
+
+        // A fresh clone is complete.
+        let dir = tempfile::tempdir()?;
+        let source = fresh.local().path().to_str().unwrap();
+        git_line(
+            dir.path(),
+            &["clone", "-q", "--mirror", "--no-local", source, "clone"],
+        );
+        let clone = dir.path().join("clone");
+        let problems = git_line(&clone, &["fsck", "--full"]);
+        assert!(!problems.contains("missing"), "{problems}");
+        let cloned = git_line(&clone, &["rev-list", "--all"]);
+        assert_eq!(git_line(&clone, &["rev-parse", &p.refname]), p.tip);
+        let reachable = if amend { &commits[3..] } else { &commits[..] };
+        for commit in reachable {
+            assert!(cloned.contains(commit.as_str()), "{work}: {commit} is lost");
+        }
+
+        let live = live_packs(&sealed);
+        assert!(arrived.iter().all(|id| live.contains(id)), "{work}");
+        assert!(inputs.iter().all(|r| !live.contains(&r.checksum)));
+        check_truth(&c, std::slice::from_ref(&p)).await?;
+    }
+    Ok(())
+}
+
 /// The number of attempt directories, and whether the repository has a journal.
 fn lifecycle_scratch(inst: &Instance, id: &RepoId) -> (usize, bool) {
     let root = inst.cfg.cache.dir.join("_pack-lifecycle");
