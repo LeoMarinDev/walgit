@@ -559,6 +559,9 @@ async fn a_damaged_record_stops_maintenance() {
     }
 }
 
+/// `TEST_ABORT_AFTER` has one slot for the process, so one test at a time can use it.
+static ABORT_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A resumed attempt checks its captured packs with the record of their manifest.
 /// Without that record it would discard its scratch and start again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -569,6 +572,7 @@ async fn an_interrupted_compaction_resumes_with_its_record() {
     let handle = store_with(&server, &src, "resume", &old).await;
     permit(&handle, MAIN, &src.c3, &old, &[]).await;
 
+    let _slot = ABORT_SLOT.lock().await;
     *TEST_ABORT_AFTER.lock() = Some((handle.id().to_string(), Phase::Step));
     let aborted = compact(&handle, FULL).await;
     *TEST_ABORT_AFTER.lock() = None;
@@ -6178,4 +6182,64 @@ async fn a_push_ends_if_the_check_of_a_special_file_cannot_run() {
     assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 1);
     assert_eq!(manifest_bytes(&handle).await, before);
     assert!(!has(&stored_ids(&handle).await, &bad));
+}
+
+/// Mixed packs, folds and a stopped unit keep each object and the record of a
+/// repository with permitted absent blobs, and the pack count falls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lifecycle_with_an_absent_blob_record() {
+    let _slot = ABORT_SLOT.lock().await;
+    let src = source();
+    let started = Server::start_with_tweak(|c| {
+        c.cache.mode = walgit_config::CacheMode::Disk;
+        c.packs.frozen_coverage_target = 0.0;
+        c.packs.fold_when_fresh_packs_reach = 4;
+    });
+    let server = step("start", started).await.unwrap();
+    let old = [src.a1.as_str(), &src.a2, &src.old1];
+    let handle = store_with(&server, &src, "lifecycle", &old).await;
+    permit(&handle, MAIN, &src.c3, &old, &[]).await;
+    let record = handle.manifest().absent_blobs.clone();
+    assert!(record.is_some());
+
+    let packs = tempfile::tempdir().unwrap();
+    let prefix = packs.path().join("pack");
+    let list = ["pack-objects", "-q", prefix.to_str().unwrap()];
+    let mut expected = objects(&handle);
+    for round in 1..=12 {
+        for n in 0..3 {
+            if round > 6 {
+                break;
+            }
+            // No ref reaches the new blob, but `a3` belongs to the branch: a mixed pack.
+            let text = format!("orphan {round} {n}\n");
+            let orphan = git(src.dir.path(), &["hash-object", "-w", "--stdin"], &text);
+            let sum = git(src.dir.path(), &list, &format!("{}\n{orphan}\n", src.a3));
+            let pack = packs.path().join(format!("pack-{sum}.pack"));
+            let idx = pack.with_extension("idx");
+            let added = handle.add_pack(&pack, &idx, 0, None);
+            step("add", added).await.unwrap();
+            expected.push(format!("{orphan} blob"));
+        }
+        drop(step("sync", handle.sync()).await.unwrap());
+        if round == 3 {
+            *TEST_ABORT_AFTER.lock() = Some((handle.id().to_string(), Phase::Step));
+        }
+        let outcome = compact(&handle, CompactRequest::default()).await;
+        *TEST_ABORT_AFTER.lock() = None;
+        assert_eq!(outcome.is_err(), round == 3, "unit {round}: {outcome:?}");
+        drop(step("sync", handle.sync()).await.unwrap());
+    }
+
+    let manifest = handle.manifest();
+    assert_eq!(manifest.packs.len(), 5, "{:#?}", manifest.packs);
+    assert!(manifest.packs.iter().all(|p| !p.pack_groups.is_empty()));
+    assert_eq!(manifest.absent_blobs, record);
+    assert!(!certified(&handle));
+    let midx = handle.local().path().join("objects/pack/multi-pack-index");
+    assert!(!midx.exists());
+    expected.sort();
+    assert_eq!(objects(&handle), expected);
+    let (found, _) = audit(&server.state, &handle, &["connectivity"]).await;
+    assert_eq!(found.problems, 0, "{found:?}");
 }

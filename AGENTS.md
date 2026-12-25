@@ -208,7 +208,9 @@ runtime** and never takes the refs phase's lock (D19). `check_fits` refuses to p
 ### 2.5 Pack lifecycle (WAL + git), leader by lease
 - Assigned maintainers classify committed packs, fold compatible fresh families geometrically, freeze
   buffers by size or settlement, and re-segment by frozen-byte ratios under `leases/compact.pb`.
-  Classification and coverage repair do not rewrite ordinary scoped push packs. Folds incorporate only
+  Classification and coverage repair do not rewrite ordinary scoped push packs. One unit rewrites all mixed
+  packs of its batch and gives the other packs their class after the seal. A due fold comes before a
+  classification, and a fold family has all pack kinds of one group and audience (D55). Folds incorporate only
   geometrically comparable buffers; a large buffer does not move merely because enough tiny pushes arrived.
 - History/blob families and retained indexed objects share one ordinary ODB. Inputs are copied into an
   isolated attempt under `<cache.dir>/_pack-lifecycle/`, with an owned reader pin and process lock.
@@ -546,6 +548,13 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   `git`, and it gives `-c core.hooksPath=/dev/null`. An argument wins over the configuration of the repository and
   over `GIT_CONFIG_*` of the host, which the follow and the mirror replace. Each `init` has an empty
   `--template=`, so a new repository has no `hooks/`. A test refuses a direct start of `git` in production code.
+
+- **D55 (2026-12-25): A due fold comes before a classification.** Each push adds a pack without a class, so a
+  planner that classifies first never folds under a constant load, and the pack count grows without a limit. A
+  fold family is a group and an audience, for all pack kinds, because a fold writes history and blob packs that
+  the next fold must find. A pack without a current class never enters a fold. One unit rewrites all mixed packs
+  of its batch, because its cost depends on the pack count and not on the selection. A replacement has at most
+  4,096 inputs and 4,096 outputs. The forced path keeps the kind in its key, so that repeated calls end.
 
 ## 5. Working rules
 

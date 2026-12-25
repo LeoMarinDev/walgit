@@ -2199,6 +2199,133 @@ async fn base_rebuild_resumes_after_a_kill_between_any_two_phases() -> Result<()
 }
 
 // ---------------------------------------------------------------------------
+// Pack lifecycle while pushes arrive
+// ---------------------------------------------------------------------------
+
+fn disk_cache(cfg: &mut walgit_config::Config) {
+    cfg.cache.mode = walgit_config::CacheMode::Disk;
+}
+
+fn git_line(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git {args:?}: {stderr}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// One push of one commit. With `amend`, the push replaces the tip: the old commit and
+/// its tree lose their ref, but the blob `keep<n>` keeps it, so the old pack is mixed.
+async fn push_file(p: &mut Pusher, inst: &Instance, id: &RepoId, amend: bool) -> Result<()> {
+    p.n += 1;
+    let dir = p.work.path().to_path_buf();
+    std::fs::write(dir.join(format!("keep{}.txt", p.n)), p.n.to_string())?;
+    std::fs::write(dir.join("moving.txt"), format!("moving {}", p.n))?;
+    git_line(&dir, &["add", "."]);
+    let message = format!("c{}", p.n);
+    let mut args = vec!["commit", "-q", "-m", message.as_str()];
+    if amend && !p.tip.is_empty() {
+        args.push("--amend");
+    }
+    git_line(&dir, &args);
+    let new = git_line(&dir, &["rev-parse", "HEAD"]);
+    let base = (!p.tip.is_empty()).then_some(p.tip.as_str());
+    let pack = p.work.pack(&new, base);
+    let handle = inst.open(id).await?;
+    drop(handle.sync_refs().await?);
+    let options = IngestOptions {
+        fsck: false,
+        max_bytes: None,
+        thin: false,
+    };
+    let ingested = handle
+        .local()
+        .ingest_pack(std::io::Cursor::new(pack), options)
+        .await?;
+    let txn = RefTransaction {
+        updates: vec![RefUpdate {
+            name: p.refname.clone(),
+            old_oid: p.tip.clone(),
+            new_oid: new.clone(),
+            new_symbolic_target: String::new(),
+            new_peeled: String::new(),
+        }],
+        push_options: vec![],
+        atomic: true,
+    };
+    let published = handle
+        .publish_push_synced(ingested, txn, std::collections::HashMap::new())
+        .await?;
+    ensure!(
+        published.per_ref.iter().all(|(_, r)| r.is_ok()),
+        "push rejected"
+    );
+    p.tip = new;
+    Ok(())
+}
+
+async fn lifecycle_unit(
+    inst: &Instance,
+    id: &RepoId,
+    force: bool,
+) -> Result<walgit_server::ops::CompactOutcome> {
+    let request = walgit_server::ops::CompactRequest {
+        force,
+        rebuild_base: false,
+    };
+    let handle = inst.open(id).await?;
+    walgit_server::ops::compact_repo(&handle, request, &|_| ()).await
+}
+
+/// Three pushes arrive before each unit, so an unclassified pack is always there. The
+/// planner must fold all the same, and a later fold must take the packs of an earlier one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pack_count_has_a_limit() -> Result<()> {
+    use walgit_server::ops::CompactOutcome;
+    for amend in [true, false] {
+        let mut c = Cluster::new(1101 + u64::from(amend), 1).await?;
+        let i = c.add_instance("ssd", &disk_cache);
+        let mut p = Pusher::new(0);
+        let mut live = Vec::new();
+        for round in 1..=24 {
+            for _ in 0..3 {
+                push_file(&mut p, &c.instances[i], &c.id, amend).await?;
+            }
+            let out = lifecycle_unit(&c.instances[i], &c.id, false).await?;
+            let manifest = c.truth_manifest().await?;
+            if round == 1 && amend {
+                // Two of three packs are mixed. One unit rewrites both and classifies the third.
+                assert!(
+                    matches!(out, CompactOutcome::Published { superseded: 2, .. }),
+                    "{out:?}"
+                );
+                assert!(manifest.packs.iter().all(|p| !p.pack_groups.is_empty()));
+            }
+            live.push(manifest.packs.len());
+        }
+        let peak = |counts: &[usize]| counts.iter().copied().max().unwrap();
+        assert!(
+            peak(&live[12..]) <= peak(&live[..12]),
+            "amend={amend}: {live:?}"
+        );
+        // A forced call has no threshold, so repeated calls must come to an end.
+        let mut ended = false;
+        for _ in 0..12 {
+            let out = lifecycle_unit(&c.instances[i], &c.id, true).await?;
+            ended = matches!(out, CompactOutcome::NotTriggered { .. });
+            if ended {
+                break;
+            }
+        }
+        assert!(ended, "amend={amend}: forced calls never end");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Task ownership under concurrency + an owner crash; cache pressure
 // ---------------------------------------------------------------------------
 

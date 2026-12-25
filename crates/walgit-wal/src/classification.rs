@@ -8,6 +8,9 @@ use std::sync::Arc;
 use walgit_proto::v1::{Manifest, PackAudience, PackGroupCoverage, PackKind, PackRef};
 use walgit_store::{ObjectStore, PutBody, PutMode, StoreError};
 
+/// The most packs that one replacement can retire, and the most that it can add.
+pub const MAX_REPLACEMENT_PACKS: usize = 4096;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PackClassification {
     pub checksum: String,
@@ -379,7 +382,11 @@ impl RepoHandle {
         use crate::publish::{ClaimOutcome, claim_log_slot, drop_own_slot, sweep_burned};
         use walgit_proto::v1::{EntryKind, LogEntry, LogSegmentRef};
         use walgit_proto::{frame, keys, time};
-        if inputs.is_empty() || outputs.is_empty() || inputs.len() > 4096 || outputs.len() > 4096 {
+        if inputs.is_empty()
+            || outputs.is_empty()
+            || inputs.len() > MAX_REPLACEMENT_PACKS
+            || outputs.len() > MAX_REPLACEMENT_PACKS
+        {
             return Err(invalid(
                 "replacement needs bounded, nonempty input/output sets",
             ));

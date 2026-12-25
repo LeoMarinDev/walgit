@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use walgit_config::{Config, packs::FoldInventory};
 use walgit_proto::v1::{Manifest, PackKind, PackRef};
+use walgit_wal::MAX_REPLACEMENT_PACKS;
 
 /// One bounded maintenance decision. The worker captures and rechecks inputs
 /// again under its lease; these checksums are never publication authority.
@@ -54,6 +55,90 @@ mod planner_tests {
         assert!(selected.contains(&format!("{:040x}", 16)));
         assert!(!selected.contains(&format!("{:040x}", 17)));
     }
+
+    fn packs(
+        range: std::ops::Range<usize>,
+        tier: u32,
+        kind: PackKind,
+        group: &str,
+    ) -> Vec<PackRef> {
+        let policy = Config::default().refs.policy_identity();
+        let groups: Vec<String> = (!group.is_empty())
+            .then(|| group.into())
+            .into_iter()
+            .collect();
+        range
+            .map(|n| PackRef {
+                checksum: format!("{n:040x}"),
+                pack_size: 100,
+                tier,
+                kind: kind as i32,
+                pack_groups: groups.clone(),
+                ref_policy: policy.clone(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn planned(packs: &[Vec<PackRef>]) -> Option<Work> {
+        let manifest = Manifest {
+            packs: packs.concat(),
+            ..Default::default()
+        };
+        plan(&manifest, &Config::default(), SystemTime::now())
+    }
+
+    #[test]
+    fn a_due_fold_comes_before_classification() {
+        let open = || packs(100..101, 0, PackKind::Objects, "");
+        let fresh = |n| packs(0..n, 0, PackKind::Objects, "code");
+        let Some(Work::Fold(selected)) = planned(&[open(), fresh(16)]) else {
+            panic!("a new push must not delay a due fold");
+        };
+        assert_eq!(selected.len(), 16);
+        assert!(!selected.contains(&format!("{:040x}", 100)));
+        assert!(matches!(planned(&[open(), fresh(15)]), Some(Work::Classify(p)) if p.len() == 1));
+    }
+
+    #[test]
+    fn packs_without_a_current_class_never_fold() {
+        assert!(matches!(
+            planned(&[packs(0..200, 0, PackKind::Objects, "")]),
+            Some(Work::Classify(p)) if p.len() == 128
+        ));
+        let mut old = packs(0..16, 0, PackKind::Objects, "code");
+        for pack in &mut old {
+            pack.ref_policy = "old".into();
+        }
+        assert!(matches!(planned(&[old]), Some(Work::Classify(p)) if p.len() == 16));
+    }
+
+    #[test]
+    fn a_fold_takes_the_buffers_of_all_kinds() {
+        let Some(Work::Fold(selected)) = planned(&[
+            packs(0..16, 0, PackKind::Objects, "code"),
+            packs(16..17, 1, PackKind::History, "code"),
+            packs(17..18, 1, PackKind::Blobs, "code"),
+            packs(18..19, 1, PackKind::Blobs, "_retained"),
+        ]) else {
+            panic!("fresh count should trigger a fold");
+        };
+        assert_eq!(selected.len(), 18);
+        assert!(!selected.contains(&format!("{:040x}", 18)));
+    }
+
+    #[test]
+    fn a_fold_stays_below_the_limit_of_the_seal() {
+        for fresh in [4090, 5000] {
+            let Some(Work::Fold(selected)) = planned(&[
+                packs(0..fresh, 0, PackKind::Objects, "code"),
+                packs(5000..5010, 1, PackKind::Blobs, "code"),
+            ]) else {
+                panic!("fresh count should trigger a fold");
+            };
+            assert_eq!(selected.len(), 4096);
+        }
+    }
 }
 
 fn age(pack: &PackRef, manifest: &Manifest, now: SystemTime) -> Duration {
@@ -73,26 +158,17 @@ fn redundant_history(pack: &PackRef) -> bool {
         && !pack.derived_from.is_empty()
 }
 
-/// Select one unit, with separate families for each group/type/audience tuple.
+/// Select one unit, with separate fold families for each group and audience. A fold
+/// writes history and blob packs, so a family has all kinds: a later fold must find them.
 /// Frozen packs never enter a fold, and an idle repository is not recut by age.
 pub fn plan(manifest: &Manifest, cfg: &Config, now: SystemTime) -> Option<Work> {
     if !cfg.packs.enabled || manifest.packs.is_empty() {
         return None;
     }
     let policy = cfg.refs.policy_identity();
-    let unclassified: Vec<_> = manifest
-        .packs
-        .iter()
-        .filter(|p| !redundant_history(p))
-        .filter(|p| {
-            p.pack_groups.is_empty() || (p.pack_groups != ["_retained"] && p.ref_policy != policy)
-        })
-        .take(128)
-        .map(|p| p.checksum.clone())
-        .collect();
-    if !unclassified.is_empty() {
-        return Some(Work::Classify(unclassified));
-    }
+    let open = |p: &PackRef| {
+        p.pack_groups.is_empty() || (p.pack_groups != ["_retained"] && p.ref_policy != policy)
+    };
 
     let live_bytes = manifest
         .packs
@@ -101,14 +177,14 @@ pub fn plan(manifest: &Manifest, cfg: &Config, now: SystemTime) -> Option<Work> 
         .map(|p| p.pack_size)
         .sum();
     let floor = cfg.packfile_uri.uri_min_bytes.as_u64();
-    let mut families: BTreeMap<(Vec<String>, i32, i32), Vec<&PackRef>> = BTreeMap::new();
+    let mut families: BTreeMap<(Vec<String>, i32), Vec<&PackRef>> = BTreeMap::new();
     for pack in manifest
         .packs
         .iter()
-        .filter(|p| p.tier < 2 && !redundant_history(p))
+        .filter(|p| p.tier < 2 && !redundant_history(p) && !open(p))
     {
         families
-            .entry((pack.pack_groups.clone(), pack.kind, pack.audience))
+            .entry((pack.pack_groups.clone(), pack.audience))
             .or_default()
             .push(pack);
     }
@@ -125,12 +201,17 @@ pub fn plan(manifest: &Manifest, cfg: &Config, now: SystemTime) -> Option<Work> 
                 .unwrap_or_default(),
         };
         if cfg.packs.fold_reason(&inventory, floor).is_some() {
-            let mut selected: Vec<_> = fresh.iter().map(|p| p.checksum.clone()).collect();
+            let mut selected: Vec<_> = fresh
+                .iter()
+                .take(MAX_REPLACEMENT_PACKS)
+                .map(|p| p.checksum.clone())
+                .collect();
             let mut size: u64 = fresh.iter().map(|p| p.pack_size).sum();
             let mut buffers: Vec<_> = packs.iter().filter(|p| p.tier == 1).collect();
             buffers.sort_by_key(|p| p.pack_size);
             for buffer in buffers {
-                if buffer.pack_size > size.saturating_mul(u64::from(cfg.packs.geometric_factor)) {
+                let limit = size.saturating_mul(u64::from(cfg.packs.geometric_factor));
+                if selected.len() == MAX_REPLACEMENT_PACKS || buffer.pack_size > limit {
                     break;
                 }
                 size = size.saturating_add(buffer.pack_size);
@@ -138,6 +219,18 @@ pub fn plan(manifest: &Manifest, cfg: &Config, now: SystemTime) -> Option<Work> 
             }
             return Some(Work::Fold(selected));
         }
+    }
+    // Each push adds a pack without a class, so a due fold comes first. A fold takes only
+    // packs with a class, so it cannot keep the classification waiting.
+    let unclassified: Vec<_> = manifest
+        .packs
+        .iter()
+        .filter(|p| !redundant_history(p) && open(p))
+        .take(128)
+        .map(|p| p.checksum.clone())
+        .collect();
+    if !unclassified.is_empty() {
+        return Some(Work::Classify(unclassified));
     }
     for pack in manifest.packs.iter().filter(|p| p.tier == 1) {
         if cfg
@@ -365,6 +458,8 @@ pub async fn run(
         plan(&initial.manifest, &initial.config, SystemTime::now())
     };
     if work.is_none() && force {
+        // A forced fold needs no fresh pack, and it writes one pack for each kind. The kind
+        // is thus a part of this key, or each call folds the same packs again without an end.
         let mut families: BTreeMap<_, Vec<String>> = BTreeMap::new();
         for p in initial
             .manifest
@@ -550,25 +645,18 @@ pub async fn run(
         abort_after(handle, Phase::Prepared)?;
         (journal, current, physical)
     };
+    let mut scoped = None;
     if journal.metadata {
         let (returned, classification) = pack_segments::classify(physical).await?;
         physical = returned;
-        if let Some(mixed) = classification
+        let mixed: Vec<_> = classification
             .packs
             .iter()
-            .find(|p| p.mixed && journal.selected.contains(&p.checksum))
-        {
-            journal.selected = vec![mixed.checksum.clone()];
-            journal.metadata = false;
-            physical = pack_segments::plan(
-                physical.input,
-                journal.selected.clone(),
-                cfg.refs.clone(),
-                resources,
-            )
-            .await?;
-            save_journal(&path, &journal).await?;
-        } else {
+            .filter(|p| p.mixed && journal.selected.contains(&p.checksum))
+            .take(MAX_REPLACEMENT_PACKS)
+            .map(|p| p.checksum.clone())
+            .collect();
+        if mixed.is_empty() {
             let outcome =
                 repair_metadata(handle, &captured, classification, lease, cfg, log).await?;
             drop(physical);
@@ -578,6 +666,17 @@ pub async fn run(
             let _ = tokio::fs::remove_dir_all(&journal.root).await;
             return Ok(Some(outcome));
         }
+        journal.selected = mixed;
+        journal.metadata = false;
+        physical = pack_segments::plan(
+            physical.input,
+            journal.selected.clone(),
+            cfg.refs.clone(),
+            resources,
+        )
+        .await?;
+        save_journal(&path, &journal).await?;
+        scoped = Some(classification);
     }
     for family in 0..physical.families.len() {
         if physical.families[family].completed {
@@ -738,6 +837,16 @@ pub async fn run(
     drop(finished);
     let _ = tokio::fs::remove_file(path).await;
     let _ = tokio::fs::remove_dir_all(journal.root).await;
+    // The other packs of the batch get their class only now: a resume compares each captured
+    // descriptor, so an earlier change would make the journal of a stopped unit useless.
+    if let Some(classification) = scoped
+        && let Err(error) =
+            repair_metadata(handle, &captured, classification, lease, cfg, log).await
+    {
+        log(format!(
+            "classification of the other packs failed: {error:#}"
+        ));
+    }
     Ok(Some(outcome))
 }
 

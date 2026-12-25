@@ -122,13 +122,16 @@ finished. Storage/manifest growth is an explicit tradeoff until a separate safe 
 ## 4. One conserving lifecycle
 
 Push/follow/import publish fresh inputs through the WAL. Independent geometric folds combine compatible
-families into tier-1 buffers, excluding frozen packs. Size or settlement freezes useful buffers into tier-2
+families into tier-1 buffers, excluding frozen packs. A family has the packs of all kinds with the same groups
+and audience, because a fold writes history and blob packs that a later fold must find. A due fold comes before
+a classification, so constant pushes cannot delay it. One replacement has at most 4,096 inputs. Size or settlement freezes useful buffers into tier-2
 history and blob segments. Ratio-driven re-segmentation improves the global layout when sufficient new
 frozen material accumulates. A manual base operation uses the same mechanism; there is no weekly trigger.
 
 Lifecycle defaults include factor 2, 16 fresh packs, a one-day age arm requiring at least two packs, 14-day
 settlement, a 75% frozen target and a 0.5 re-segmentation ratio. Fresh-byte thresholds scale with repository
-size and the delivery floor. Missing scope classification or certificates is repaired independently.
+size and the delivery floor. Missing scope classification or certificates is repaired independently. A unit that
+finds mixed packs rewrites all of them, and gives the other packs of its batch their class after the seal.
 
 `[packs]` is the lifecycle configuration; `walgit.example.toml` documents every field. No alternate engine
 selector or retired-object timeout exists. Delta-search threads are resolved explicitly before invoking Git;

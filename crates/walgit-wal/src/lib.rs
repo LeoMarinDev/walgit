@@ -22,7 +22,7 @@ pub mod tasks;
 
 pub use absent::{AbsentRecord, AbsentUpdate};
 pub use checkpoint::{CheckpointTrigger, checkpoint_due};
-pub use classification::PackClassification;
+pub use classification::{MAX_REPLACEMENT_PACKS, PackClassification};
 pub use error::{CoordError, RefError, WalError};
 pub use handle::{ObjectAccess, RepoHandle};
 pub use progress::{Progress, Reporter};
