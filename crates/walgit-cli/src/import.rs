@@ -5,7 +5,7 @@
 //! and publishes a ref snapshot from the source repo's refs.
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use tracing::info;
 
 use walgit_config::Config;
-use walgit_git::{IngestOptions, ObjectFormat};
+use walgit_git::{IngestOptions, ObjectFormat, git_command};
 use walgit_store::{DynStore, open_store};
 use walgit_wal::Registry;
 
@@ -117,7 +117,7 @@ async fn import_into(
         bail!("{id} has an absent-blob record; an import cannot keep it");
     }
     // Collect refs from the source repo.
-    let refs_output = Command::new("git")
+    let refs_output = git_command()
         .args(["for-each-ref", "--format=%(objectname) %(refname)"])
         .current_dir(&git_dir)
         .output()
@@ -131,7 +131,7 @@ async fn import_into(
     let refs_text = String::from_utf8_lossy(&refs_output.stdout);
 
     // HEAD target first: the filter always keeps it.
-    let head_probe = Command::new("git")
+    let head_probe = git_command()
         .args(["symbolic-ref", "HEAD"])
         .current_dir(&git_dir)
         .output()?;
@@ -173,7 +173,7 @@ async fn import_into(
         updates.len()
     );
     // Also capture HEAD target.
-    let head_output = Command::new("git")
+    let head_output = git_command()
         .args(["symbolic-ref", "HEAD"])
         .current_dir(&git_dir)
         .output()?;
@@ -204,7 +204,7 @@ async fn import_into(
     // Do not pass `--revs`: that mode reads an explicit revision list from
     // stdin, while `--all` already enumerates every ref in the source repo.
     let pack_started = Instant::now();
-    let mut pack_child = tokio::process::Command::new("git")
+    let mut pack_child = tokio::process::Command::from(git_command())
         .args(["pack-objects", "--all", "--stdout"])
         .current_dir(&git_dir)
         .stdin(Stdio::null())
@@ -417,7 +417,7 @@ async fn import_reusing_packs(
 ) -> Result<()> {
     let started = Instant::now();
     // Loose objects (if any) -> one pack inside the source repo.
-    let loose = Command::new("git")
+    let loose = git_command()
         .args(["count-objects"])
         .current_dir(git_dir)
         .output()
@@ -429,7 +429,7 @@ async fn import_reusing_packs(
         .unwrap_or(0);
     if loose_count > 0 {
         info!(loose_count, "packing loose objects in source");
-        let st = Command::new("git")
+        let st = git_command()
             .args(["repack", "-d"])
             .current_dir(git_dir)
             .status()
@@ -570,6 +570,7 @@ mod ref_filter_tests {
 mod absent_record_tests {
     use super::*;
     use futures::TryStreamExt;
+    use std::process::Command;
     use walgit_proto::prost::Message;
     use walgit_proto::{keys, v1::Manifest};
     use walgit_store::{ObjectStoreExt, Prefixed, PutMode};

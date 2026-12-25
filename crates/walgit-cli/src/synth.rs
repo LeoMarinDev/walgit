@@ -12,9 +12,10 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
+use walgit_git::git_command;
 
 use crate::SynthSize;
 
@@ -49,8 +50,8 @@ pub async fn run(
 
     // git init
     let _git_dir = out.join(".git");
-    let status = Command::new("git")
-        .args(["init", "--quiet"])
+    let status = git_command()
+        .args(["init", "--quiet", "--template="])
         .current_dir(&out)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -68,7 +69,7 @@ pub async fn run(
         ("committer.date", "2020-01-01T00:00:00Z"),
         ("author.date", "2020-01-01T00:00:00Z"),
     ] {
-        Command::new("git")
+        git_command()
             .args(["config", key, val])
             .current_dir(&out)
             .stdout(Stdio::null())
@@ -88,7 +89,7 @@ pub async fn run(
     let stream = generate_stream(seed, n_commits, n_files, n_branches, n_tags, binary);
 
     // Pipe the stream to `git fast-import`.
-    let mut child = Command::new("git")
+    let mut child = git_command()
         .args(["fast-import", "--quiet", "--done"])
         .current_dir(&out)
         .stdin(Stdio::piped())
@@ -109,7 +110,7 @@ pub async fn run(
     }
 
     // Checkout the main branch so it's a working tree.
-    Command::new("git")
+    git_command()
         .args(["checkout", "-f", "main"])
         .current_dir(&out)
         .stdout(Stdio::null())
@@ -117,7 +118,7 @@ pub async fn run(
         .status()?;
 
     // Verify with git fsck.
-    let fsck = Command::new("git")
+    let fsck = git_command()
         .args(["fsck", "--full", "--strict"])
         .current_dir(&out)
         .output()
@@ -130,7 +131,7 @@ pub async fn run(
     }
 
     // Print the HEAD commit for verification.
-    let head = Command::new("git")
+    let head = git_command()
         .args(["rev-parse", "HEAD"])
         .current_dir(&out)
         .output()?;
@@ -398,6 +399,7 @@ impl StreamWriter {
 mod tests {
     use super::*;
     use std::path::Path;
+    use std::process::Command;
 
     #[test]
     fn rng_determinism() {

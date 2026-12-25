@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
+use walgit_git::git_command;
 
 pub struct MirrorArgs {
     pub from: String,
@@ -516,7 +517,7 @@ fn origin_of(url: &str) -> String {
 }
 
 fn git(dir: Option<&Path>) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::from(git_command());
     if let Some(d) = dir {
         cmd.arg("-C").arg(d);
     }
@@ -558,8 +559,8 @@ async fn ensure_bare_repo(dir: &Path) -> Result<()> {
         );
         return Ok(());
     }
-    let out = Command::new("git")
-        .args(["init", "-q", "--bare"])
+    let out = Command::from(git_command())
+        .args(["init", "-q", "--bare", "--template="])
         .arg(dir)
         .output()
         .await

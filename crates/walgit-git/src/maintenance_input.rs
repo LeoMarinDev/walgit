@@ -4,13 +4,13 @@
 //! the blocking task, so cancellation cannot release it while files are copied.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use walgit_proto::v1::{PackRef, RefSnapshot};
 
-use crate::{AbsentSet, GitError, LocalRepo, ObjectFormat, RepoId, ge};
+use crate::{AbsentSet, GitError, LocalRepo, ObjectFormat, RepoId, ge, git_command};
 
 pub struct MaintenanceInput {
     pub repo: LocalRepo,
@@ -267,7 +267,7 @@ pub(crate) fn verify(
     }
     // Git verifies every index entry against the decoded object, including CRCs
     // and delta dependencies. No verbose object inventory is collected in RAM.
-    let output = Command::new("git")
+    let output = git_command()
         .arg("-C")
         .arg(repo.path())
         .args(["verify-pack"])
@@ -288,6 +288,7 @@ pub(crate) fn verify(
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::process::Command;
 
     fn git(repo: &LocalRepo, args: &[&str], input: &str) -> String {
         let mut child = Command::new("git")

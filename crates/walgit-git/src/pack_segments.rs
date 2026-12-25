@@ -14,7 +14,7 @@ use walgit_proto::v1::{PackKind, PackRef};
 
 use crate::maintenance_input::MaintenanceInput;
 use crate::pack_groups::resolve_groups;
-use crate::{AbsentSet, GitError, RefSnapshotData, ge};
+use crate::{AbsentSet, GitError, RefSnapshotData, ge, git_command};
 
 /// Explicit worker resource headroom. Delta memory bounds the search window,
 /// not Git's total RSS (Git also maintains object metadata and delta buffers).
@@ -651,7 +651,7 @@ fn invalid(e: impl std::fmt::Display) -> GitError {
 }
 
 fn git(input: &MaintenanceInput) -> Command {
-    let mut command = Command::new("git");
+    let mut command = git_command();
     command.arg("-C").arg(input.repo.path());
     command
 }

@@ -19,6 +19,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::time::{Instant, timeout_at};
 
+use crate::git_command::git_program;
+
 /// Name prefix of the directories of [`RemoteAccess`], for [`clear_leftovers`].
 pub const ACCESS_PREFIX: &str = "access-";
 
@@ -499,7 +501,7 @@ const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get && printf "username=%s
 /// `git` with a clean environment and no configuration of the host. It has no
 /// credential, so it is also for local commands. `home` is a private directory.
 pub fn base_command(git: &Path, home: &Path) -> Command {
-    let mut command = Command::new(git);
+    let mut command = Command::from(git_program(git));
     command.env_clear();
     for name in KEPT_VARIABLES {
         if let Some(value) = std::env::var_os(name) {

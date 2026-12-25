@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use crate::GitError;
+use crate::{GitError, git_command};
 
 pub struct FetchedDelta {
     /// The scratch repository (persistent; see module docs).
@@ -51,7 +51,7 @@ pub async fn fetch_refs<S: std::hash::BuildHasher + Sync>(
     scratch: &Path,
 ) -> Result<FetchedDelta, GitError> {
     let git = |args: &[&str]| {
-        let mut c = tokio::process::Command::new("git");
+        let mut c = tokio::process::Command::from(git_command());
         c.arg("--git-dir")
             .arg(scratch)
             .args(args)
@@ -90,7 +90,7 @@ pub async fn fetch_refs<S: std::hash::BuildHasher + Sync>(
             .await
             .map_err(GitError::Io)?;
         ok(
-            git(&["init", "-q", "--bare"])
+            git(&["init", "-q", "--bare", "--template="])
                 .output()
                 .await
                 .map_err(GitError::Io)?,
@@ -190,7 +190,7 @@ pub async fn fetch_refs<S: std::hash::BuildHasher + Sync>(
 /// What a previous [`fetch_refs`] left in the scratch: upstream's tips
 /// (`refs/follow/*`) and the pack it wrote, if any.
 pub async fn read_scratch(scratch: &Path) -> Result<FetchedDelta, GitError> {
-    let out = tokio::process::Command::new("git")
+    let out = tokio::process::Command::from(git_command())
         .arg("--git-dir")
         .arg(scratch)
         .args([

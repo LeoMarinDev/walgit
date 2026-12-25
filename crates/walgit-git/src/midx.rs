@@ -3,7 +3,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::{GitError, LocalRepo, ObjectId, ge};
+use crate::{GitError, LocalRepo, ObjectId, ge, git_command};
 
 #[derive(Debug)]
 pub struct VerifiedMidx {
@@ -175,7 +175,7 @@ impl LocalRepo {
             }
             let input = format!("{}\n", names.join("\n"));
             checked(
-                Command::new("git").arg("-C").arg(repo.path()).args([
+                git_command().arg("-C").arg(repo.path()).args([
                     "multi-pack-index",
                     "write",
                     "--bitmap",
@@ -185,14 +185,14 @@ impl LocalRepo {
             )?;
             let verified = verify_files(&repo)?;
             checked(
-                Command::new("git")
+                git_command()
                     .arg("-C")
                     .arg(repo.path())
                     .args(["multi-pack-index", "verify"]),
                 None,
             )?;
             checked(
-                Command::new("git").arg("-C").arg(repo.path()).args([
+                git_command().arg("-C").arg(repo.path()).args([
                     "rev-list",
                     "--test-bitmap",
                     &commit.to_string(),
@@ -200,7 +200,7 @@ impl LocalRepo {
                 None,
             )?;
             checked(
-                Command::new("git").arg("-C").arg(repo.path()).args([
+                git_command().arg("-C").arg(repo.path()).args([
                     "config",
                     "pack.allowPackReuse",
                     "multi",

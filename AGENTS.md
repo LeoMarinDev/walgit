@@ -540,6 +540,13 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   repository and index these trees. The made trees are never in a repository that a walk reads, because they can
   hide an absent tree.
 
+- **D54 (2026-12-25): No hook starts.** Pushed content is only data and never reaches `hooks/` of a serving copy.
+  But `update-ref`, `pack-refs` and `fetch` start `reference-transaction` if a file with this name is there, for
+  example after a restore of a cache directory. So `git_command` in `walgit-git` is the only place that starts
+  `git`, and it gives `-c core.hooksPath=/dev/null`. An argument wins over the configuration of the repository and
+  over `GIT_CONFIG_*` of the host, which the follow and the mirror replace. Each `init` has an empty
+  `--template=`, so a new repository has no `hooks/`. A test refuses a direct start of `git` in production code.
+
 ## 5. Working rules
 
 - **No backwards compatibility (pre-1.0, banner at top):** change the shape and delete the old one in the same

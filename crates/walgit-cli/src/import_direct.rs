@@ -13,7 +13,6 @@
 //! materialize by downloading the pack set and loading the ref snapshot.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,6 +21,7 @@ use tracing::info;
 use walgit_proto::prost::Message;
 
 use walgit_config::Config;
+use walgit_git::git_command;
 use walgit_proto::keys;
 use walgit_proto::v1::{Checkpoint, CheckpointRef, Manifest, PackRef, Ref, RefSnapshot};
 use walgit_proto::{WAL_FORMAT_VERSION, time};
@@ -866,7 +866,7 @@ fn hostname() -> String {
 }
 
 fn count_loose(git_dir: &Path) -> u64 {
-    Command::new("git")
+    git_command()
         .args(["count-objects"])
         .current_dir(git_dir)
         .output()
@@ -882,7 +882,7 @@ fn count_loose(git_dir: &Path) -> u64 {
 
 /// `for-each-ref` with peeled tags + HEAD target.
 fn read_ref_snapshot(git_dir: &Path) -> Result<RefSnapshot> {
-    let out = Command::new("git")
+    let out = git_command()
         .args([
             "for-each-ref",
             "--format=%(objectname)%00%(*objectname)%00%(refname)",
@@ -912,7 +912,7 @@ fn read_ref_snapshot(git_dir: &Path) -> Result<RefSnapshot> {
     }
     refs.sort_by(|a, b| a.name.cmp(&b.name));
     refs.dedup_by(|a, b| a.name == b.name);
-    let head = Command::new("git")
+    let head = git_command()
         .args(["symbolic-ref", "-q", "HEAD"])
         .current_dir(git_dir)
         .output()?;
@@ -959,7 +959,7 @@ pub fn verify_refs_in_packs(
     input.push('\n');
     let run = |args: &[&str], stdin: &str| -> Result<std::process::Output> {
         use std::io::Write;
-        let mut child = Command::new("git")
+        let mut child = git_command()
             .arg("--git-dir")
             .arg(scratch.path())
             .args(args)
@@ -1042,14 +1042,14 @@ fn scan_packs(dir: &Path) -> Result<Vec<LocalPack>> {
 /// --revs --all` into `dir/pack-<hash>.pack` + `.history` marker.
 fn build_history_pack(git_dir: &Path, dir: &Path, base: &str) -> Result<LocalPack> {
     use std::io::Write;
-    let tips = Command::new("git")
+    let tips = git_command()
         .arg("--git-dir")
         .arg(git_dir)
         .args(["for-each-ref", "--format=%(objectname)"])
         .output()
         .context("git for-each-ref")?;
     anyhow::ensure!(tips.status.success(), "git for-each-ref failed");
-    let mut child = Command::new("git")
+    let mut child = git_command()
         .arg("--git-dir")
         .arg(git_dir)
         .args([
@@ -1094,7 +1094,7 @@ fn build_history_pack(git_dir: &Path, dir: &Path, base: &str) -> Result<LocalPac
 /// `git commit-graph write --reachable --split=replace --changed-paths` in the
 /// source, then copy the single chain layer to `dest`.
 fn build_commit_graph_layer(git_dir: &Path, dest: &Path) -> Result<()> {
-    let st = std::process::Command::new("git")
+    let st = git_command()
         .arg("--git-dir")
         .arg(git_dir)
         .args([
@@ -1132,6 +1132,7 @@ fn idx_object_count(idx: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")

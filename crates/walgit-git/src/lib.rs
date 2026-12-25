@@ -7,6 +7,7 @@ mod absent_set;
 pub mod content_fetch;
 pub mod content_rule;
 pub mod follow;
+mod git_command;
 pub mod live_packs;
 pub mod maintenance_input;
 pub mod midx;
@@ -23,6 +24,7 @@ pub mod special_files;
 pub mod stop;
 pub mod upload_gix;
 pub use absent_set::{AbsentMode, AbsentSet};
+pub use git_command::git_command;
 pub use upload_gix::ObjectFaulter;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -626,9 +628,9 @@ impl LocalRepo {
     pub fn init(root: &Path, id: &RepoId, format: ObjectFormat) -> Result<Self, GitError> {
         let path = id.local_dir(root);
         std::fs::create_dir_all(path.parent().unwrap_or(root)).map_err(GitError::Io)?;
-        // `git init --bare [--object-format=...] <path>`.
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("init").arg("--bare");
+        // `git init --bare --template= [--object-format=...] <path>`.
+        let mut cmd = git_command();
+        cmd.args(["init", "--bare", "--template="]);
         if format == ObjectFormat::Sha256 {
             cmd.arg("--object-format=sha256");
         }
@@ -656,7 +658,7 @@ impl LocalRepo {
             ("uploadpack.allowSidebandAll", "true"),
             ("pack.writeReverseIndex", "true"),
         ] {
-            let _ = std::process::Command::new("git")
+            let _ = git_command()
                 .arg("-C")
                 .arg(&path)
                 .args(["config", k, v])
@@ -1299,7 +1301,7 @@ impl LocalRepo {
 
         if has_oid_cmds {
             input.push_str("prepare\ncommit\n");
-            let out = std::process::Command::new("git")
+            let out = git_command()
                 .current_dir(&self.inner.path)
                 .env("GIT_DIR", &self.inner.path)
                 .args(["update-ref", "--stdin"])
@@ -2086,7 +2088,7 @@ impl LocalRepo {
 
     /// Run `git` with cwd=repo, `GIT_DIR` set, capturing output.
     pub async fn git(&self, args: &[&str]) -> Result<std::process::Output, GitError> {
-        let mut cmd = Command::new("git");
+        let mut cmd = Command::from(git_command());
         cmd.current_dir(&self.inner.path)
             .env("GIT_DIR", &self.inner.path)
             .args(args)
@@ -2212,7 +2214,7 @@ impl LocalRepo {
         // the pack into `index-pack --stdin`, which writes pack + idx (+ rev)
         // under the pack dir and prints the checksum.
         let hash = {
-            let mut po = tokio::process::Command::new("git")
+            let mut po = tokio::process::Command::from(git_command())
                 .current_dir(&self.inner.path)
                 .env("GIT_DIR", &self.inner.path)
                 .args([
@@ -2234,7 +2236,7 @@ impl LocalRepo {
                 .ok_or_else(|| std::io::Error::other("git stdout unavailable"))?
                 .try_into()
                 .map_err(GitError::Io)?;
-            let ip = tokio::process::Command::new("git")
+            let ip = tokio::process::Command::from(git_command())
                 .current_dir(&self.inner.path)
                 .env("GIT_DIR", &self.inner.path)
                 .args([
@@ -2402,7 +2404,7 @@ impl LocalRepo {
             .ok_or_else(|| GitError::InvalidInput("no pack names".into()))?
             .clone();
         let input = format!("{}\n", names.join("\n"));
-        let out = std::process::Command::new("git")
+        let out = git_command()
             .current_dir(&self.inner.path)
             .env("GIT_DIR", &self.inner.path)
             .args([
@@ -2602,7 +2604,7 @@ impl LocalRepo {
         if connectivity_only {
             args.push("--connectivity-only");
         }
-        let mut child = tokio::process::Command::new("git")
+        let mut child = tokio::process::Command::from(git_command())
             .current_dir(&self.inner.path)
             .env("GIT_DIR", &self.inner.path)
             .args(&args)
@@ -2676,7 +2678,7 @@ impl LocalRepo {
     }
 
     fn git_cmd_sync(&self, args: &[&str]) -> Result<std::process::Output, GitError> {
-        let mut cmd = std::process::Command::new("git");
+        let mut cmd = git_command();
         cmd.current_dir(&self.inner.path)
             .env("GIT_DIR", &self.inner.path)
             .args(args)
@@ -2699,7 +2701,7 @@ impl LocalRepo {
             let mut full_args: Vec<String> = Vec::with_capacity(args.len() + 1);
             full_args.push(cmd_name.clone());
             full_args.extend(args.iter().cloned());
-            let mut cmd = std::process::Command::new("git");
+            let mut cmd = git_command();
             cmd.current_dir(&path)
                 .env("GIT_DIR", &path)
                 .args(&full_args)
@@ -2733,7 +2735,7 @@ impl LocalRepo {
     {
         let mut body = body;
         let git_protocol = protocol.git_protocol_env();
-        let mut cmd = Command::new("git");
+        let mut cmd = Command::from(git_command());
         cmd.current_dir(&self.inner.path)
             .env("GIT_DIR", &self.inner.path)
             .env("GIT_PROTOCOL", git_protocol)
@@ -2895,7 +2897,7 @@ fn git_index_pack(
         format!("{}\n", repo_path.join("objects").display()),
     )
     .map_err(GitError::Io)?;
-    let mut child = std::process::Command::new("git")
+    let mut child = git_command()
         .current_dir(repo_path)
         .env("GIT_DIR", &scratch)
         .env("GIT_TRACE2_EVENT", &trace_path)

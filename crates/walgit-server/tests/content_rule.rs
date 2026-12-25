@@ -1137,8 +1137,8 @@ async fn a_record_can_come_during_git_fsck_of_an_audit() {
         std::fs::write(tools.path().join("holds-fsck"), "").unwrap();
         // It ends also if the test fails before it writes `go`.
         let text = format!(
-            "PATH=\"${{PATH#*:}}\"\nif [ \"$1\" = fsck ]; then\n  : > '{dir}/started'\n  n=0\n  \
-             while [ ! -e '{dir}/go' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\nfi\n\
+            "PATH=\"${{PATH#*:}}\"\ncase \" $* \" in *\" fsck \"*)\n  : > '{dir}/started'\n  n=0\n  \
+             while [ ! -e '{dir}/go' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done;;\nesac\n\
              exec git \"$@\""
         );
         script(&tools.path().join("git"), &text);
@@ -6159,7 +6159,7 @@ async fn a_push_ends_if_the_check_of_a_special_file_cannot_run() {
     let dir = tempfile::tempdir().unwrap();
     let (binary, calls) = (dir.path().join("git"), dir.path().join("calls"));
     let text = format!(
-        "case \"$*\" in\ninit*/check.git) echo \"$*\" >> '{}'; exit 1 ;;\nesac\nexec git \"$@\"",
+        "case \"$*\" in\n*' init '*/check.git) echo \"$*\" >> '{}'; exit 1 ;;\nesac\nexec git \"$@\"",
         calls.display()
     );
     script(&binary, &text);

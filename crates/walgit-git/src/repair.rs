@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use crate::GitError;
+use crate::{GitError, git_command};
 
 pub struct RepairPack {
     /// Scratch directory holding the repo and the pack; the caller removes it after publishing.
@@ -35,7 +35,7 @@ pub async fn fetch_objects_as_pack(
         .await
         .map_err(GitError::Io)?;
     let git = |args: &[&str]| {
-        let mut c = tokio::process::Command::new("git");
+        let mut c = tokio::process::Command::from(git_command());
         c.arg("--git-dir")
             .arg(&scratch)
             .args(args)
@@ -56,7 +56,7 @@ pub async fn fetch_objects_as_pack(
         }
     };
     ok(
-        git(&["init", "-q", "--bare"])
+        git(&["init", "-q", "--bare", "--template="])
             .output()
             .await
             .map_err(GitError::Io)?,
