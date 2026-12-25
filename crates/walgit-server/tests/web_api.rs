@@ -757,6 +757,100 @@ async fn remote_paths_stay_in_the_commit() -> TestResult {
     Ok(())
 }
 
+/// Damage the stored content of `blobs` in the local packs of the server. The
+/// object headers stay correct, so only a read of the content fails.
+async fn damage_content(server: &Server, blobs: &[String]) -> TestResult {
+    use std::io::{Seek as _, Write as _};
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = server.state.registry.open(&id).await?;
+    let local = handle.local();
+    let mut damaged = 0;
+    for pack in local.packs()? {
+        let stem = local
+            .path()
+            .join(format!("objects/pack/pack-{}", pack.checksum));
+        let (idx, pack) = (stem.with_extension("idx"), stem.with_extension("pack"));
+        // Another file, because the server can have a map of the old one.
+        let copy = stem.with_extension("damaged");
+        std::fs::write(&copy, std::fs::read(&pack)?)?;
+        let mut file = std::fs::OpenOptions::new().write(true).open(&copy)?;
+        // `<id> <type> <size> <size in the pack> <offset in the pack>`
+        let list = git_in(local.path(), &["verify-pack", "-v", idx.to_str().unwrap()])?;
+        for line in list.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if !blobs.iter().any(|b| fields.first() == Some(&b.as_str())) {
+                continue;
+            }
+            anyhow::ensure!(fields.len() == 5, "the blob must not be a delta: {line}");
+            let (stored, offset): (u64, u64) = (fields[3].parse()?, fields[4].parse()?);
+            file.seek(std::io::SeekFrom::Start(offset + stored / 2))?;
+            file.write_all(&[0xff; 16])?;
+            damaged += 1;
+        }
+        std::fs::rename(&copy, &pack)?;
+    }
+    anyhow::ensure!(damaged == blobs.len(), "damaged {damaged} of {blobs:?}");
+    Ok(())
+}
+
+/// The size of a blob decides before the server reads its content. A read of
+/// the content of `big.*` fails here, and the answer does not change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_blob_above_the_limit_is_not_read() -> TestResult {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    git_in(dir, &["init", "-q", "-b", "main"])?;
+    std::fs::write(dir.join("limit.txt"), vec![b'a'; LIMIT])?;
+    std::fs::write(dir.join("big.txt"), vec![b'b'; LIMIT + 1])?;
+    std::fs::write(dir.join("big.dat"), vec![0; LIMIT + 1])?;
+    git_in(dir, &["add", "."])?;
+    git_in(dir, &["commit", "-q", "-m", "sizes"])?;
+    let url = server.repo_url("o", "r");
+    // No delta, so each blob has its own content in the pack.
+    git_in(dir, &["-c", "pack.window=0", "push", "-q", &url, "main"])?;
+
+    let at_limit = json(&server, "/o/r/api/blob/main/limit.txt").await?;
+    assert_eq!(at_limit["size"], LIMIT);
+    assert_eq!(at_limit["contents"].as_str().map(str::len), Some(LIMIT));
+    assert!(at_limit.get("too_large").is_none());
+    assert!(
+        server.registry_has_packs("o", "r").await,
+        "this server must read the packs on its disk"
+    );
+
+    let paths = ["big.txt", "big.txt?raw", "big.dat", "big.dat?raw"];
+    let mut before = Vec::new();
+    for path in paths {
+        let blob = json(&server, &format!("/o/r/api/blob/main/{path}")).await?;
+        assert_eq!(blob["too_large"], true, "{path}");
+        assert_eq!(blob["size"], LIMIT + 1, "{path}");
+        assert!(blob.get("contents").is_none(), "{path}");
+        assert!(blob.get("binary").is_none(), "{path}");
+        before.push(blob);
+    }
+
+    let names = [
+        "rev-parse",
+        "main:limit.txt",
+        "main:big.txt",
+        "main:big.dat",
+    ];
+    let blobs: Vec<String> = git_in(dir, &names)?.lines().map(String::from).collect();
+    damage_content(&server, &blobs).await?;
+    // The control: a read of damaged content fails.
+    let (status, _, _) = get(&server, "/o/r/api/blob/main/limit.txt").await?;
+    assert_eq!(status, 404, "the damage must stop a read of the content");
+    for (path, before) in paths.iter().zip(before) {
+        let (status, text, _) = get(&server, &format!("/o/r/api/blob/main/{path}")).await?;
+        assert_eq!(status, 200, "{path}: the server read the content: {text}");
+        assert_eq!(serde_json::from_str::<Value>(&text)?, before, "{path}");
+    }
+    Ok(())
+}
+
 /// D15/D27: the repo-scoped API is `/{owner}/{repo}/api/…` (and `…/api-browser/…`);
 /// the pre-D15 `/services/api/{owner}/{repo}/…` shape is gone (no aliases —
 /// AGENTS banner).

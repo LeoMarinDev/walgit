@@ -797,17 +797,18 @@ async fn git(local: &walgit_git::LocalRepo, args: Vec<String>) -> Result<Vec<u8>
 }
 
 /// The object that `res.path` names in the tree of the commit, if its type is
-/// `kind`. Never give `<sha>:<path>` to git: some versions first read the whole
-/// text as `git describe` output, so a path that ends with `-g<hex>` selects any
-/// object of the repository.
+/// `kind`, and its size (see [`sole_entry`]). Never give `<sha>:<path>` to git:
+/// some versions first read the whole text as `git describe` output, so a path
+/// that ends with `-g<hex>` selects any object of the repository.
 async fn local_entry(
     local: &walgit_git::LocalRepo,
     res: &Resolved,
     kind: &str,
-) -> Result<String, ApiError> {
+) -> Result<(String, Option<i64>), ApiError> {
     let args = [
         "--literal-pathspecs",
         "ls-tree",
+        "-l",
         "-z",
         "--full-tree",
         &res.sha,
@@ -821,27 +822,30 @@ async fn local_entry(
     } else {
         None
     };
-    let (found, id) = entry
+    let (found, id, size) = entry
         .ok_or_else(|| not_found(format!("path '{}' does not exist in {}", res.path, res.sha)))?;
     if found != kind {
         return Err(not_found(format!("'{}' is not a {kind}", res.path)));
     }
-    Ok(id.to_string())
+    Ok((id.to_string(), size))
 }
 
-/// Type and id of the only entry in `ls-tree -z` output. `ls-tree` normalizes a
-/// path (`./a`, `a//b`) and lists a directory for `.`, so the name must be equal
-/// to `path`, byte for byte.
-fn sole_entry<'a>(out: &'a [u8], path: &[u8]) -> Option<(&'a str, &'a str)> {
+/// Type, id and size of the only entry in `ls-tree -l -z` output. `ls-tree`
+/// normalizes a path (`./a`, `a//b`) and lists a directory for `.`, so the name
+/// must be equal to `path`, byte for byte. Only a blob has a size, and git reads
+/// it from the object header. An absent blob has the text `BAD` in its place.
+fn sole_entry<'a>(out: &'a [u8], path: &[u8]) -> Option<(&'a str, &'a str, Option<i64>)> {
     let entry = out.strip_suffix(b"\0")?;
     let tab = entry.iter().position(|b| *b == b'\t')?;
     let (meta, name) = entry.split_at(tab);
     if name.strip_prefix(b"\t")? != path {
         return None;
     }
-    let mut fields = std::str::from_utf8(meta).ok()?.split(' ');
+    // git pads the size with spaces.
+    let mut fields = std::str::from_utf8(meta).ok()?.split_ascii_whitespace();
     let (_mode, kind, id) = (fields.next()?, fields.next()?, fields.next()?);
-    Some((kind, id))
+    let size = fields.next().and_then(|s| s.parse().ok());
+    Some((kind, id, size))
 }
 
 fn parse_commit_record(record: &str) -> Option<Commit> {
@@ -921,7 +925,7 @@ async fn render_tree(
     let spec = if res.path.is_empty() {
         format!("{}^{{tree}}", res.sha)
     } else {
-        local_entry(local, res, "tree").await?
+        local_entry(local, res, "tree").await?.0
     };
     let bytes = git(
         local,
@@ -1159,9 +1163,16 @@ async fn blob(
                     (size as i64, Some(o.data.to_vec()))
                 }
             } else {
-                let id = local_entry(&r.local, &res, "blob").await?;
-                let bytes = git(&r.local, vec!["cat-file".into(), "blob".into(), id]).await?;
-                (bytes.len() as i64, Some(bytes))
+                let (id, size) = local_entry(&r.local, &res, "blob").await?;
+                match size {
+                    Some(size) if size > MAX_BLOB as i64 => (size, None),
+                    // Without a size the blob is absent, and the read reports it.
+                    _ => {
+                        let args = vec!["cat-file".into(), "blob".into(), id];
+                        let bytes = git(&r.local, args).await?;
+                        (bytes.len() as i64, Some(bytes))
+                    }
+                }
             };
             let is_text = size <= MAX_BLOB as i64
                 && bytes
@@ -1468,23 +1479,25 @@ fn normalize_rename(s: &str) -> String {
 mod tests {
     #[test]
     fn sole_entry_needs_one_entry_with_the_exact_name() {
-        let one = b"100644 blob 1234\td/b.txt\0";
-        assert_eq!(super::sole_entry(one, b"d/b.txt"), Some(("blob", "1234")));
+        let one = b"100644 blob 1234      12\td/b.txt\0";
+        let blob = Some(("blob", "1234", Some(12)));
+        assert_eq!(super::sole_entry(one, b"d/b.txt"), blob);
         assert_eq!(super::sole_entry(one, b"d//b.txt"), None);
         assert_eq!(super::sole_entry(one, b"b.txt"), None);
         assert_eq!(super::sole_entry(b"", b"d/b.txt"), None);
-        let two = b"100644 blob 1234\ta\x00100644 blob 5678\tb\0";
+        let two = b"100644 blob 1234      12\ta\x00100644 blob 5678      12\tb\0";
         assert_eq!(super::sole_entry(two, b"a"), None);
         assert_eq!(super::sole_entry(two, b"b"), None);
         // Two names that are different bytes but the same text after a lossy conversion.
-        let latin1 = b"100644 blob 1234\tcaf\xe9\0";
+        let latin1 = b"100644 blob 1234      12\tcaf\xe9\0";
         assert_eq!(super::sole_entry(latin1, "caf\u{fffd}".as_bytes()), None);
-        assert_eq!(
-            super::sole_entry(latin1, b"caf\xe9"),
-            Some(("blob", "1234"))
-        );
-        let tab = b"040000 tree 1234\ta\tb\0";
-        assert_eq!(super::sole_entry(tab, b"a\tb"), Some(("tree", "1234")));
+        assert_eq!(super::sole_entry(latin1, b"caf\xe9"), blob);
+        let tab = b"040000 tree 1234       -\ta\tb\0";
+        let tree = Some(("tree", "1234", None));
+        assert_eq!(super::sole_entry(tab, b"a\tb"), tree);
+        let absent = b"100644 blob 1234     BAD\ta\0";
+        let no_size = Some(("blob", "1234", None));
+        assert_eq!(super::sole_entry(absent, b"a"), no_size);
     }
 
     #[test]

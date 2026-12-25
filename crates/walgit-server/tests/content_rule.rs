@@ -650,6 +650,43 @@ async fn a_repository_with_a_record_gets_no_bitmap() {
     }
 }
 
+/// `git ls-tree -l` gives no size for an absent blob. The answer must be neither
+/// `too_large` nor an empty file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_blob_api_answers_404_for_an_absent_blob() {
+    let mut src = source();
+    // One byte above the limit of the blob API. The next commit adds this file too.
+    let big = vec![b'a'; 2 * 1024 * 1024 + 1];
+    std::fs::write(src.dir.path().join("gone-big.txt"), big).unwrap();
+    src.c3 = commit_on(&src, &src.c3, "gone-small.txt", "small");
+    let names = ["gone-small.txt", "gone-big.txt"];
+    let ids = names.map(|name| blob(&src, &src.c3, name));
+    let absent = ids.each_ref().map(String::as_str);
+
+    let server = start().await;
+    let handle = store_with(&server, &src, "r", &absent).await;
+    let paths = ["*", "!gone-small.txt", "!gone-big.txt"];
+    permit(&handle, MAIN, &src.c3, &absent, &paths).await;
+    assert!(
+        server.registry_has_packs("o", "r").await,
+        "this server must read the packs on its disk"
+    );
+    for id in absent {
+        assert!(!handle.local().has_object(&oid(id)), "{id} is present");
+    }
+
+    // The control: the same commit has a blob that the server can read.
+    let present = server.get_text("/o/r/api/blob/main/b.txt?raw", &[]);
+    assert_eq!(step("read blob", present).await.unwrap(), "b3\n");
+    for name in names {
+        for query in ["", "?raw"] {
+            let path = format!("/o/r/api/blob/main/{name}{query}");
+            let status = step("read absent blob", server.get_status(&path)).await;
+            assert_eq!(status.unwrap(), 404, "{path}");
+        }
+    }
+}
+
 async fn next(server: &Server, handle: &RepoHandle) -> Unit {
     let unit = next_unit(&server.state, handle.id());
     step("next unit", unit).await.unwrap()
