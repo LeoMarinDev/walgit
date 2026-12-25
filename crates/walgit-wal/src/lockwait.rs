@@ -1,6 +1,7 @@
 //! Lock-wait observability (D19). Every per-repository lock on a request path — `RepoHandle::rw`
 //! (readers), `sync_mutex`, `pack_mutex` (also what a second caller of a running `materialize`
-//! waits on) — is acquired through [`timed`]: `try_*` first (the fast path costs nothing), and
+//! waits on), `publish_gate` (a push batch behind a late attempt of a replacement seal) — is
+//! acquired through [`timed`]: `try_*` first (the fast path costs nothing), and
 //! only a wait that actually queued is timed, recorded in `walgit_lock_wait_seconds{lock}`, kept
 //! as a per-lock maximum ([`snapshot`], printed by the runtime watchdog) and, past
 //! `telemetry.lock_wait_warn`, logged as a WARN `lock wait` line carrying `lock`, `repo`,

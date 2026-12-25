@@ -54,6 +54,12 @@ pub struct RepoHandle {
     /// stuck behind a multi-GB materialization (only removals take the write
     /// lock, briefly).
     pub(crate) pack_mutex: TokioMutex<()>,
+    /// Keeps the push batches of this host out of a late attempt of a
+    /// replacement seal. A batch holds it from its start to its end, and the
+    /// seal holds it for one attempt at a time. Lock sequence: `publish_gate`
+    /// first, then `sync_mutex` or `pack_mutex`. Never take it while you hold
+    /// one of these two.
+    pub(crate) publish_gate: TokioMutex<()>,
 
     // Current manifest (last known). Short critical sections, no await.
     pub(crate) manifest: PLRwLock<Arc<Manifest>>,
@@ -154,6 +160,7 @@ impl RepoHandle {
             rw: Arc::new(TokioRwLock::new(())),
             sync_mutex: TokioMutex::new(()),
             pack_mutex: TokioMutex::new(()),
+            publish_gate: TokioMutex::new(()),
             manifest: PLRwLock::new(Arc::new(manifest)),
             manifest_version: PLMutex::new(version),
             state: PLMutex::new(state),

@@ -578,8 +578,12 @@ pub async fn run(
     log(format!(
         "pack lifecycle {work:?}: capturing {bytes} committed bytes in isolated scratch"
     ));
-    drop(handle.sync_full().await?);
+    // The view comes first: the full sync then downloads each pack that the view
+    // names. In the opposite order, a push on another host between the two calls
+    // gives a view with a pack that is not on this disk. More packs on the disk
+    // than in the view do no harm.
     let current = handle.publication_view().await?;
+    drop(handle.sync_full().await?);
     // A damaged record stops the unit here, before the copy of the packs.
     let absent = permitted(handle, &current.manifest).await?;
     let cpu = std::thread::available_parallelism().map_or(1, usize::from);

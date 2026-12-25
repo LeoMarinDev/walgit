@@ -2383,6 +2383,128 @@ async fn pack_count_has_a_limit() -> Result<()> {
     Ok(())
 }
 
+/// A push through another host commits after the full sync of a unit and before the unit reads
+/// the manifest that it captures. The unit must have each pack that this manifest names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_on_another_host_does_not_stop_a_unit() -> Result<()> {
+    use walgit_server::ops::{CompactOutcome, CompactRequest, compact_repo};
+    let mut c = Cluster::new(1310, 1).await?;
+    // Only the full sync of the unit can give this host a pack: it has none before the unit, and
+    // it downloads none in the background.
+    let unit = c.add_instance("unit", &|cfg| {
+        disk_cache(cfg);
+        cfg.wal.prefetch_packs = false;
+    });
+    let other = c.add_instance("other", &disk_cache);
+    let mut p = Pusher::new(0);
+    for _ in 0..4 {
+        push_file(&mut p, &c.instances[other], &c.id, true).await?;
+    }
+    let link = &c.instances[unit].link;
+    let handle = c.instances[unit].open(&c.id).await?;
+
+    // After this log line, the unit reads the manifest for the full sync and for the capture.
+    let (send, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let log = |line: String| {
+        if line.starts_with("pack lifecycle ") && line.contains(": capturing ") {
+            send.send(link.gate_next("get", "manifest.pb")).unwrap();
+        }
+    };
+    let request = CompactRequest {
+        force: false,
+        rebuild_base: false,
+    };
+    let push = async {
+        let first = started.recv().await.context("the unit did not start")?;
+        first.entered().await;
+        let second = link.gate_next("get", "manifest.pb");
+        first.release();
+        second.entered().await;
+        let before = c.truth_manifest().await?.head_seq;
+        push_file(&mut p, &c.instances[other], &c.id, false).await?;
+        let after = c.truth_manifest().await?.head_seq;
+        second.release();
+        anyhow::Ok((before, after))
+    };
+    let both = async { tokio::join!(compact_repo(&handle, request, &log), push) };
+    let (out, pushed) = tokio::time::timeout(Duration::from_mins(1), both).await?;
+    let (before, after) = pushed?;
+    ensure!(before < after, "the push did not commit");
+    let out = out.context("a push on another host stopped the unit")?;
+    ensure!(matches!(out, CompactOutcome::Published { .. }), "{out:?}");
+
+    let observer = c.observer();
+    let fresh = observer.open(&c.id).await?;
+    drop(fresh.sync_full().await?);
+    git_line(fresh.local().path(), &["rev-list", "--objects", &p.tip]);
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
+/// The first log claim of an additive publication loses to a push on another host. The repeat
+/// needs only the new manifest, so it must not wait for a download of the pack of that push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_publication_downloads_no_pack() -> Result<()> {
+    use walgit_server::ops::{CompactOutcome, CompactRequest, compact_repo};
+    let mut c = Cluster::new(1311, 1).await?;
+    let unit = c.add_instance("unit", &disk_cache);
+    let other = c.add_instance("other", &disk_cache);
+    let mut p = Pusher::new(0);
+    for _ in 0..4 {
+        push_file(&mut p, &c.instances[other], &c.id, true).await?;
+    }
+    let link = &c.instances[unit].link;
+    let handle = c.instances[unit].open(&c.id).await?;
+
+    // The packs are mixed, so the first log claim after this line is that of an additive output.
+    let (send, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let log = |line: String| {
+        if line.starts_with("pack lifecycle ") && line.contains(": capturing ") {
+            send.send(link.gate_next("put", "/log/")).unwrap();
+        }
+    };
+    let request = CompactRequest {
+        force: false,
+        rebuild_base: false,
+    };
+    let push = async {
+        let first = started.recv().await.context("the unit did not start")?;
+        first.entered().await;
+        let second = link.gate_next("put", "/log/");
+        let before = c.truth_manifest().await?.head_seq;
+        push_file(&mut p, &c.instances[other], &c.id, false).await?;
+        let pushed = c.truth_manifest().await?.head_seq;
+        // A delay of zero changes nothing, but the trace then names each GET of a pack file.
+        let traced = FaultPlan {
+            delay_after: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        link.set(traced.with_only(&["/wal/"]));
+        link.take_trace();
+        first.release();
+        second.entered().await;
+        let repeated = c.truth_manifest().await?.head_seq;
+        let reads = link.take_trace();
+        link.heal();
+        second.release();
+        anyhow::Ok((before, pushed, repeated, reads))
+    };
+    let both = async { tokio::join!(compact_repo(&handle, request, &log), push) };
+    let (out, pushed) = tokio::time::timeout(Duration::from_mins(1), both).await?;
+    let (before, pushed, repeated, reads) = pushed?;
+    ensure!(before < pushed, "the push did not commit");
+    ensure!(pushed == repeated, "the first claim did not lose");
+    assert!(reads.is_empty(), "the repeat read pack files: {reads:#?}");
+    let out = out?;
+    ensure!(matches!(out, CompactOutcome::Published { .. }), "{out:?}");
+
+    // The next sync that needs objects downloads the pack of the push.
+    drop(handle.sync_full().await?);
+    git_line(handle.local().path(), &["rev-list", "--objects", &p.tip]);
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
 /// One push that committed while a unit was at work.
 struct PushDuringUnit {
     /// The output of the unit that was live before this push.

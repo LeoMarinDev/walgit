@@ -664,10 +664,11 @@ pub struct TelemetryConfig {
     /// Falls back to env `GOOGLE_CLOUD_PROJECT` then the metadata server.
     pub trace_project: Option<String>,
     /// A wait on a per-repository lock or a store permit on a request path (`RepoHandle::rw`,
-    /// `sync_mutex`, `pack_mutex`, the GCS bulk permits) longer than this is logged as a WARN
-    /// `lock wait` line with `lock`, `repo`, `wait_ms` (+ the request's id from the span); every
-    /// wait that was not immediately satisfied lands in `walgit_lock_wait_seconds{lock}`. D19's
-    /// incident (a queued writer starving readers for 60–680 s) is what this makes visible.
+    /// `sync_mutex`, `pack_mutex`, `publish_gate`, the GCS bulk permits) longer than this is logged
+    /// as a WARN `lock wait` line with `lock`, `repo`, `wait_ms` (+ the request's id from the
+    /// span); every wait that was not immediately satisfied lands in
+    /// `walgit_lock_wait_seconds{lock}`. D19's incident (a queued writer starving readers for
+    /// 60–680 s) is what this makes visible.
     #[serde(with = "humantime_serde")]
     pub lock_wait_warn: Duration,
 }

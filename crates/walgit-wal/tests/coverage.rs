@@ -7,7 +7,7 @@ use walgit_config::{Config, PackGroupConfig, PackGroupKind};
 use walgit_git::{ObjectFormat, RepoId};
 use walgit_proto::v1::{
     Checkpoint, CheckpointRef, Manifest, PackAudience, PackGroupCoverage, PackKind, PackRef, Ref,
-    RefSnapshot,
+    RefSnapshot, RefTransaction, RefUpdate,
 };
 use walgit_store::{
     ObjectStoreExt, PutMode,
@@ -297,7 +297,7 @@ struct Sealed {
 /// Seal the replacement of one pack while the store follows `plan` and `meanwhile` runs beside it.
 async fn seal_under(
     plan: FaultPlan,
-    meanwhile: impl AsyncFnOnce(&Arc<MemoryStore>, &FaultStore),
+    meanwhile: impl AsyncFnOnce(&Arc<MemoryStore>, &FaultStore, &Arc<RepoHandle>),
 ) -> Sealed {
     let store = MemoryStore::shared();
     let dir = tempfile::tempdir().unwrap();
@@ -321,7 +321,7 @@ async fn seal_under(
     seed(&store, &manifest).await;
     let lease = tokio::sync::Mutex::new(
         walgit_store::coord::try_acquire(
-            store.clone(),
+            link.clone(),
             "test-seal-lease",
             "test",
             "seal",
@@ -334,7 +334,7 @@ async fn seal_under(
     link.set(plan);
     // `meanwhile` comes first: it arms its gates before the seal touches the store.
     let ((), result) = futures::join!(
-        meanwhile(&store, &link),
+        meanwhile(&store, &link, &h),
         h.seal_pack_replacement(
             &captured,
             std::slice::from_ref(&input.checksum),
@@ -393,7 +393,7 @@ async fn a_landed_seal_answered_412_keeps_the_commit() {
             p_cas_fail_after: 1.0,
             ..Default::default()
         }),
-        async |_, _| {},
+        async |_, _, _| {},
     )
     .await;
     let committed = committed_manifest(&sealed.store).await;
@@ -420,7 +420,7 @@ async fn a_seal_answered_409_that_lands_later_keeps_its_segment() {
             p_cas_conflict_late: 1.0,
             ..Default::default()
         }),
-        async |_, _| {},
+        async |_, _, _| {},
     )
     .await;
     let committed = committed_manifest(&sealed.store).await;
@@ -449,7 +449,7 @@ async fn a_seal_that_cannot_read_the_manifest_back_is_unknown() {
             }))),
             ..Default::default()
         }),
-        async |_, _| {},
+        async |_, _, _| {},
     )
     .await;
     assert!(
@@ -468,7 +468,7 @@ async fn a_landed_seal_is_acknowledged_when_its_catch_up_fails() {
             p_cas_fail_after: 1.0,
             ..Default::default()
         }),
-        async |store, link| {
+        async |store, link, _| {
             let cas = link.gate_next("put", "manifest.pb");
             cas.entered().await;
             let evidence = link.gate_next("get", "manifest.pb");
@@ -492,6 +492,153 @@ async fn a_landed_seal_is_acknowledged_when_its_catch_up_fails() {
     assert_eq!(committed.head_seq, seq + 1);
     drop(sealed.handle.sync_refs().await.unwrap());
     assert_eq!(sealed.handle.manifest().head_seq, seq + 1);
+}
+
+/// Push a new tag for the blob "conserved" of [`seal_under`], and return the sequence of the push.
+async fn push_tag(handle: &RepoHandle, n: u32) -> u64 {
+    let update = RefUpdate {
+        name: format!("refs/tags/t{n}"),
+        new_oid: "36bd89f6b9eaa8f9ac71d4793ad78a353c540695".into(),
+        ..Default::default()
+    };
+    let txn = RefTransaction {
+        updates: vec![update],
+        atomic: true,
+        ..Default::default()
+    };
+    let pushed = handle
+        .publish_push(None, txn, std::collections::HashMap::new())
+        .await
+        .unwrap();
+    assert!(pushed.per_ref.iter().all(|(_, result)| result.is_ok()));
+    pushed.seq
+}
+
+/// Pushes on the host of a seal take the log slot of its first three attempts. The fourth attempt
+/// holds back these pushes, so the seal gets its slot and the push commits after it.
+#[tokio::test]
+async fn a_push_on_the_same_host_waits_for_the_fourth_seal_attempt() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let limit = Duration::from_secs(20);
+    let mut last_push = 0;
+    let sealed = seal_under(FaultPlan::default(), async |_, link, handle| {
+        let mut claim = link.gate_next("put", "/log/");
+        for n in 1..=3 {
+            timeout(limit, claim.entered()).await.expect("no claim");
+            timeout(limit, push_tag(handle, n))
+                .await
+                .expect("a push waits for an early attempt");
+            let next = link.gate_next("put", "/log/");
+            claim.release();
+            claim = next;
+        }
+        timeout(limit, claim.entered()).await.expect("no claim");
+        let next = link.gate_next("put", "/log/");
+        let order = async {
+            let waits = timeout(Duration::from_millis(500), next.entered())
+                .await
+                .is_err();
+            claim.release();
+            if waits {
+                next.entered().await;
+            }
+            next.release();
+            waits
+        };
+        let both = async { tokio::join!(push_tag(handle, 4), order) };
+        let (seq, waits) = timeout(limit, both).await.expect("the push never commits");
+        assert!(waits, "a push claimed a log slot during the fourth attempt");
+        last_push = seq;
+    })
+    .await;
+    let seq = sealed.result.expect("the fourth attempt must seal");
+    assert_eq!(last_push, seq + 1);
+    let committed = committed_manifest(&sealed.store).await;
+    assert_eq!(committed.head_seq, last_push);
+    assert!(
+        committed
+            .retired_packs
+            .iter()
+            .any(|p| p.checksum == sealed.replaced)
+    );
+    // D19: the wait of the push is visible. No other test of this file waits for this lock.
+    let waits = walgit_wal::lockwait::snapshot_for(&id());
+    let gate = waits.iter().find(|(lock, _)| *lock == "publish_gate");
+    assert!(
+        gate.is_some_and(|(_, max_ms)| *max_ms >= 250),
+        "the wait for `publish_gate` is not recorded: {waits:?}"
+    );
+}
+
+/// From its fourth attempt, a seal waits for a running push of this host and only then reads the
+/// manifest. If it reads first, the push takes the slot. A commit on another host takes the slot of
+/// the fourth attempt here, because the fifth attempt must also wait.
+#[tokio::test]
+async fn each_late_seal_attempt_waits_for_a_running_push() {
+    use futures::FutureExt;
+    let limit = std::time::Duration::from_secs(20);
+    let mut last_push = 0;
+    let seal = seal_under(FaultPlan::default(), async |store, link, handle| {
+        let mut claim = link.gate_next("put", "/log/");
+        for n in 1..=2 {
+            claim.entered().await;
+            push_tag(handle, n).await;
+            let next = link.gate_next("put", "/log/");
+            claim.release();
+            claim = next;
+        }
+        claim.entered().await;
+        push_tag(handle, 3).await;
+        for attempt in 4..=5 {
+            // The renewal of the lease is the first request of an attempt.
+            let start = link.gate_next("put", "test-seal-lease");
+            claim.release();
+            start.entered().await;
+            let pushed = link.gate_next("put", "/log/");
+            let order = async {
+                pushed.entered().await;
+                let view = link.gate_next("get", "manifest.pb");
+                start.release();
+                // The seal runs in this task, so it goes as far as it can in each of these turns.
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+                let waits = view.entered().now_or_never().is_none();
+                assert!(
+                    waits,
+                    "attempt {attempt} read the manifest during a push of the same host"
+                );
+                pushed.release();
+                view
+            };
+            let (seq, view) = tokio::join!(push_tag(handle, attempt), order);
+            last_push = seq;
+            view.entered().await;
+            claim = link.gate_next("put", "/log/");
+            view.release();
+            claim.entered().await;
+            if attempt == 4 {
+                let cache = tempfile::tempdir().unwrap();
+                let other = fresh(store, config(cache.path())).await;
+                other.publish_settings("", "test", "other").await.unwrap();
+            }
+        }
+        claim.release();
+    });
+    let sealed = tokio::time::timeout(limit, seal)
+        .await
+        .expect("the seal and the pushes wait for each other");
+    let seq = sealed.result.expect("the fifth attempt must seal");
+    assert_eq!(seq, last_push + 1);
+    let committed = committed_manifest(&sealed.store).await;
+    assert_eq!(committed.head_seq, seq);
+    assert!(
+        committed
+            .retired_packs
+            .iter()
+            .any(|p| p.checksum == sealed.replaced)
+    );
 }
 
 #[tokio::test]

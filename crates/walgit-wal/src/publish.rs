@@ -601,6 +601,15 @@ impl Verified {
 
 /// Process a batch of publish requests through the full CAS loop.
 async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Result<(), WalError> {
+    // A late attempt of a replacement seal holds back the pushes of this host.
+    let _gate = crate::lockwait::timed(
+        "publish_gate",
+        &handle.id,
+        handle.cfg.telemetry.lock_wait_warn,
+        || handle.publish_gate.try_lock().ok(),
+        handle.publish_gate.lock(),
+    )
+    .await;
     let batch_size = batch.len() as u64;
     let span = tracing::info_span!(
         "wal.publish",
@@ -1223,7 +1232,10 @@ pub(crate) async fn publish_compact_classified(
 
     loop {
         if attempts > 0 {
-            handle.sync_impl().await?;
+            // A repeat needs only the new manifest. A download of the packs of
+            // other hosts makes that manifest old again before the claim. The
+            // next sync that needs objects downloads them.
+            handle.sync_impl_level(crate::sync::SyncLevel::Refs).await?;
         }
 
         let (manifest, known_version) = handle.manifest_pair();

@@ -199,7 +199,7 @@ log_filter = "info,walgit=debug"  # EnvFilter; overridden by RUST_LOG
 metrics = true                    # Prometheus on /metrics
 # trace_project = ""              # GCP project for trace-id correlation in JSON logs (optional)
 lock_wait_warn = "1s"             # WARN "lock wait" (lock, repo, wait_ms, request_id) when a request waits longer than this on
-                                  # rw/sync_mutex/pack_mutex/bulk permits; histogram walgit_lock_wait_seconds{lock}
+                                  # rw/sync_mutex/pack_mutex/publish_gate/bulk permits; histogram walgit_lock_wait_seconds{lock}
 
 [events]                          # docs/EVENTS.md — read only by the bridge (roles ∋ "events"); never gates a push
 # webhook_url = "https://hooks.example.com/walgit"   # each batch of ref events is POSTed as a JSON array

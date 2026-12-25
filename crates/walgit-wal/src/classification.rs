@@ -11,6 +11,11 @@ use walgit_store::{ObjectStore, PutBody, PutMode, StoreError};
 /// The most packs that one replacement can retire, and the most that it can add.
 pub const MAX_REPLACEMENT_PACKS: usize = 4096;
 
+/// The first attempt of a seal, counted from 1, that holds back the pushes of
+/// this host. Without constant pushes, a seal needs fewer attempts and no push
+/// waits.
+const FIRST_GATED_ATTEMPT: u32 = 4;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PackClassification {
     pub checksum: String,
@@ -414,6 +419,13 @@ impl RepoHandle {
                 .heartbeat(captured.config.packs.lease_ttl)
                 .await
                 .map_err(|e| invalid(format!("replacement lease: {e}")))?;
+            // From here to the claim, one push of this host is sufficient to
+            // lose the attempt. The guard goes away at the end of each attempt.
+            let gate = if attempt + 1 >= FIRST_GATED_ATTEMPT {
+                Some(self.publish_gate.lock().await)
+            } else {
+                None
+            };
             let view = self.publication_view().await?;
             let current = view.manifest;
             let version = view.version;
@@ -573,6 +585,8 @@ impl RepoHandle {
                 return Ok(seq);
             }
             drop_own_slot(&self.store, &slot).await;
+            // Pushes of this host can continue during the pause.
+            drop(gate);
             tokio::time::sleep(std::time::Duration::from_millis(5 + u64::from(attempt) * 7)).await;
         }
         Err(WalError::Retry {
