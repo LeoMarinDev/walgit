@@ -25,6 +25,9 @@ use crate::error::WalError;
 use crate::progress::Reporter;
 
 pub const BLOCK_SIZE: u64 = 1024 * 1024;
+/// The most deltas between an object and its base, for a read of the size and of
+/// the content.
+const MAX_DELTA_CHAIN: usize = 4096;
 
 /// Process-wide cache of pack data blocks (all repos, all packs). Misses are
 /// single-flight per block (`moka::future::Cache::try_get_with`).
@@ -278,7 +281,7 @@ impl RemotePacks {
         };
         let mut cur = (pi, off);
         let mut size: Option<u64> = None;
-        for _ in 0..256 {
+        for _ in 0..=MAX_DELTA_CHAIN {
             if let Some(o) = self.objects.get(&cur) {
                 return Ok(Some((o.kind, size.unwrap_or(o.data.len() as u64))));
             }
@@ -342,7 +345,7 @@ impl RemotePacks {
             if let Some(o) = self.objects.get(&cur) {
                 break o;
             }
-            if chain.len() > 4096 {
+            if chain.len() > MAX_DELTA_CHAIN {
                 return Err(WalError::Corrupt("delta chain too deep".into()));
             }
             let (entry, head) = self.read_entry_header(cur.0, cur.1).await?;

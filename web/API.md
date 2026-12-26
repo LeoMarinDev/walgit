@@ -423,7 +423,14 @@ Directory listing (one round trip for the repo home).
   (`git log -1 ref -- path`); shown in the tree header. Omit if unknown.
 - `readme` (optional): contents of the first entry named (case-insensitive)
   `README`, `README.md`, `README.markdown`, `README.txt`, `README.rst`, only
-  if valid UTF-8. Rendered as Markdown under the listing.
+  if valid UTF-8, its size is known and not above the size limit (walgit's
+  limit is 2 MiB; the limit is the server's choice). Rendered as Markdown under
+  the listing. A README above the limit stays in `entries` with its `size`, so
+  a client can see that it exists.
+- If the server cannot read a size or the README at this time, the answer is
+  still `200`: the `size` is `-1`, or `readme` is absent. This answer has
+  `Cache-Control: no-store` and no ETag, also for a full sha, so the next
+  request reads the objects again.
 - `404` if `ref` is unknown or `path` is not a tree (e.g. a blob path).
 - `{ref}` may be a name (resolved per §3; response SWR + ETag) or a full sha
   (response **immutable**). The UI always sends the sha. `sha` in the

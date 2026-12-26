@@ -851,6 +851,179 @@ async fn a_local_blob_above_the_limit_is_not_read() -> TestResult {
     Ok(())
 }
 
+const README_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Pushes one directory for each size of a README. Returns the commit and the
+/// blob of `above/README.md`.
+fn readme_fixture(server: &Server) -> anyhow::Result<(String, String)> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    git_in(dir, &["init", "-q", "-b", "main"])?;
+    git_in(dir, &["config", "user.email", "t@t"])?;
+    git_in(dir, &["config", "user.name", "Tester"])?;
+    let files = [
+        ("at/README.md", vec![b'a'; README_LIMIT]),
+        ("above/README.md", vec![b'b'; README_LIMIT + 1]),
+        ("two/README", vec![b'c'; README_LIMIT + 1]),
+        ("two/README.md", b"small".to_vec()),
+        ("empty/README.md", Vec::new()),
+    ];
+    for (name, content) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, content)?;
+    }
+    git_in(dir, &["add", "."])?;
+    git_in(dir, &["commit", "-q", "-m", "readmes"])?;
+    let url = server.repo_url("o", "r");
+    // No delta, so each blob has its own content in the pack.
+    git_in(dir, &["-c", "pack.window=0", "push", "-q", &url, "main"])?;
+    let commit = git_in(dir, &["rev-parse", "main"])?;
+    let above = git_in(dir, &["rev-parse", "main:above/README.md"])?;
+    Ok((commit.trim().into(), above.trim().into()))
+}
+
+async fn assert_readme_limit(server: &Server) -> TestResult {
+    let at = json(server, "/o/r/api/tree/main/at").await?;
+    let contents = at["readme"]["contents"].as_str();
+    assert_eq!(contents.map(str::len), Some(README_LIMIT));
+    let empty = json(server, "/o/r/api/tree/main/empty").await?;
+    assert_eq!(empty["readme"]["contents"], "");
+    for (dir, name) in [("above", "README.md"), ("two", "README")] {
+        let tree = json(server, &format!("/o/r/api/tree/main/{dir}")).await?;
+        assert!(tree.get("readme").is_none(), "{dir}");
+        // The entry tells a client that the README exists.
+        assert_eq!(tree["entries"][0]["name"], name, "{dir}");
+        assert_eq!(tree["entries"][0]["size"], README_LIMIT + 1, "{dir}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_tree_omits_a_large_readme() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    readme_fixture(&server)?;
+    assert_readme_limit(&server).await?;
+    assert!(
+        server.registry_has_packs("o", "r").await,
+        "this server must read the packs on its disk"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_tree_omits_a_large_readme() -> TestResult {
+    use std::sync::atomic::Ordering;
+    let big = Server::start().await?;
+    big.put_repo("o", "r").await?;
+    let (_, above) = readme_fixture(&big)?;
+    let small = big
+        .start_sibling_with(|cfg| {
+            cfg.cache.max_bytes = bytesize::ByteSize::b(1);
+        })
+        .await?;
+    assert_readme_limit(&small).await?;
+    assert!(
+        !small.registry_has_packs("o", "r").await,
+        "this server must read the packs from the store"
+    );
+
+    // The reader keeps each decoded object, so only a first read counts.
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let remote = small.state.registry.open(&id).await?.remote().unwrap();
+    let above = gix_hash::ObjectId::from_hex(above.as_bytes()).unwrap();
+    let before = remote.objects_decoded.load(Ordering::Relaxed);
+    let blob = remote.find(&above).await?.unwrap();
+    assert_eq!(blob.data.len(), README_LIMIT + 1);
+    let decoded = remote.objects_decoded.load(Ordering::Relaxed) - before;
+    assert_eq!(decoded, 1, "the tree request read the large README");
+    Ok(())
+}
+
+/// The size read of a delta follows its chain as far as the content read does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_tree_gives_a_readme_with_a_long_delta_chain() -> TestResult {
+    use std::fmt::Write;
+    let big = Server::start().await?;
+    big.put_repo("o", "r").await?;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    git_in(dir, &["init", "-q", "-b", "main"])?;
+    // Each version is a delta of the one before, so the last version is at the end
+    // of the chain.
+    let lines: Vec<String> = (0..400).map(|n| format!("line {n}\n")).collect();
+    let mut stream = String::new();
+    let mut text = String::new();
+    for kept in 100..400 {
+        text = lines[..kept].concat();
+        stream += "commit refs/heads/main\ncommitter T <t@t> 1700000000 +0000\ndata 0\n";
+        let size = text.len();
+        writeln!(stream, "M 100644 inline README.md\ndata {size}\n{text}")?;
+    }
+    let input = dir.join("stream");
+    std::fs::write(&input, stream)?;
+    let status = std::process::Command::new("git")
+        .args(["fast-import", "--quiet", "--depth=500"])
+        .current_dir(dir)
+        .stdin(std::fs::File::open(&input)?)
+        .status()?;
+    anyhow::ensure!(status.success(), "git fast-import: {status}");
+    let url = big.repo_url("o", "r");
+    // The push uses the deltas again, and the default depth would make them shorter.
+    git_in(dir, &["-c", "pack.depth=500", "push", "-q", &url, "main"])?;
+
+    // `<id> <type> <size> <size in the pack> <offset in the pack> <depth> <base>`
+    let readme = git_in(dir, &["rev-parse", "main:README.md"])?;
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = big.state.registry.open(&id).await?;
+    let mut depth = 0;
+    for pack in handle.local().packs()? {
+        let name = format!("objects/pack/pack-{}.idx", pack.checksum);
+        let list = git_in(handle.local().path(), &["verify-pack", "-v", &name])?;
+        let entry = list.lines().find(|line| line.starts_with(readme.trim()));
+        let field = entry.and_then(|line| line.split_whitespace().nth(5));
+        depth = depth.max(field.map_or(Ok(0), str::parse::<usize>)?);
+    }
+    assert!(depth > 256, "the chain has only {depth} deltas");
+
+    let small = big
+        .start_sibling_with(|cfg| {
+            cfg.cache.max_bytes = bytesize::ByteSize::b(1);
+        })
+        .await?;
+    let tree = json(&small, "/o/r/api/tree/main").await?;
+    assert_eq!(tree["entries"][0]["size"], text.len());
+    assert_eq!(tree["readme"]["contents"], text);
+    Ok(())
+}
+
+/// An answer from before the limit can contain a large README.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_tree_answer_in_the_store_is_not_used() -> TestResult {
+    use sha1::Digest as _;
+    use walgit_store::ObjectStoreExt as _;
+    let big = Server::start().await?;
+    big.put_repo("o", "r").await?;
+    let (commit, _) = readme_fixture(&big)?;
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = big.state.registry.open(&id).await?;
+    let hash = sha1::Sha1::digest(format!("o/r\0tree\0{commit}\0").as_bytes());
+    let key = format!("cache/api/v1/{}.json", hex::encode(hash));
+    let mode = walgit_store::PutMode::Overwrite;
+    handle.store().put_bytes(&key, r#"{"old":1}"#, mode).await?;
+
+    let small = big
+        .start_sibling_with(|cfg| {
+            cfg.cache.max_bytes = bytesize::ByteSize::b(1);
+        })
+        .await?;
+    let tree = json(&small, &format!("/o/r/api/tree/{commit}")).await?;
+    assert!(tree.get("old").is_none(), "the server used the old answer");
+    assert_eq!(tree["entries"].as_array().map(Vec::len), Some(4));
+    Ok(())
+}
+
 /// D15/D27: the repo-scoped API is `/{owner}/{repo}/api/…` (and `…/api-browser/…`);
 /// the pre-D15 `/services/api/{owner}/{repo}/…` shape is gone (no aliases —
 /// AGENTS banner).

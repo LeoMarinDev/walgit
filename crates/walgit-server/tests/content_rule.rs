@@ -687,6 +687,42 @@ async fn the_blob_api_answers_404_for_an_absent_blob() {
     }
 }
 
+/// An absent README has no size. The listing must show it, without a `readme`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tree_api_gives_no_readme_for_an_absent_blob() {
+    let mut src = source();
+    // One byte above the limit of a README. The next commit adds this file too.
+    let big = vec![b'a'; 2 * 1024 * 1024 + 1];
+    std::fs::create_dir(src.dir.path().join("big")).unwrap();
+    std::fs::write(src.dir.path().join("big/README.md"), big).unwrap();
+    src.c3 = commit_on(&src, &src.c3, "dir/README.md", "small");
+    src.c3 = commit_on(&src, &src.c3, "README.md", "root");
+    let ids = ["dir/README.md", "big/README.md"].map(|name| blob(&src, &src.c3, name));
+    let absent = ids.each_ref().map(String::as_str);
+
+    let server = start().await;
+    let handle = store_with(&server, &src, "r", &absent).await;
+    let paths = ["*", "!dir/README.md", "!big/README.md"];
+    permit(&handle, MAIN, &src.c3, &absent, &paths).await;
+    for id in absent {
+        assert!(!handle.local().has_object(&oid(id)), "{id} is present");
+    }
+
+    let tree = async |path: &str| -> Value {
+        let path = format!("/o/r/api/tree/main{path}");
+        let text = step("read tree", server.get_text(&path, &[])).await;
+        serde_json::from_str(&text.unwrap()).unwrap()
+    };
+    // The control: the same commit has a README that the server can read.
+    assert_eq!(tree("").await["readme"]["contents"], "root\n");
+    for dir in ["/dir", "/big"] {
+        let listing = tree(dir).await;
+        assert_eq!(listing["entries"][0]["name"], "README.md", "{dir}");
+        assert_eq!(listing["entries"][0]["size"], -1, "{dir}");
+        assert!(listing.get("readme").is_none(), "{dir}");
+    }
+}
+
 async fn next(server: &Server, handle: &RepoHandle) -> Unit {
     let unit = next_unit(&server.state, handle.id());
     step("next unit", unit).await.unwrap()
@@ -4365,6 +4401,101 @@ async fn counted_with(
     let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, service).await });
     (state, link, base, cache)
+}
+
+/// A read of the store fails during a tree request. The listing stays available,
+/// but nobody keeps it, so the README is back when the store works again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_read_gives_a_tree_that_nobody_stores() {
+    const LARGE: usize = 1_900_000;
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path();
+    git(work, &["init", "-q", "-b", "main"], "");
+    // Text that needs more than one block of 1 MiB in the pack.
+    let mut seed = 1_u64;
+    let large: String = (0..LARGE)
+        .map(|_| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            char::from(b'0' + u8::try_from(seed >> 58).unwrap())
+        })
+        .collect();
+    let files = [
+        ("large/README.md", large.as_str()),
+        ("small/README.md", "small"),
+        ("warm/data", large.as_str()),
+    ];
+    for (name, text) in files {
+        let path = work.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git(work, &["add", "."], "");
+    git(work, &["commit", "-q", "-m", "readmes"], "");
+    let commit = git(work, &["rev-parse", "main"], "");
+    let server = start().await;
+    step("put repo", server.put_repo("o", "r")).await.unwrap();
+    // The tag puts each tree before the blobs in the pack. No delta, so the small
+    // README is behind the large one.
+    git(work, &["tag", "v1"], "");
+    let url = server.repo_url("o", "r");
+    git(
+        work,
+        &["-c", "pack.window=0", "push", "-q", &url, "main"],
+        "",
+    );
+
+    // The packs do not fit this host, so it reads them from the store.
+    let tweak = |c: &mut Config| {
+        c.cache.mode = walgit_config::CacheMode::Budget;
+        c.cache.max_bytes = bytesize::ByteSize::b(1);
+    };
+    let (_state, link, base, _cache) = counted_with(&server, tweak).await;
+    let ask = async |rev: &str, dir: &str| {
+        let request = reqwest::Client::new()
+            .get(format!("{base}/o/r/api/tree/{rev}/{dir}"))
+            .header("If-None-Match", format!("\"{commit}\""));
+        let answer = step("read tree", request.send()).await.unwrap();
+        let status = answer.status().as_u16();
+        let header = |name: &str| {
+            let value = answer.headers().get(name)?;
+            Some(value.to_str().unwrap().to_string())
+        };
+        let (cache, etag) = (header("cache-control"), header("etag"));
+        let text = step("read body", answer.text()).await.unwrap();
+        let tree: Value = serde_json::from_str(&text).unwrap_or_default();
+        (status, cache, etag, tree)
+    };
+
+    // The first block of the pack has the commit, each tree and the start of the
+    // large blob. This request reads only that block.
+    assert_eq!(ask(&commit, "warm").await.0, 200);
+    let plan = walgit_store::fault::FaultPlan {
+        p_err_before: 1.0,
+        ..Default::default()
+    };
+    link.set(plan.with_only(&[".pack"]));
+    // The read of the content fails for `large`, the read of the size for `small`.
+    for (dir, size) in [("large", 1_900_000), ("small", -1)] {
+        for rev in [commit.as_str(), "main"] {
+            let (status, cache, etag, tree) = ask(rev, dir).await;
+            assert_eq!(status, 200, "{rev} {dir}");
+            assert_eq!(tree["entries"][0]["name"], "README.md", "{rev} {dir}");
+            assert_eq!(tree["entries"][0]["size"], size, "{rev} {dir}");
+            assert!(tree.get("readme").is_none(), "{rev} {dir}");
+            assert_eq!(cache.as_deref(), Some("no-store"), "{rev} {dir}");
+            assert_eq!(etag, None, "{rev} {dir}");
+        }
+    }
+
+    link.heal();
+    for (dir, text) in [("large", large.as_str()), ("small", "small")] {
+        let (status, cache, _, tree) = ask(&commit, dir).await;
+        assert_eq!(status, 200, "{dir}");
+        assert!(tree["readme"]["contents"] == text, "{dir}: no README");
+        assert!(cache.unwrap().contains("immutable"), "{dir}");
+        // The client has the ETag of the commit, and the answer is complete again.
+        assert_eq!(ask("main", dir).await.0, 304, "{dir}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

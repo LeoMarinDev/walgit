@@ -883,8 +883,10 @@ fn log_format() -> String {
 
 // ---- tree ----------------------------------------------------------------------
 
+/// Not the word `tree`: a stored answer with that key can contain a README above
+/// `MAX_BLOB`.
 fn tree_key(repo: &str, sha: &str, path: &str) -> String {
-    format!("{repo}\0tree\0{sha}\0{path}")
+    format!("{repo}\0tree2\0{sha}\0{path}")
 }
 
 async fn tree(
@@ -908,10 +910,14 @@ async fn tree(
             if immutable && let Some(hit) = st2.caches.api_immutable.get(&key) {
                 return Ok(Rendered::json(hit, IMMUTABLE, None));
             }
-            let body = match r.remote() {
+            let (body, complete) = match r.remote() {
                 Some(remote) => render_tree_remote(&remote, &res).await?,
-                None => render_tree(&r.local, &res).await?,
+                None => (render_tree(&r.local, &res).await?, true),
             };
+            if !complete {
+                // The next request reads the objects again.
+                return Ok(Rendered::json(body, "no-store", None));
+            }
             Ok(finish(&st2, &r, immutable, &key, &res.sha, body))
         },
     )
@@ -967,7 +973,7 @@ async fn render_tree(
         .ok()
         .and_then(|b| parse_commits(&b).into_iter().next());
     let mut readme = None;
-    if let Some(e) = readme_entry(&entries)
+    if let Some(e) = readable_readme(&entries)
         && let Ok(content) = git(local, vec!["cat-file".into(), "blob".into(), e.sha.clone()]).await
         && let Ok(s) = String::from_utf8(content)
     {
@@ -1007,11 +1013,19 @@ fn readme_entry(entries: &[TreeEntry]) -> Option<&TreeEntry> {
             .contains(&e.name.to_ascii_lowercase().as_str())
     })
 }
+/// The README of a listing, if its size is known and not above `MAX_BLOB`.
+fn readable_readme(entries: &[TreeEntry]) -> Option<&TreeEntry> {
+    readme_entry(entries).filter(|e| (0..=MAX_BLOB as i64).contains(&e.size))
+}
 
 /// Tree listing straight from the remote pack set: entries from the parsed
 /// tree, blob sizes from pack entry headers (concurrent), the newest commit
-/// via a bounded walk, README read directly.
-async fn render_tree_remote(remote: &Remote, res: &Resolved) -> Result<bytes::Bytes, ApiError> {
+/// via a bounded walk, README read directly. The flag is false if a read of a
+/// size or of the README failed: such a listing is not the final answer.
+async fn render_tree_remote(
+    remote: &Remote,
+    res: &Resolved,
+) -> Result<(bytes::Bytes, bool), ApiError> {
     let sha =
         gix_hash::ObjectId::from_hex(res.sha.as_bytes()).map_err(|_| not_found("revision"))?;
     remote.reporter.notice(format!(
@@ -1028,30 +1042,30 @@ async fn render_tree_remote(remote: &Remote, res: &Resolved) -> Result<bytes::By
     }
     let raw = remote.tree_entries(&target).await?;
     let total = raw.len();
-    let entries: Vec<TreeEntry> = futures::stream::iter(raw)
+    let sized: Vec<(TreeEntry, bool)> = futures::stream::iter(raw)
         .map(|e| async move {
             let kind = match e.mode.kind() {
                 gix_object::tree::EntryKind::Tree => "tree",
                 gix_object::tree::EntryKind::Commit => "commit",
                 _ => "blob",
             };
-            let size = if kind == "blob" {
-                remote
-                    .kind_and_size(&e.oid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map_or(-1, |(_, s)| s as i64)
+            // An absent object has no size, and a later request gives the same result.
+            let (size, known) = if kind == "blob" {
+                match remote.kind_and_size(&e.oid).await {
+                    Ok(found) => (found.map_or(-1, |(_, s)| s as i64), true),
+                    Err(_) => (-1, false),
+                }
             } else {
-                -1
+                (-1, true)
             };
-            TreeEntry {
+            let entry = TreeEntry {
                 name: String::from_utf8_lossy(&e.name).to_string(),
                 kind: kind.to_string(),
                 mode: format!("{:06o}", e.mode.kind() as u16),
                 size,
                 sha: e.oid.to_string(),
-            }
+            };
+            (entry, known)
         })
         .buffer_unordered(32)
         .collect()
@@ -1059,31 +1073,38 @@ async fn render_tree_remote(remote: &Remote, res: &Resolved) -> Result<bytes::By
     if total > 64 {
         remote.reporter.notice(format!("Sized {total} entries"));
     }
-    let mut entries = entries;
+    let mut complete = sized.iter().all(|(_, known)| *known);
+    let mut entries: Vec<TreeEntry> = sized.into_iter().map(|(entry, _)| entry).collect();
     sort_entries(&mut entries);
     let commit = remote
         .newest_touching(sha, &res.path)
         .await?
         .map(Commit::from);
     let mut readme = None;
-    if let Some(e) = readme_entry(&entries)
+    if let Some(e) = readable_readme(&entries)
         && let Ok(oid) = gix_hash::ObjectId::from_hex(e.sha.as_bytes())
-        && let Ok(o) = remote.get(&oid).await
-        && let Ok(s) = String::from_utf8(o.data.to_vec())
     {
-        readme = Some(Readme {
-            name: e.name.clone(),
-            contents: s,
-        });
+        match remote.get(&oid).await {
+            Ok(o) => {
+                readme = String::from_utf8(o.data.to_vec())
+                    .ok()
+                    .map(|contents| Readme {
+                        name: e.name.clone(),
+                        contents,
+                    });
+            }
+            Err(_) => complete = false,
+        }
     }
-    Ok(json_bytes(&Tree {
+    let body = json_bytes(&Tree {
         ref_name: res.ref_name.clone(),
         sha: res.sha.clone(),
         path: res.path.clone(),
         entries,
         commit,
         readme,
-    }))
+    });
+    Ok((body, complete))
 }
 
 async fn newest_commit(
@@ -1498,6 +1519,26 @@ mod tests {
         let absent = b"100644 blob 1234     BAD\ta\0";
         let no_size = Some(("blob", "1234", None));
         assert_eq!(super::sole_entry(absent, b"a"), no_size);
+    }
+
+    #[test]
+    fn a_readme_needs_a_size_within_the_limit() {
+        let entry = |name: &str, size: i64| super::TreeEntry {
+            name: name.into(),
+            kind: "blob".into(),
+            mode: "100644".into(),
+            size,
+            sha: "1234".into(),
+        };
+        let max = super::MAX_BLOB as i64;
+        for (size, readable) in [(-1, false), (0, true), (max, true), (max + 1, false)] {
+            let entries = [entry("README.md", size)];
+            let found = super::readable_readme(&entries).is_some();
+            assert_eq!(found, readable, "{size}");
+        }
+        // The first name is the README, also if a second one is small.
+        let two = [entry("README", max + 1), entry("README.md", 5)];
+        assert!(super::readable_readme(&two).is_none());
     }
 
     #[test]
