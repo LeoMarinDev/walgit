@@ -4,13 +4,15 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 JAR="$ROOT/target/tla2tools.jar"
-VERSION="v1.8.0"
-# v1.8.0 is a rolling upstream asset, not an immutable release. This pin
-# identifies 867aefb69ffc2452031292587b389d1fc3eb43ff (2026-09-12). A mismatch fails closed: inspect
-# MANIFEST.MF, upstream commit history and the release asset digest before
-# changing it. Never accept an unverified replacement automatically.
-SHA256="db131ddb48e7004d823bef4493df7b35694babe37505b9d9fa5685e7a331f1f1"
-URL="https://github.com/tlaplus/tlaplus/releases/download/$VERSION/tla2tools.jar"
+VERSION="tla2tools-cc8aa01"
+# Upstream replaces its v1.8.0 asset with each build of master, so this pin
+# reads an unchanged copy from an immutable release of this fork. The copy is
+# the upstream build of cc8aa015febd8504d74f19b475da489848af9de9 (2026-12-24).
+# A mismatch fails closed. To move the pin, inspect MANIFEST.MF, the upstream
+# commit history and the asset digest, run the matrix, and publish a new
+# release. Never accept an unverified replacement automatically.
+SHA256="9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1"
+URL="https://github.com/LeoMarinDev/walgit/releases/download/$VERSION/tla2tools.jar"
 
 command -v java >/dev/null || { echo "TLA+: Java 11+ is required" >&2; exit 2; }
 if command -v sha256sum >/dev/null; then
@@ -34,8 +36,7 @@ valid_jar && exit 0
 mkdir -p "$(dirname "$JAR")"
 
 # Sibling worktrees usually hold a pin-matching jar already; copying one is
-# faster than the download and keeps every checkout on this machine working
-# when the rolling upstream asset moves ahead of the pin. Still pin-verified:
+# faster than the download and works without a network. Still pin-verified:
 # a sibling can seed bytes, never trust.
 for sibling in "$ROOT"/../*/target/tla2tools.jar; do
   [[ -f "$sibling" && "$sibling" != "$JAR" ]] || continue
@@ -54,8 +55,8 @@ trap 'rm -f "$tmp"' EXIT
 echo "TLA+: downloading $VERSION to $JAR"
 curl -fsSL -o "$tmp" "$URL"
 if ! check_sha256 "$tmp"; then
-  echo "TLA+: checksum mismatch for $VERSION — the rolling upstream asset has" >&2
-  echo "TLA+: likely moved past the pin; see the provenance recipe in $0" >&2
+  echo "TLA+: checksum mismatch for $VERSION; the file is not the pinned" >&2
+  echo "TLA+: build. See the provenance recipe in $0" >&2
   exit 1
 fi
 mv "$tmp" "$JAR"

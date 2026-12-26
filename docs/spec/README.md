@@ -111,12 +111,15 @@ MCTrim models a reader-safe collector, and neither proves an unimplemented colle
 
 ## Tool provenance
 
-The checksum-pinned jar is upstream TLA+ `v1.8.0`, revision
-`867aefb69ffc2452031292587b389d1fc3eb43ff`, built 2026-09-12. Its SHA-256 is
-`db131ddb48e7004d823bef4493df7b35694babe37505b9d9fa5685e7a331f1f1`; the downloaded bytes match the
-[release asset digest](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) and jar manifest. This tag is
-rolling. A changed asset must fail checksum verification until provenance is reviewed and checks rerun.
-The [source range](https://github.com/tlaplus/tlaplus/compare/b123b22...867aefb) includes parser/diagnostic
-changes and empty-set equality, enumeration and fingerprint corrections; it is not a semantics-neutral
-update. Historical state counts are not reused as new evidence. The runner does not substitute another
-checker, especially one without equivalent result, liveness and input semantics.
+The checksum-pinned jar is an upstream TLA+ `v1.8.0` build, revision
+`cc8aa015febd8504d74f19b475da489848af9de9`, built 2026-12-24. Its SHA-256 is
+`9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1`; on 2026-12-26 the bytes matched the
+[release asset digest](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) and jar manifest. Upstream
+replaces that asset with each build of `master`, so the runner downloads an unchanged copy from the
+[immutable release](https://github.com/LeoMarinDev/walgit/releases/tag/tla2tools-cc8aa01) of this fork.
+A changed asset must fail checksum verification until provenance is reviewed and checks rerun.
+The [source range](https://github.com/tlaplus/tlaplus/compare/867aefb...cc8aa01) from the previous pin
+(193 commits) includes a fix for liveness violations that the checker did not report, other liveness
+corrections and fixes for races between workers; it is not a semantics-neutral update. Historical state
+counts are not reused as new evidence. The runner does not substitute another checker, especially one
+without equivalent result, liveness and input semantics.
