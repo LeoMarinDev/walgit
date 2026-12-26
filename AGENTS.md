@@ -263,7 +263,8 @@ path that does not emit their URLs. See [migration gates](docs/PACKFILE_MIGRATIO
 Any long work = a task: unique id, per-instance log (`GET …/tasks`), `(repo, kind)` lock (a second start joins;
 a `base-rebuild` task observes one stored request, so its lock is `(repo, request)`, D60),
 replayable packet stream (`GET …/tasks/{id}`). Packets: `notice`, `progress {label,done,total?,unit,percent?}`,
-`task`, terminal `result` | `error`. Web: any JSON endpoint that cannot answer immediately streams the SSE
+`task`, terminal `result` | `error`. A `summary` has at most 2048 bytes and a log line at most 1024 bytes (D62);
+the server log has the full text. Web: any JSON endpoint that cannot answer immediately streams the SSE
 envelope when the client accepts `text/event-stream`; fast answers stay plain cacheable JSON. Git: v2 `fetch`
 advertises `sideband-all` and narrates on band 2 (`remote: * …`). Startup: `cache.prewarm` repos run a `prewarm`
 task; `/readyz` is 503 until done or `prewarm_ready_timeout`. `no-progress` is honoured.
@@ -677,6 +678,16 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   new version of Git, compare `Documentation/githooks.adoc` with `HOOK_EVENTS`.
   - **Rejected.** `git config` for the check: it doubles the time of a start and has the same race. A list of
     permitted keys: it refuses older copies.
+
+- **D62 (2026-12-26): The text of a task record has a limit in bytes.** The number of records and of log lines had
+  a limit, and their length had none. One Git child with 300000 bytes of errors made an overview grow from 4 KiB
+  to more than 500 KiB. A `summary` now has at most 2048 bytes and a log line at most 1024 bytes. A longer text
+  keeps its start and its end: an error names the command first, and Git writes the cause last. The cut is at the
+  write (`Progress::notice`, `Tasks::finish`), so the memory, the replay and the streams have the limit too. The
+  terminal `error` packet and the line `task finished` in the server log have the full text. The server log has
+  the full text of each notice at DEBUG, and of each line of an op also at INFO.
+  - **Rejected.** A cut in each reader: a new reader can miss it, and the memory keeps the full text. A limit for
+    the error in the outcome: it is not in the overview, and a client that waits needs the full cause.
 
 ## 5. Working rules
 

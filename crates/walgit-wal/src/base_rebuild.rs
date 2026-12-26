@@ -5,6 +5,7 @@
 
 use crate::error::WalError;
 use crate::handle::RepoHandle;
+use crate::shorten::shorten;
 use prost::Message;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,9 +21,6 @@ pub const MAX_LOST_ATTEMPTS: u32 = 3;
 /// The limit of a stored error. Each push and each fetch reads the manifest, and one Git child
 /// can write 64 KiB of errors.
 const MAX_ERROR_BYTES: usize = 2048;
-
-/// Replaces the middle of an error that is too long.
-const CUT: &str = " [...] ";
 
 /// The result of one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,19 +72,8 @@ fn count_lost(record: &mut BaseRebuild, reason: &str) {
 /// End each open request up to `request` with an error.
 fn end(record: &mut BaseRebuild, request: u64, error: &str) {
     record.failed = request;
-    record.error = shorten(error);
+    record.error = shorten(error, MAX_ERROR_BYTES);
     clear_attempts(record);
-}
-
-/// The start of an error names the command, and Git writes the cause last, so keep both.
-fn shorten(error: &str) -> String {
-    if error.len() <= MAX_ERROR_BYTES {
-        return error.to_string();
-    }
-    let half = (MAX_ERROR_BYTES - CUT.len()) / 2;
-    let (start, _) = error.split_at(error.floor_char_boundary(half));
-    let (_, last) = error.split_at(error.ceil_char_boundary(error.len() - half));
-    format!("{start}{CUT}{last}")
 }
 
 fn clear_attempts(record: &mut BaseRebuild) {

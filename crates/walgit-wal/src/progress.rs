@@ -12,7 +12,12 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
+use crate::shorten::shorten;
 use crate::tasks::{TaskRecord, TaskState};
+
+/// The limit of a notice. A task keeps many of them, and one Git child can write 64 KiB of
+/// errors. [`Reporter::notice`] writes the full text to the server log.
+const MAX_LOG_LINE_BYTES: usize = 1024;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
@@ -36,7 +41,8 @@ pub enum Progress {
 
 impl Progress {
     pub fn notice(text: impl Into<String>) -> Self {
-        Progress::Notice { text: text.into() }
+        let text = shorten(&text.into(), MAX_LOG_LINE_BYTES);
+        Progress::Notice { text }
     }
     pub fn bar(
         label: impl Into<String>,

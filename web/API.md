@@ -213,6 +213,12 @@ log_tail: [string], params?: {…}}`; `ok` absent = running. Kinds today:
 `params` of a `content-fetch` are only `request` (a digest without the
 credential), `remote` and `refs` (a number).
 
+A `summary` has at most 2048 bytes, and a `notice` and a line of `log_tail`
+have at most 1024 bytes. A longer text keeps its start and its end, with
+` [...] ` between them. The `message` of an `error` packet has no limit.
+For a `base-rebuild`, it can be the stored error of the request, which has
+at most 2048 bytes.
+
 ## 3. Ref + path resolution (`{rest...}` routes)
 
 Page URLs are GitHub-shaped: `/{ref}/{path}` with no delimiter, so

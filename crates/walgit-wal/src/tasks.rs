@@ -25,10 +25,14 @@ use parking_lot::Mutex;
 use serde::Serialize;
 
 use crate::progress::{Progress, ProgressTx};
+use crate::shorten::shorten;
 
 const KEEP_RECORDS: usize = 30;
 const KEEP_LOG: usize = 60;
 const REPLAY: usize = 200;
+
+/// The limit of a summary. The overview of a repository has the summary of each kept record.
+const MAX_SUMMARY_BYTES: usize = 2048;
 
 /// Replayed packets, future packets, and the terminal outcome if already finished.
 pub type TaskAttachment = (
@@ -50,11 +54,12 @@ pub struct TaskRecord {
     /// `None` while running.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
+    /// At most 2048 bytes. The outcome and the server log have the full text.
     pub summary: String,
     /// Latest progress bar, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
-    /// Last notice lines (bounded).
+    /// Last notice lines: at most 60, with at most 1024 bytes each.
     pub log_tail: Vec<String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub params: HashMap<String, String>,
@@ -404,21 +409,16 @@ impl Tasks {
         outcome: Result<(String, Option<serde_json::Value>), (u16, String)>,
         repo_tx: Option<&ProgressTx>,
     ) -> TaskRecord {
+        let text = match &outcome {
+            Ok((text, _)) | Err((_, text)) => text.clone(),
+        };
         let record = {
             let mut rec = state.record.lock();
             rec.finished = Some(now_rfc3339());
             rec.elapsed_ms =
                 u64::try_from(state.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            match &outcome {
-                Ok((summary, _)) => {
-                    rec.ok = Some(true);
-                    rec.summary.clone_from(summary);
-                }
-                Err((_, msg)) => {
-                    rec.ok = Some(false);
-                    rec.summary.clone_from(msg);
-                }
-            }
+            rec.ok = Some(outcome.is_ok());
+            rec.summary = shorten(&text, MAX_SUMMARY_BYTES);
             rec.clone()
         };
         self.running
@@ -461,7 +461,7 @@ impl Tasks {
         } else {
             "error"
         };
-        tracing::info!(repo = %record.repo, kind = %record.kind, id = %record.id, ok, outcome, elapsed_ms = record.elapsed_ms, bytes, objects, "task finished: {}", record.summary);
+        tracing::info!(repo = %record.repo, kind = %record.kind, id = %record.id, ok, outcome, elapsed_ms = record.elapsed_ms, bytes, objects, "task finished: {text}");
         metrics::counter!("walgit_tasks_finished_total", "kind" => record.kind.clone(), "ok" => ok.to_string()).increment(1);
         metrics::histogram!("walgit_task_duration_seconds", "kind" => record.kind.clone(), "ok" => ok.to_string()).record(std::time::Duration::from_millis(record.elapsed_ms).as_secs_f64());
         record
@@ -518,5 +518,74 @@ impl Tasks {
         self.recent(repo)
             .into_iter()
             .find(|r| r.kind == kind && r.ok.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: &str = "subprocess `git pack-objects` exited 128: ";
+    const CAUSE: &str = "the cause";
+
+    /// One Git child can write this many bytes of errors.
+    fn long_text() -> String {
+        format!("{START}{}{CAUSE}", "e".repeat(300_000))
+    }
+
+    fn start(tasks: &Arc<Tasks>, repo_tx: Option<ProgressTx>) -> TaskHandle {
+        match tasks.begin("o/r", "compact", HashMap::new(), repo_tx) {
+            Begin::Started(task) => task,
+            Begin::AlreadyRunning(_) => panic!("a task of an earlier start runs"),
+        }
+    }
+
+    fn assert_short(text: &str, limit: usize) {
+        assert!(text.len() <= limit, "{} bytes", text.len());
+        assert!(text.starts_with(START), "{text}");
+        assert!(text.ends_with(CAUSE), "{text}");
+    }
+
+    fn text_of(packet: Progress) -> String {
+        match packet {
+            Progress::Notice { text } => text,
+            other => panic!("not a notice: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_summary_has_a_limit_and_the_outcome_is_complete() {
+        let tasks = Tasks::new();
+
+        let failed = start(&tasks, None).finish_err(500, long_text());
+        assert_eq!(failed.ok, Some(false));
+        assert_short(&failed.summary, 2048);
+        let state = tasks.get(&failed.id).unwrap();
+        assert_short(&state.record().summary, 2048);
+        let (status, message) = state.outcome().unwrap().unwrap_err();
+        assert_eq!(status, 500);
+        assert!(message == long_text(), "{} bytes", message.len());
+
+        let done = start(&tasks, None).finish_ok(long_text(), None);
+        assert_eq!(done.ok, Some(true));
+        assert_short(&done.summary, 2048);
+    }
+
+    #[test]
+    fn a_log_line_has_a_limit_in_each_copy() {
+        let tasks = Tasks::new();
+        let (repo_tx, mut repo_rx) = tokio::sync::broadcast::channel(8);
+        let task = start(&tasks, Some(repo_tx));
+        let state = tasks.get(&task.id()).unwrap();
+        let (_, mut live, _) = state.attach();
+        assert!(matches!(repo_rx.try_recv(), Ok(Progress::Task { .. })));
+
+        task.notice(long_text());
+
+        assert_short(task.record().log_tail.last().unwrap(), 1024);
+        let (mut replay, _, _) = state.attach();
+        assert_short(&text_of(replay.pop().unwrap()), 1024);
+        assert_short(&text_of(live.try_recv().unwrap()), 1024);
+        assert_short(&text_of(repo_rx.try_recv().unwrap()), 1024);
     }
 }

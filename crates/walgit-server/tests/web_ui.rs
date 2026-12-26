@@ -2,6 +2,7 @@ mod harness;
 
 use anyhow::Result;
 use harness::{Server, TestRepo, git_in};
+use std::collections::HashMap;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn page_routes_serve_index_without_cache() -> Result<()> {
@@ -112,6 +113,61 @@ async fn overview_reports_push_and_unknown_repo_is_text_404() -> Result<()> {
             .to_str()?
             .starts_with("text/plain")
     );
+    Ok(())
+}
+
+/// The registry keeps 30 records with 60 log lines each, so a limit on the number of texts does not
+/// limit the answer. The server log is the place for the complete error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_task_records_of_an_overview_have_a_limit() -> Result<()> {
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = server.state.registry.open(&id).await?;
+
+    let error = format!("the start {}the cause", "e".repeat(300_000));
+    let logs = tempfile::NamedTempFile::new()?;
+    // `Server::start` installs a global log layer. A task writes its lines on this thread.
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(logs.reopen()?))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        for number in 0..=30 {
+            let walgit_wal::Begin::Started(task) = handle.begin_task("compact", HashMap::new())
+            else {
+                panic!("a task of an earlier start runs");
+            };
+            for _ in 0..=60 {
+                task.notice("n".repeat(4096));
+            }
+            let text = if number == 30 {
+                error.clone()
+            } else {
+                "s".repeat(4096)
+            };
+            task.finish_err(500, text);
+        }
+    });
+
+    let answer = server.get_text("/o/r/api/overview", &[]).await?;
+    assert!(answer.len() < 2_000_000, "{} bytes", answer.len());
+    let body: serde_json::Value = serde_json::from_str(&answer)?;
+    let records = body["ops"]["recent"].as_array().unwrap();
+    assert_eq!(records.len(), 30);
+    for record in records {
+        let summary = record["summary"].as_str().unwrap();
+        assert!(summary.len() <= 2048, "{} bytes", summary.len());
+        let lines = record["log_tail"].as_array().unwrap();
+        assert!(lines.len() <= 60, "{} lines", lines.len());
+        for line in lines {
+            let line = line.as_str().unwrap();
+            assert!(line.len() <= 1024, "{} bytes", line.len());
+        }
+    }
+
+    let log = std::fs::read_to_string(logs.path())?;
+    assert_eq!(log.matches(error.as_str()).count(), 1);
     Ok(())
 }
 

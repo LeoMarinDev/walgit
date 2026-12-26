@@ -15,6 +15,7 @@ pub mod progress;
 mod publish;
 mod registry;
 pub mod remote;
+mod shorten;
 mod snapshots;
 mod state;
 mod store_proto;
