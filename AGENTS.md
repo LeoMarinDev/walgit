@@ -502,7 +502,7 @@ open, including manifest changes that advance revision without adding a log entr
 short or oversized bodies. These checks do not replace the required per-CAS closure proof or establish the
 full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
 
-- **D49 (2026-09-12): Final retirement re-proves indexed conservation.** Capture manifest/token/refs
+- **D49 (2026-09-12; superseded in part by D57): Final retirement re-proves indexed conservation.** Capture manifest/token/refs
   together on every seal attempt, verify the exact current indexes, and merge input/output OID streams
   with one cursor per pack. Every indexed input object must survive in the declared outputs, and every
   current tip must appear in the resulting live inventory before the log claim/CAS. Raw producer admission
@@ -567,6 +567,15 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   The creation of an attempt and the sweep share a lock on the parent directory. A directory that cannot be
   removed does not stop the sweep; the log has the count and the first error. A MIDX is an accelerator, so a
   failed MIDX write never stops a unit before its seal.
+
+- **D57 (2026-12-26): One conservation comparison for each seal.** This supersedes a part of D49: how often a seal
+  compares the objects and verifies the indexes. With both in each attempt, the time of an attempt grew with the
+  pack count, and a seal could lose all its attempts to the pushes of another host. A seal now merges the input
+  and output OID streams one time. Packs are immutable, so the result stays valid while each attempt finds the
+  same input and output descriptors in the live manifest; a different or absent descriptor refuses the seal. An
+  attempt verifies only the index of a pack that is new or has a changed descriptor since the attempt before. The
+  conservation rule of D49 stays, and each attempt still checks every current tip against its resulting live
+  inventory. A tip that an earlier attempt found in a pack counts only while the result has this pack.
 
 ## 5. Working rules
 

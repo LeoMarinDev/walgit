@@ -1,6 +1,7 @@
 //! Metadata publication for already committed packs. Graph closure/conservation
 //! starts with the producer; final retirement also verifies indexed conservation
-//! and current-tip membership against each captured CAS basis.
+//! one time for each seal, and current-tip membership against each captured CAS
+//! basis.
 use crate::{CoverageSnapshot, RepoHandle, WalError};
 use prost::Message;
 use std::collections::{BTreeMap, BTreeSet};
@@ -375,7 +376,9 @@ impl RepoHandle {
     /// Complete a conserving multi-output replacement. Outputs must already be
     /// committed; until this CAS, all original inputs remain live. The producer
     /// validates raw links; the seal independently checks indexed conservation
-    /// and all captured current tips before each CAS attempt.
+    /// one time, because packs are immutable and each attempt compares the
+    /// descriptors of the inputs and outputs. Before each CAS attempt, it checks
+    /// all current tips against the packs that this attempt leaves live.
     pub async fn seal_pack_replacement(
         &self,
         captured: &crate::PublicationView,
@@ -412,6 +415,7 @@ impl RepoHandle {
             .filter(|id| !output_ids.contains(id))
             .cloned()
             .collect();
+        let mut inventory = crate::closure::ReplacementInventory::new(inputs, outputs);
         for attempt in 0..self.cfg.wal.cas_max_retries {
             lease
                 .lock()
@@ -495,10 +499,9 @@ impl RepoHandle {
             updated.packs.retain(|p| !retire.contains(&p.checksum));
             prune_invalid_coverages(&mut updated, &cfg, &output_ids);
             validate_certificates(self, &current, &updated, &output_ids, snapshots).await?;
-            crate::closure::verify_replacement_inventory(
-                self, &current, &updated, &view.refs, inputs, outputs,
-            )
-            .await?;
+            inventory = inventory
+                .verify(self, &current, &updated, &view.refs)
+                .await?;
             let at = time::now();
             let slot = match claim_log_slot(&self.store, current.head_seq, |seq| {
                 let entry = LogEntry {
@@ -595,7 +598,7 @@ impl RepoHandle {
     }
 }
 
-fn same_pack_bytes(left: &PackRef, right: &PackRef) -> bool {
+pub(crate) fn same_pack_bytes(left: &PackRef, right: &PackRef) -> bool {
     left.checksum == right.checksum
         && left.pack_size == right.pack_size
         && left.idx_size == right.idx_size

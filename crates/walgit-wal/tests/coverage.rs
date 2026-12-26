@@ -142,7 +142,11 @@ async fn real_pack(store: &Arc<MemoryStore>, blobs: &[&str]) -> PackRef {
 // Seed an exact committed checkpoint, including intentionally damaged ref
 // provenance, without using the publication API whose admission is under test.
 async fn seed_next_refs(store: &Arc<MemoryStore>, h: &RepoHandle, refs: Vec<Ref>) {
-    let mut manifest = (*h.manifest()).clone();
+    seed_refs(store, (*h.manifest()).clone(), refs).await;
+}
+
+/// Commit `manifest` as the next sequence, with a checkpoint that has exactly `refs`.
+async fn seed_refs(store: &Arc<MemoryStore>, mut manifest: Manifest, refs: Vec<Ref>) {
     let seq = manifest.head_seq + 1;
     let snapshot = RefSnapshot {
         seq,
@@ -639,6 +643,335 @@ async fn each_late_seal_attempt_waits_for_a_running_push() {
             .iter()
             .any(|p| p.checksum == sealed.replaced)
     );
+}
+
+/// Commit as a foreign writer: `tips` become the refs, and `change` edits the live packs.
+async fn land(
+    store: &Arc<MemoryStore>,
+    tips: &[(&str, &str)],
+    change: impl FnOnce(&mut Vec<PackRef>),
+) {
+    let mut manifest = committed_manifest(store).await;
+    change(&mut manifest.packs);
+    // Without this object, a seal could claim the slot of this commit.
+    let segment = walgit_proto::keys::log_segment_key(manifest.head_seq + 1);
+    store
+        .put_bytes(
+            &format!("{}{segment}", id().store_prefix()),
+            b"foreign".to_vec(),
+            PutMode::Create,
+        )
+        .await
+        .unwrap();
+    let refs = tips
+        .iter()
+        .map(|(name, oid)| Ref {
+            name: (*name).into(),
+            oid: (*oid).into(),
+            ..Default::default()
+        })
+        .collect();
+    seed_refs(store, manifest, refs).await;
+}
+
+/// The blob "tip" of [`real_pack`].
+const TIP: &str = "71c9f5d5abb0a6d0e0ca6a5fc18fcdb7a1dddc50";
+
+/// What [`contended_seal`] leaves behind.
+struct Contended {
+    sealed: Sealed,
+    /// The manifest of the commit that took the slot of the first attempt.
+    foreign: Manifest,
+    progress: Vec<walgit_wal::Progress>,
+}
+
+/// A seal that loses its first attempt. That attempt sees the commits of `before`, and the commit
+/// of `during` takes its log slot.
+async fn contended_seal(
+    before: impl AsyncFnOnce(&Arc<MemoryStore>),
+    during: impl AsyncFnOnce(&Arc<MemoryStore>),
+) -> Contended {
+    use tokio::time::timeout;
+    let limit = std::time::Duration::from_secs(20);
+    let mut seen = None;
+    let sealed = seal_under(FaultPlan::default(), async |store, link, handle| {
+        let progress = handle.subscribe_progress();
+        let view = link.gate_next("get", "manifest.pb");
+        timeout(limit, view.entered()).await.unwrap();
+        before(store).await;
+        let claim = link.gate_next("put", "/log/");
+        view.release();
+        timeout(limit, claim.entered()).await.unwrap();
+        during(store).await;
+        seen = Some((progress, committed_manifest(store).await));
+        claim.release();
+    })
+    .await;
+    let (mut progress, foreign) = seen.unwrap();
+    Contended {
+        sealed,
+        foreign,
+        progress: std::iter::from_fn(|| progress.try_recv().ok()).collect(),
+    }
+}
+
+/// The seal must refuse for `reason`, and the manifest of the foreign commit must stay.
+async fn assert_refused(contended: &Contended, reason: &str) {
+    let result = &contended.sealed.result;
+    assert!(
+        matches!(result, Err(error) if error.to_string().contains(reason)),
+        "expected the refusal `{reason}`, got {result:?}"
+    );
+    let committed = committed_manifest(&contended.sealed.store).await;
+    assert!(committed.retired_packs.is_empty(), "{reason}");
+    assert_eq!(committed, contended.foreign, "{reason}");
+}
+
+/// The seal must refuse, and the pack that it wanted to retire must stay live.
+async fn assert_uncovered(contended: &Contended) {
+    assert_refused(contended, "does not cover current tip").await;
+    let live = &contended.foreign.packs;
+    assert!(live.iter().any(|p| p.checksum == contended.sealed.replaced));
+}
+
+/// The second attempt must seal, and only the replaced pack goes from the live packs.
+async fn assert_sealed(contended: &Contended) {
+    let sealed = &contended.sealed;
+    let committed = committed_manifest(&sealed.store).await;
+    let result = &sealed.result;
+    assert_eq!(
+        result.as_ref().ok(),
+        Some(&committed.head_seq),
+        "{result:?}"
+    );
+    assert!(
+        committed
+            .retired_packs
+            .iter()
+            .any(|p| p.checksum == sealed.replaced)
+    );
+    let mut live = contended.foreign.packs.clone();
+    live.retain(|p| p.checksum != sealed.replaced);
+    let checksums =
+        |packs: &[PackRef]| -> Vec<String> { packs.iter().map(|p| p.checksum.clone()).collect() };
+    assert_eq!(checksums(&committed.packs), checksums(&live));
+}
+
+/// A seal keeps the result of its conservation check, because each attempt compares its inputs and
+/// outputs with the live manifest. The commit that takes the slot of the first attempt changes or
+/// removes one of them.
+#[tokio::test]
+async fn a_contended_seal_refuses_a_changed_input_or_output() {
+    type Change = fn(&mut Vec<PackRef>);
+    // The live packs are the input and then the output.
+    let cases: [(&str, Change); 4] = [
+        ("replacement output is not committed", |packs| {
+            packs.remove(1);
+        }),
+        ("replacement output descriptor changed", |packs| {
+            packs[1].pack_size += 1;
+        }),
+        ("replacement input scope changed during work", |packs| {
+            packs[0].pack_size += 1;
+        }),
+        ("replacement input retired during work", |packs| {
+            packs.remove(0);
+        }),
+    ];
+    for (reason, change) in cases {
+        let contended = contended_seal(
+            async |_| {},
+            async |store| {
+                land(store, &[], change).await;
+            },
+        )
+        .await;
+        assert_refused(&contended, reason).await;
+    }
+}
+
+/// The first attempt finds the tip of `main` in a pack. The commit that takes its slot keeps this
+/// tip and adds a later one that no pack has. A known tip must not end the check of the others.
+#[tokio::test]
+async fn a_contended_seal_refuses_a_new_uncovered_tip() {
+    let absent = "a".repeat(40);
+    let known = ("refs/heads/main", TIP);
+    let contended = contended_seal(
+        async |store| {
+            let pack = real_pack(store, &["tip"]).await;
+            land(store, &[known], |packs| packs.push(pack)).await;
+        },
+        async |store| {
+            land(store, &[known, ("refs/tags/absent", &absent)], |_| {}).await;
+        },
+    )
+    .await;
+    assert_uncovered(&contended).await;
+}
+
+/// The first attempt finds the object of a ref in a pack. The commit that takes its slot moves
+/// this ref to an object that no pack has. The pack stays live.
+#[tokio::test]
+async fn a_contended_seal_refuses_a_known_ref_at_an_uncovered_object() {
+    let absent = "a".repeat(40);
+    let contended = contended_seal(
+        async |store| {
+            let pack = real_pack(store, &["tip"]).await;
+            land(store, &[("refs/heads/main", TIP)], |packs| packs.push(pack)).await;
+        },
+        async |store| {
+            land(store, &[("refs/heads/main", &absent)], |_| {}).await;
+        },
+    )
+    .await;
+    assert_uncovered(&contended).await;
+}
+
+/// The first attempt finds the tip in a pack. The commit that takes its slot removes this pack.
+#[tokio::test]
+async fn a_contended_seal_refuses_a_tip_that_lost_its_pack() {
+    let tip = [("refs/tags/tip", TIP)];
+    let mut only = String::new();
+    let only_pack = &mut only;
+    let contended = contended_seal(
+        async |store| {
+            let pack = real_pack(store, &["tip"]).await;
+            only_pack.clone_from(&pack.checksum);
+            land(store, &tip, |packs| packs.push(pack)).await;
+        },
+        async |store| {
+            land(store, &tip, |packs| {
+                packs.pop().expect("the pack of the tip is the last one");
+            })
+            .await;
+        },
+    )
+    .await;
+    let committed = committed_manifest(&contended.sealed.store).await;
+    assert!(committed.packs.iter().all(|p| p.checksum != only));
+    assert_uncovered(&contended).await;
+}
+
+/// The first attempt finds the tip in a pack. The commit that takes its slot replaces this pack
+/// with a different pack that also has the tip.
+#[tokio::test]
+async fn a_contended_seal_finds_a_tip_in_a_different_pack() {
+    let tip = [("refs/heads/main", TIP)];
+    let contended = contended_seal(
+        async |store| {
+            let pack = real_pack(store, &["tip"]).await;
+            land(store, &tip, |packs| packs.push(pack)).await;
+        },
+        async |store| {
+            let pack = real_pack(store, &["tip", "new"]).await;
+            land(store, &tip, |packs| {
+                let last = packs
+                    .last_mut()
+                    .expect("the pack of the tip is the last one");
+                assert_ne!(last.checksum, pack.checksum);
+                *last = pack;
+            })
+            .await;
+        },
+    )
+    .await;
+    assert_sealed(&contended).await;
+}
+
+/// The commit that takes the slot of the first attempt adds a pack and a tip in this pack.
+#[tokio::test]
+async fn a_contended_seal_completes_with_a_new_pack() {
+    let tip = [("refs/tags/new", "3e5126c4e761fd09582fc517918a1601b218dff0")];
+    let contended = contended_seal(
+        async |_| {},
+        async |store| {
+            let pack = real_pack(store, &["new"]).await;
+            land(store, &tip, |packs| packs.push(pack)).await;
+        },
+    )
+    .await;
+    assert_sealed(&contended).await;
+    let committed = committed_manifest(&contended.sealed.store).await;
+    assert_eq!(committed.packs.len(), 2);
+}
+
+/// Packs are immutable, so a repeated attempt does not compare the inputs with the outputs again.
+/// Its notice names only the check that it does.
+#[tokio::test]
+async fn a_contended_seal_checks_conservation_one_time() {
+    use walgit_wal::Progress;
+    let contended = contended_seal(
+        async |_| {},
+        async |store| {
+            land(store, &[], |_| {}).await;
+        },
+    )
+    .await;
+    assert_sealed(&contended).await;
+    let is_check = |event: &&Progress| {
+        matches!(event, Progress::Progress { label, total: Some(_), .. }
+            if label == "Verifying replacement conservation")
+    };
+    assert_eq!(contended.progress.iter().filter(is_check).count(), 1);
+    let notices: Vec<_> = contended
+        .progress
+        .iter()
+        .filter_map(|event| match event {
+            Progress::Notice { text } if text.contains("current tips") => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            "Verifying replacement object conservation and current tips",
+            "Verifying current tips of the replacement",
+        ]
+    );
+}
+
+/// The commit that takes the slot of the first attempt changes the descriptor of a live pack. The
+/// index that the first attempt validated is then no evidence for this descriptor.
+#[tokio::test]
+async fn a_contended_seal_validates_a_changed_descriptor_again() {
+    let contended = contended_seal(
+        async |store| {
+            let pack = real_pack(store, &["new"]).await;
+            land(store, &[], |packs| packs.push(pack)).await;
+        },
+        async |store| {
+            land(store, &[], |packs| {
+                let last = packs.last_mut().expect("the new pack is the last one");
+                last.object_count += 1;
+            })
+            .await;
+        },
+    )
+    .await;
+    assert_refused(&contended, "pack index identity mismatch").await;
+}
+
+/// A repeated attempt opens only the indexes of new packs, but the cache on the disk keeps the
+/// index of each live pack. Without it, the next check can need a download of the index.
+#[tokio::test]
+async fn a_contended_seal_keeps_the_cached_indexes() {
+    let contended = contended_seal(
+        async |_| {},
+        async |store| {
+            let pack = real_pack(store, &["new"]).await;
+            land(store, &[], |packs| packs.push(pack)).await;
+        },
+    )
+    .await;
+    assert_sealed(&contended).await;
+    let sealed = contended.sealed;
+    let cache = walgit_wal::remote::idx_dir(sealed.handle.local().path());
+    let committed = committed_manifest(&sealed.store).await;
+    assert_eq!(committed.packs.len(), 2);
+    for pack in &committed.packs {
+        let index = cache.join(format!("{}.idx", pack.checksum));
+        assert!(index.exists(), "the cache lost the index of a live pack");
+    }
 }
 
 #[tokio::test]
