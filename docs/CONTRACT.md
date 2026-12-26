@@ -233,7 +233,7 @@ pub mod push_filter {  // a pushed pack without the contents that a path list ex
   pub async fn in_live_packs(repo: &LocalRepo, live: Vec<ObjectId>, ids: Vec<ObjectId>) -> Result<AbsentSet, GitError>;
 }
 pub mod pkt;      // pkt-line read/write, flush/delim/response-end, sideband encode; Protocol::{V0,V2} from
-                  // GIT_PROTOCOL header; command/arg parsing for v2 (ls-refs, fetch, object-info)
+                  // GIT_PROTOCOL header; command/arg parsing for v2 (ls-refs, fetch)
 pub mod receive;  // parse receive-pack request: caps + commands ("old new refname\0caps"), push-options,
                   // => (walgit_proto::v1::RefTransaction, ReceiveCaps{report_status_v2, side_band_64k,
                   // atomic, quiet, push_options, agent, object_format}); pack bytes follow in the same body.

@@ -75,16 +75,19 @@ async fn push_clone_roundtrip_v2() -> TestResult {
     ] {
         assert_eq!(server.get_status(&format!("/t/r.git/{suffix}")).await?, 404);
     }
-    let command = "command=bundle-uri\n";
-    let response = reqwest::Client::new()
-        .post(format!("{}/git-upload-pack", server.repo_url("t", "r")))
-        .header("Git-Protocol", "version=2")
-        .header("Content-Type", "application/x-git-upload-pack-request")
-        .body(format!("{:04x}{command}00010000", command.len() + 4))
-        .send()
-        .await?;
-    assert_eq!(response.status(), 400);
-    assert!(response.text().await?.contains("unknown v2 command"));
+    for name in ["bundle-uri", "object-info"] {
+        let command = format!("command={name}\n");
+        let response = reqwest::Client::new()
+            .post(format!("{}/git-upload-pack", server.repo_url("t", "r")))
+            .header("Git-Protocol", "version=2")
+            .header("Content-Type", "application/x-git-upload-pack-request")
+            .body(format!("{:04x}{command}00010000", command.len() + 4))
+            .send()
+            .await?;
+        assert_eq!(response.status(), 400, "{name}");
+        let text = response.text().await?;
+        assert_eq!(text, format!("bad request: unknown v2 command: {name}"));
+    }
 
     Ok(())
 }

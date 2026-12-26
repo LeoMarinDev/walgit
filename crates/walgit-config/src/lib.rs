@@ -322,8 +322,6 @@ pub struct CacheConfig {
     pub prewarm_ready_timeout: Duration,
     /// Max entries in the ref advertisement cache (per rendered ls-refs / v0 advert).
     pub ref_advert_entries: usize,
-    /// Max entries in the object-info (size/has) cache.
-    pub object_info_entries: usize,
     /// Process-wide LRU of pack data blocks (1 MiB range reads) used when a
     /// repo's pack set does not fit `max_bytes` and objects are read straight
     /// from the object store.
@@ -902,7 +900,6 @@ impl Default for CacheConfig {
             prewarm_parallelism: 2,
             prewarm_ready_timeout: Duration::ZERO,
             ref_advert_entries: 256,
-            object_info_entries: 4096,
             remote_block_bytes: ByteSize::gib(1),
             remote_object_bytes: ByteSize::mib(256),
             shared_render_cache: true,

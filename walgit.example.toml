@@ -105,7 +105,6 @@ prewarm = []                      # "owner/name" repos to materialize at startup
 prewarm_parallelism = 2
 prewarm_ready_timeout = "0s"      # >0: /readyz answers 503 until prewarm finished (or this long)
 ref_advert_entries = 256          # max rendered ref advertisement cache entries
-object_info_entries = 4096        # max object info (size/has) cache entries
 remote_block_bytes = "1GiB"       # pack-data block LRU for repos too large to materialize (range reads)
 remote_object_bytes = "256MiB"    # decoded-object LRU for the remote reader
 shared_render_cache = true        # mirror rendered sha-addressed API JSON into the store (all instances share)

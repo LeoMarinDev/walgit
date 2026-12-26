@@ -355,22 +355,6 @@ pub async fn read_ls_refs_args<R: AsyncRead + Unpin>(
     Ok(req)
 }
 
-/// Arguments for the v2 `object-info` command.
-#[derive(Debug, Default, Clone)]
-pub struct ObjectInfoRequest {
-    pub oids: Vec<String>,
-}
-
-pub fn parse_object_info(cmd: &V2Command) -> ObjectInfoRequest {
-    let mut req = ObjectInfoRequest::default();
-    for a in &cmd.args {
-        if let Some(o) = a.strip_prefix("oid ") {
-            req.oids.push(o.to_string());
-        }
-    }
-    req
-}
-
 fn io_to_git(e: std::io::Error) -> GitError {
     GitError::Io(e)
 }

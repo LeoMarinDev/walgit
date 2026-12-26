@@ -789,28 +789,61 @@ async fn a_tree_is_not_kept_if_the_record_cannot_be_read() {
     }
 }
 
+/// The drop of a future does not end its blocking work. The work owns a pin, so the
+/// cache keeps the packs until the work ends. The work sees that its caller is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn object_info_gives_no_size_for_an_absent_blob() {
-    let mut src = source();
-    let big = vec![b'a'; 2 * 1024 * 1024 + 1];
-    std::fs::write(src.dir.path().join("gone-big.txt"), big).unwrap();
-    src.c3 = commit_on(&src, &src.c3, "gone-small.txt", "small");
-    let ids = ["gone-small.txt", "gone-big.txt"].map(|name| blob(&src, &src.c3, name));
-    let absent = ids.each_ref().map(String::as_str);
+async fn the_packs_stay_until_the_work_of_a_stopped_caller_ends() {
+    let src = source();
+    let started = Server::start_with_tweak(|c| {
+        c.cache.max_bytes = walgit_config::ByteSize::b(0);
+        c.cache.evict_idle_after = Duration::ZERO;
+        // The commit-graph task has a pin, which also keeps the packs.
+        c.git.commit_graph = false;
+    });
+    let server = step("start", started).await.unwrap();
+    let handle = store_with(&server, &src, "r", &[]).await;
+    let registry = &server.state.registry;
+    let dir = handle.local().path().join("objects/pack");
+    let has_packs = || {
+        let mut files = std::fs::read_dir(&dir).unwrap();
+        files.any(|file| {
+            file.unwrap()
+                .path()
+                .extension()
+                .is_some_and(|e| e == "pack")
+        })
+    };
+    assert!(has_packs());
 
-    let server = start().await;
-    let handle = store_with(&server, &src, "r", &absent).await;
-    let paths = ["*", "!gone-small.txt", "!gone-big.txt"];
-    permit(&handle, MAIN, &src.c3, &absent, &paths).await;
-    for id in absent {
-        assert!(!handle.local().has_object(&oid(id)), "{id} is present");
-    }
+    let (begun, begin) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (stopped, stop_seen) = tokio::sync::oneshot::channel();
+    let pin = step("pin", handle.pin_local_objects()).await;
+    let caller = tokio::spawn(stoppable(None, move |stop| {
+        let _pin = pin;
+        begun.send(stop.check().is_ok()).unwrap();
+        wait.recv().unwrap();
+        stopped.send(stop.check().is_err()).unwrap();
+        Ok::<_, GitError>(())
+    }));
+    assert!(step("begin of the work", begin).await.unwrap());
+    caller.abort();
+    let end = step("end of the caller", caller).await;
+    assert!(end.is_err_and(|e| e.is_cancelled()));
+    let report = step("eviction", registry.evict_idle()).await.unwrap();
+    assert_eq!(report.evicted, 0, "the cache removed packs under a read");
+    assert!(has_packs());
 
-    // The present blob between the two has the content `b3` and a line feed.
-    let present = blob(&src, &src.c3, "b.txt");
-    let asked = [absent[0], present.as_str(), absent[1]];
-    let answer = step("object-info", server.object_info("o", "r", &asked)).await;
-    assert_eq!(answer.unwrap(), harness::object_info_answer(&[-1, 3, -1]));
+    release.send(()).unwrap();
+    let seen = step("end of the work", stop_seen).await.unwrap();
+    assert!(seen, "the work did not get the stop signal");
+    let evicted = async {
+        while registry.evict_idle().await.unwrap().evicted == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    step("eviction after the work", evicted).await;
+    assert!(!has_packs());
 }
 
 async fn next(server: &Server, handle: &RepoHandle) -> Unit {
