@@ -710,4 +710,43 @@ mod source_tests {
         }
         check_repository(&git_dir).unwrap();
     }
+
+    /// Both forms of the import check the source before all other work. Only this check names the
+    /// repository that Git finds in place of the source.
+    #[tokio::test]
+    async fn each_import_checks_its_source_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q", "work"]);
+        // This directory has no `refs`, so Git uses the repository above it.
+        let from = tmp.path().join("work/part");
+        std::fs::create_dir_all(from.join("objects")).unwrap();
+        std::fs::write(from.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.store.backend = walgit_config::StoreBackend::Memory;
+        cfg.cache.dir = tmp.path().join("cache");
+        let cfg = Arc::new(cfg);
+
+        for reuse_packs in [false, true] {
+            let done = run(from.clone(), "t/r".into(), reuse_packs, vec![], &cfg).await;
+            let error = format!("{:#}", done.unwrap_err());
+            assert!(error.contains("git finds"), "{reuse_packs}: {error}");
+        }
+        assert!(!cfg.cache.dir.exists());
+
+        let options = crate::import_direct::DirectOptions {
+            from,
+            repo: "t/r".into(),
+            packs: None,
+            replace: false,
+            parallelism: 1,
+            commit_graph: false,
+            refs: vec![],
+            history_pack: false,
+            verify_closure: false,
+        };
+        let store = walgit_store::memory::MemoryStore::shared();
+        let done = crate::import_direct::run_with_store(options, store, false).await;
+        let error = format!("{:#}", done.unwrap_err());
+        assert!(error.contains("git finds"), "{error}");
+    }
 }

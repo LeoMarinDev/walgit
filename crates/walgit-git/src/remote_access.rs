@@ -1592,6 +1592,23 @@ mod tests {
         assert_eq!(pins, ["h.example:8443:1.1.1.1,[2606:4700::1111]"]);
     }
 
+    #[test]
+    fn a_start_in_a_repository_checks_its_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || base_command_in(Path::new("git"), Path::new("/c/d"), dir.path());
+        let command = start().unwrap();
+        let pair = ("GIT_DIR".as_ref(), Some(dir.path().as_os_str()));
+        assert!(command.as_std().get_envs().any(|env| env == pair));
+
+        let config = dir.path().join("config");
+        std::fs::write(&config, "[hook \"a\"]\n\tcommand = true\n").unwrap();
+        let refused = start().map(|_| ());
+        assert!(
+            matches!(&refused, Err(GitError::RefusedConfiguration { path }) if *path == config),
+            "{refused:?}"
+        );
+    }
+
     /// A test cannot set a variable of its own process, so it starts itself again.
     #[test]
     fn git_keeps_the_path_and_each_variable_for_certificates() {
