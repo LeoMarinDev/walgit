@@ -138,7 +138,7 @@ pub(crate) async fn download_and_install_pack(
     // Skip if already installed locally.
     let oid = gix_hash::ObjectId::from_hex(checksum.as_bytes())
         .map_err(|e| WalError::Corrupt(format!("invalid pack checksum {checksum}: {e}")))?;
-    if local.pack_path(&oid).exists() {
+    if local.has_pack(&oid) {
         // Already installed; only fetch side files the manifest now advertises
         // (a base "promotion" publishes the same pack with a bitmap).
         for (flag, ext, key) in side_files(pack) {
@@ -237,7 +237,7 @@ pub(crate) async fn link_and_install_pack(
     let checksum = &pack.checksum;
     let oid = gix_hash::ObjectId::from_hex(checksum.as_bytes())
         .map_err(|e| WalError::Corrupt(format!("invalid pack checksum {checksum}: {e}")))?;
-    if local.pack_path(&oid).exists() {
+    if local.has_pack(&oid) {
         return Ok(());
     }
     let span =
@@ -568,11 +568,16 @@ pub(crate) async fn reconcile_packs_inner(
         removed = 0usize,
     );
 
-    let remote_served_before: std::collections::HashSet<String> =
-        handle.state.lock().remote_served.iter().cloned().collect();
+    let (remote_served_before, was_evicted) = {
+        let st = handle.state.lock();
+        let served: std::collections::HashSet<String> = st.remote_served.iter().cloned().collect();
+        (served, st.packs_evicted)
+    };
     let installed_packs: std::collections::HashSet<String> = local
         .packs()?
         .into_iter()
+        // A pack without its index comes again.
+        .filter(|p| local.has_pack(&p.checksum))
         // A Full sync replaces mount symlinks with real copies.
         .filter(|p| level != SyncLevel::Full || !local.pack_path(&p.checksum).is_symlink())
         .map(|p| p.checksum.to_string())
@@ -772,14 +777,31 @@ pub(crate) async fn reconcile_packs_inner(
         ));
     }
     let had_downloads = !tasks.is_empty();
+    // Also after an error: the caller releases `pack_mutex`, and no download may
+    // write without it.
+    let mut downloads = Ok(());
     for t in tasks {
-        t.await.map_err(|e| WalError::Corrupt(e.to_string()))??;
+        let end = t.await.map_err(|e| WalError::Corrupt(e.to_string()));
+        downloads = downloads.and(end.flatten());
     }
+    downloads?;
     if had_downloads {
         reporter.bar("Downloading packs", total_bytes, Some(total_bytes), "bytes");
         reporter.notice("Packs installed; local copy is complete");
     }
-    maintain_commit_graph(handle, manifest, &downloaded).await;
+    if was_evicted {
+        // A removal can stop after it deleted the commit-graph and the MIDX and
+        // before it deleted a pack. Nothing is missing then, so `downloaded`
+        // does not name what these two must cover again.
+        maintain_commit_graph(handle, manifest, &manifest.packs).await;
+        if local.packs()?.iter().any(|p| p.history_of.is_some())
+            && let Err(error) = local.write_history_midx().await
+        {
+            tracing::warn!(repo = %handle.id, %error, "history MIDX unavailable after an eviction");
+        }
+    } else {
+        maintain_commit_graph(handle, manifest, &downloaded).await;
+    }
 
     // Remove packs superseded by compactions (never a pack that is still
     // live: a later PUSH/COMPACT may have re-listed it). Removal needs no
@@ -861,6 +883,7 @@ pub(crate) async fn reconcile_packs_inner(
     {
         let mut state = handle.state.lock();
         state.packs_revision = manifest.revision;
+        state.packs_evicted = false;
     }
     crate::state::save_state(local.path(), &handle.state.lock().clone())?;
     Ok(())

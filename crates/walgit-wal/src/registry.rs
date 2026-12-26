@@ -1,6 +1,7 @@
 //! Registry: process-wide map of `RepoId` -> Arc<RepoHandle>.
 #![allow(clippy::unnecessary_wraps)]
 
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,9 +16,12 @@ use walgit_proto::v1::Manifest;
 use walgit_store::{DynStore, ObjectStore, Prefixed, PutBody, PutMode, StoreError};
 
 use crate::error::WalError;
-use crate::handle::RepoHandle;
+use crate::handle::{Eviction, RepoHandle};
 use crate::state::{RepoState, load_state, save_state};
 use crate::store_proto::get_message;
+
+#[cfg(test)]
+mod evict_tests;
 
 pub struct Registry {
     store: DynStore,
@@ -33,6 +37,15 @@ pub struct Registry {
     blocks: Arc<crate::remote::BlockCache>,
     /// `list()` answer + when it was computed (`LIST_TTL`); single-flight refresh.
     listing: tokio::sync::Mutex<Option<(Instant, Arc<Vec<RepoId>>)>>,
+    /// Start of this registry. After a restart no directory has a handle, so the
+    /// cache cleanup gives each one an idle period before it removes it.
+    started: Instant,
+    /// Runs in the cleanup between the list of the idle repositories and the first gate.
+    #[cfg(test)]
+    after_idle_list: crate::handle::TestHook,
+    /// Runs in the cleanup under the gate of a directory without a handle.
+    #[cfg(test)]
+    before_directory_rename: crate::handle::TestHook,
 }
 
 /// How long a repository listing is served from memory before the bucket is asked again.
@@ -40,10 +53,27 @@ pub struct Registry {
 /// created on another host appears within this on every instance (on this one immediately).
 const LIST_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Name prefix of a repository directory that the cache cleanup took out of use.
+pub const EVICTED_PREFIX: &str = "evicted-";
+
+/// Where the cache cleanup puts a directory before it deletes it. The start of
+/// the server and each pass clear what a stop or a failed delete left here.
+pub fn evicted_dir(cache_root: &std::path::Path) -> std::path::PathBuf {
+    cache_root.join(".evicted")
+}
+
+/// Result of one pass of the cache cleanup.
 #[derive(Default, Debug)]
 pub struct EvictReport {
+    /// Open repositories that lost one or more files of a named pack.
     pub evicted: usize,
+    /// Bytes of all repository directories after the pass, also of the removed ones
+    /// that a failed delete left below [`evicted_dir`].
     pub remaining_bytes: u64,
+    /// Directories that no request opened since the start, and that are gone now.
+    pub removed_directories: usize,
+    /// Bytes of the packs that no manifest names. The cleanup never removes them.
+    pub unnamed_pack_bytes: u64,
 }
 
 impl Registry {
@@ -59,6 +89,11 @@ impl Registry {
             tasks: crate::tasks::Tasks::new(),
             blocks,
             listing: tokio::sync::Mutex::new(None),
+            started: Instant::now(),
+            #[cfg(test)]
+            after_idle_list: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            before_directory_rename: parking_lot::Mutex::new(None),
         })
     }
 
@@ -147,6 +182,7 @@ impl Registry {
         if manifest.packs.is_empty() {
             let mut state = handle.state.lock();
             state.packs_revision = state.revision;
+            state.packs_evicted = false;
         }
         self.repos.insert(id.clone(), handle.clone());
         Ok(handle)
@@ -156,6 +192,10 @@ impl Registry {
     /// handle and the local copy. Err(NotFound) if the manifest does not exist.
     /// Other instances notice on their next freshness check (manifest GET -> 404).
     pub async fn delete(&self, id: &RepoId) -> Result<(), WalError> {
+        // Until the local directory is gone. A `create` of the same name would
+        // otherwise lose its new directory to this removal.
+        let gate = self.opening.entry(id.clone()).or_default().clone();
+        let gate = gate.lock_owned().await;
         let prefixed = Prefixed::new(self.store.clone(), id.store_prefix());
         if get_message::<Manifest>(&prefixed, keys::MANIFEST)
             .await?
@@ -185,12 +225,17 @@ impl Registry {
             }
         }
         let local_dir = id.local_dir(&self.cache_root);
-        if local_dir.exists() {
-            tokio::fs::remove_dir_all(&local_dir)
-                .await
-                .map_err(WalError::Io)?;
-        }
-        Ok(())
+        // The guard moves into the task: if the client stops the request, the
+        // removal continues and the gate stays closed until its end.
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            match std::fs::remove_dir_all(&local_dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(WalError::Io(e)),
+                _ => Ok(()),
+            }
+        })
+        .await
+        .map_err(|e| WalError::Corrupt(format!("delete task: {e}")))?
     }
 
     /// CAS-create manifest.pb (`PutMode::Create`). Err(AlreadyExists) on 412.
@@ -366,100 +411,287 @@ impl Registry {
             .map_err(|e| WalError::Corrupt(format!("cache eviction task: {e}")))?
     }
 
+    fn evict_idle_blocking(&self) -> Result<EvictReport, WalError> {
+        let idle_after = self.cfg.cache.evict_idle_after;
+        let undeleted = delete_evicted_directories(&self.cache_root);
+        let sizes = self.cached_repositories()?;
+        let total = undeleted + sizes.values().sum::<u64>();
+        let mut report = EvictReport {
+            remaining_bytes: total,
+            ..Default::default()
+        };
+        // Copies: no step below may hold a reference into the map while it takes a lock.
+        let open: Vec<(RepoId, Arc<RepoHandle>)> = self
+            .repos
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        let mut in_use = 0usize;
+        let mut idle = Vec::new();
+        for (id, handle) in open {
+            let files = match handle.pack_files() {
+                Ok(files) => files,
+                Err(error) => {
+                    tracing::warn!(repo = %id, %error, "cache cleanup cannot read the packs");
+                    continue;
+                }
+            };
+            report.unnamed_pack_bytes += files.unnamed_bytes;
+            let last = handle.last_object_access();
+            if last.elapsed() <= idle_after {
+                in_use += 1;
+            } else if files.named > 0 || handle.has_download_scratch() {
+                idle.push((last, id, handle));
+            }
+        }
+        if let Some(target) = self.eviction_target(total)
+            && total > target
+        {
+            self.remove_unopened(&sizes, target, &mut report);
+            in_use += self.evict_open(idle, &sizes, target, &mut report);
+            if report.remaining_bytes > target {
+                tracing::warn!(
+                    bytes = report.remaining_bytes,
+                    target,
+                    in_use,
+                    unnamed_pack_bytes = report.unnamed_pack_bytes,
+                    "cache stays above its limit after the cleanup"
+                );
+            }
+        }
+        #[expect(clippy::cast_precision_loss, reason = "a gauge is approximate")]
+        {
+            metrics::gauge!("walgit_cache_bytes").set(report.remaining_bytes as f64);
+            metrics::gauge!("walgit_cache_unnamed_pack_bytes")
+                .set(report.unnamed_pack_bytes as f64);
+        }
+        metrics::counter!("walgit_cache_evicted_total").increment(report.evicted as u64);
+        Ok(report)
+    }
+
+    /// Bytes that the repository directories may keep. `None` when the disk has
+    /// room (D25: disk mode evicts only above `disk_high_watermark`, then down to
+    /// the watermark - 10 %; budget mode evicts past `cache.max_bytes`).
     #[expect(
         clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "Disk watermarks are approximate nonnegative fractions, with truncation to whole bytes"
+        reason = "a disk watermark is an approximate fraction"
     )]
-    fn evict_idle_blocking(&self) -> Result<EvictReport, WalError> {
-        let evict_after = self.cfg.cache.evict_idle_after;
-        // D25: budget mode evicts past `cache.max_bytes`; disk mode only under
-        // disk pressure (filesystem of `cache.dir` above `disk_high_watermark`)
-        // — then down to the low mark (watermark − 10 %), oldest idle first.
-        let max_bytes = if self.cfg.cache_is_disk() {
-            match disk_usage(&self.cfg.cache.dir) {
-                Some((used, total)) if total > 0 && self.cfg.cache.disk_high_watermark > 0.0 => {
-                    let frac = used as f64 / total as f64;
-                    metrics::gauge!("walgit_cache_disk_used_fraction").set(frac);
-                    if frac <= self.cfg.cache.disk_high_watermark {
-                        return Ok(EvictReport::default());
-                    }
-                    let low = ((self.cfg.cache.disk_high_watermark - 0.10).max(0.0) * total as f64)
-                        as u64;
-                    // Other data on the filesystem counts against us: target =
-                    // cache bytes − (used − low).
-                    let over = used.saturating_sub(low);
-                    let cache_bytes: u64 = self
-                        .repos
-                        .iter()
-                        .map(|e| dir_size(e.value().local.path()))
-                        .sum();
-                    tracing::warn!(
-                        used,
-                        total,
-                        over,
-                        "cache disk above high watermark: evicting idle repositories"
-                    );
-                    cache_bytes.saturating_sub(over)
+    fn eviction_target(&self, cache_bytes: u64) -> Option<u64> {
+        if !self.cfg.cache_is_disk() {
+            return Some(self.cfg.cache.max_bytes.as_u64());
+        }
+        let watermark = self.cfg.cache.disk_high_watermark;
+        let (used, total) = disk_usage(&self.cfg.cache.dir)?;
+        if total == 0 || watermark <= 0.0 {
+            return None;
+        }
+        let fraction = used as f64 / total as f64;
+        metrics::gauge!("walgit_cache_disk_used_fraction").set(fraction);
+        if fraction <= watermark {
+            return None;
+        }
+        let over = bytes_above_low_watermark(used, total, watermark);
+        tracing::warn!(
+            used,
+            total,
+            over,
+            "cache disk above high watermark: evicting idle repositories"
+        );
+        Some(cache_bytes.saturating_sub(over))
+    }
+
+    /// Size of each repository directory below the cache root, also of those that
+    /// no request opened since the start.
+    fn cached_repositories(&self) -> std::io::Result<HashMap<RepoId, u64>> {
+        let mut sizes = HashMap::new();
+        for owner in std::fs::read_dir(&self.cache_root)? {
+            let owner = owner?;
+            let owner_name = owner.file_name();
+            // The server keeps its own files below names that start with a dot.
+            let Some(owner_name) = owner_name.to_str().filter(|n| !n.starts_with('.')) else {
+                continue;
+            };
+            let Ok(entries) = std::fs::read_dir(owner.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(id) = name
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(".git"))
+                    .and_then(|n| RepoId::new(owner_name, n).ok())
+                else {
+                    continue;
+                };
+                let path = entry.path();
+                if crate::state::state_path(&path).exists() {
+                    sizes.insert(id, dir_size(&path));
                 }
-                _ => return Ok(EvictReport::default()),
-            }
-        } else {
-            self.cfg.cache.max_bytes.as_u64()
-        };
-        let now = std::time::Instant::now();
-
-        let mut evicted = 0;
-        let mut candidates: Vec<(RepoId, Instant, Arc<RepoHandle>)> = Vec::new();
-
-        // Collect idle repos. In-use checks happen again while evicting: a
-        // request may acquire a ReadGuard after this snapshot.
-        for entry in &self.repos {
-            let handle = entry.value();
-            let last_access = handle.last_access();
-            if now.duration_since(last_access) > evict_after {
-                candidates.push((entry.key().clone(), last_access, handle.clone()));
             }
         }
+        Ok(sizes)
+    }
 
-        // Sort by oldest access first.
-        candidates.sort_by_key(|(_, t, _)| *t);
-
-        // Calculate total cache size and evict as needed.
-        let mut total_bytes: u64 = candidates
+    /// Remove directories without a handle, the oldest first. The packs of such a
+    /// directory are of no use to a request before an `open`, which makes it again.
+    fn remove_unopened(&self, sizes: &HashMap<RepoId, u64>, target: u64, report: &mut EvictReport) {
+        let idle_after = self.cfg.cache.evict_idle_after;
+        if self.started.elapsed() <= idle_after {
+            return;
+        }
+        let mut old: Vec<_> = sizes
             .iter()
-            .map(|(_, _, h)| dir_size(h.local.path()))
-            .sum();
-
-        for (id, _, handle) in &candidates {
-            if total_bytes <= max_bytes {
+            .filter(|(id, _)| !self.repos.contains_key(*id))
+            .filter_map(|(id, bytes)| {
+                let changed = unchanged_since(&id.local_dir(&self.cache_root), idle_after)?;
+                Some((changed, id, *bytes))
+            })
+            .collect();
+        old.sort_by_key(|(changed, _, _)| *changed);
+        for (_, id, bytes) in old {
+            if report.remaining_bytes <= target {
                 break;
             }
-            // Hold both gates through removal. `sync_mutex` excludes a sync
-            // beginning between the idle snapshot and removal; `rw.write`
-            // excludes leaked/long-lived request ReadGuards. The old code only
-            // probed sync_mutex and immediately dropped it, so it could delete
-            // packs underneath an active reader.
-            let Ok(_sync) = handle.sync_mutex.try_lock() else {
-                continue;
-            };
-            let Ok(_write) = handle.rw.try_write() else {
-                continue;
-            };
-            let path = handle.local.path().to_path_buf();
-            let bytes = dir_size(&path);
-            self.repos.remove(id);
-            let _ = std::fs::remove_dir_all(&path);
-            total_bytes = total_bytes.saturating_sub(bytes);
-            evicted += 1;
+            match self.remove_unopened_directory(id) {
+                Ok(Some(undeleted)) => {
+                    report.removed_directories += 1;
+                    report.remaining_bytes =
+                        report.remaining_bytes.saturating_sub(bytes) + undeleted;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(repo = %id, %error, "cache cleanup did not remove an unused directory");
+                }
+            }
         }
-
-        Ok(EvictReport {
-            evicted,
-            remaining_bytes: total_bytes,
-        })
     }
+
+    /// Returns the bytes that a failed delete left, or `None` if a request opened
+    /// the repository or opens it now.
+    fn remove_unopened_directory(&self, id: &RepoId) -> std::io::Result<Option<u64>> {
+        let gate = self.opening.entry(id.clone()).or_default().clone();
+        let Ok(guard) = gate.try_lock() else {
+            return Ok(None);
+        };
+        if self.repos.contains_key(id) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        crate::handle::run_test_hook(&self.before_directory_rename);
+        // The rename is short, so an `open` does not wait for the delete.
+        let evicted = evicted_path(&self.cache_root);
+        std::fs::create_dir_all(evicted_dir(&self.cache_root))?;
+        std::fs::rename(id.local_dir(&self.cache_root), &evicted)?;
+        drop(guard);
+        Ok(Some(delete_evicted_directory(&evicted)))
+    }
+
+    /// Remove the packs of idle repositories, the oldest object access first.
+    /// Returns how many of them a request uses after all.
+    fn evict_open(
+        &self,
+        mut idle: Vec<(Instant, RepoId, Arc<RepoHandle>)>,
+        sizes: &HashMap<RepoId, u64>,
+        target: u64,
+        report: &mut EvictReport,
+    ) -> usize {
+        #[cfg(test)]
+        crate::handle::run_test_hook(&self.after_idle_list);
+        idle.sort_by_key(|(last, _, _)| *last);
+        let mut in_use = 0;
+        for (_, id, handle) in idle {
+            if report.remaining_bytes <= target {
+                break;
+            }
+            let gate = self.opening.entry(id.clone()).or_default().clone();
+            let Ok(guard) = gate.try_lock() else {
+                in_use += 1;
+                continue;
+            };
+            // After a `delete` and a `create`, the directory belongs to a new handle.
+            let current = self
+                .repos
+                .get(&id)
+                .is_some_and(|h| Arc::ptr_eq(h.value(), &handle));
+            if !current {
+                continue;
+            }
+            match handle.evict_packs(self.cfg.cache.evict_idle_after) {
+                Ok(Eviction::InUse) => {
+                    in_use += 1;
+                    continue;
+                }
+                Ok(Eviction::Removed) => report.evicted += 1,
+                Ok(Eviction::Nothing) => {}
+                Err(error) => {
+                    tracing::warn!(repo = %id, %error, "cache cleanup did not remove the packs");
+                }
+            }
+            drop(guard);
+            let before = sizes.get(&id).copied().unwrap_or(0);
+            let after = dir_size(handle.local.path());
+            report.remaining_bytes = report.remaining_bytes.saturating_sub(before) + after;
+        }
+        in_use
+    }
+}
+
+/// Bytes to free on a filesystem above its high watermark, down to 10 % of its size
+/// below the watermark. Other data on the filesystem counts against us.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Disk watermarks are approximate nonnegative fractions, with truncation to whole bytes"
+)]
+fn bytes_above_low_watermark(used: u64, total: u64, watermark: f64) -> u64 {
+    let low = ((watermark - 0.10).max(0.0) * total as f64) as u64;
+    used.saturating_sub(low)
+}
+
+/// A new name below [`evicted_dir`]. A delete that failed can have left an older one.
+fn evicted_path(cache_root: &std::path::Path) -> std::path::PathBuf {
+    evicted_dir(cache_root).join(format!("{EVICTED_PREFIX}{}", uuid::Uuid::new_v4()))
+}
+
+/// Delete what an earlier pass left below [`evicted_dir`]. Returns the bytes that stay.
+fn delete_evicted_directories(cache_root: &std::path::Path) -> u64 {
+    // The first removal of a directory makes the parent.
+    let Ok(entries) = std::fs::read_dir(evicted_dir(cache_root)) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.as_encoded_bytes()
+                .starts_with(EVICTED_PREFIX.as_bytes())
+        })
+        .map(|entry| delete_evicted_directory(&entry.path()))
+        .sum()
+}
+
+/// Returns the bytes that stay, which is 0 after a complete delete.
+fn delete_evicted_directory(dir: &std::path::Path) -> u64 {
+    let Err(error) = std::fs::remove_dir_all(dir) else {
+        return 0;
+    };
+    let bytes = dir_size(dir);
+    tracing::warn!(dir = %dir.display(), bytes, %error, "an evicted directory stays; the next pass tries again");
+    bytes
+}
+
+/// Last change of a repository directory, or `None` if it is not older than
+/// `idle_after`. A CLI import into the same cache has no handle in this process,
+/// and only these times show that its directory is new.
+fn unchanged_since(
+    dir: &std::path::Path,
+    idle_after: std::time::Duration,
+) -> Option<std::time::SystemTime> {
+    let modified = |path: std::path::PathBuf| std::fs::metadata(path).ok()?.modified().ok();
+    let changed = modified(crate::state::state_path(dir))?.max(modified(dir.join("objects/pack"))?);
+    // A time in the future gives an error, so the directory stays.
+    (changed.elapsed().ok()? > idle_after).then_some(changed)
 }
 
 fn parse_object_format(s: &str) -> ObjectFormat {

@@ -59,6 +59,7 @@ impl LocalRepo {
   pub async fn install_pack(&self, pack: &Path, idx: &Path, extra: &[PathBuf]) -> Result<(), GitError>;
   /// Delete .pack/.idx/.rev/.bitmap. Caller guarantees no readers (wal holds a lock).
   pub fn remove_pack(&self, checksum: &gix_hash::oid) -> Result<(), GitError>;
+  pub fn has_pack(&self, checksum: &gix_hash::oid) -> bool;     // the pack and its index are installed
   pub fn packs(&self) -> Result<Vec<PackInfo>, GitError>;
   pub struct PackInfo { pub checksum: gix_hash::ObjectId, pub pack_size: u64, pub idx_size: u64,
       pub object_count: u64, pub has_rev: bool, pub has_bitmap: bool }
@@ -298,9 +299,21 @@ impl Registry {
   pub async fn open_or_create(&self, id: &RepoId, format: ObjectFormat) -> Result<Arc<RepoHandle>, WalError>;
   pub async fn list(&self) -> Result<Vec<RepoId>, WalError>;   // list "repos/" prefix (delimiter-less scan is ok v1)
   pub fn store(&self) -> &DynStore; pub fn config(&self) -> &Arc<Config>;
-  /// Disk cache maintenance: evict idle repos beyond cache.max_bytes / evict_idle_after.
+  /// One pass of the cache cleanup. Above the target (cache.max_bytes, or the watermark in disk mode) it deletes
+  /// directories that no request opened, then the packs of repositories without an object access for
+  /// evict_idle_after, the oldest first. Refs, state and handle stay. The limit is soft: a repository in use
+  /// keeps its packs. Here max_bytes = 0 is the target 0; the loop of the server does not start with it.
+  /// The stop of the server waits for a running pass. An open waits for a running delete of the same name.
   pub async fn evict_idle(&self) -> Result<EvictReport, WalError>;
 }
+pub struct EvictReport {
+  pub evicted: usize,               // open repositories that lost one or more files of a named pack
+  pub remaining_bytes: u64,         // sum of the file lengths in all repository directories after the pass, and in evicted_dir
+  pub removed_directories: usize,   // deleted directories without a handle
+  pub unnamed_pack_bytes: u64,      // packs of open repositories that neither the manifest nor a pending removal names; they stay
+}
+pub const EVICTED_PREFIX: &str;     // name prefix below evicted_dir; the start of the server and each pass delete such entries
+pub fn evicted_dir(cache_root: &Path) -> PathBuf;
 pub struct RepoHandle;
 impl RepoHandle {
   pub fn id(&self) -> &RepoId;
@@ -341,7 +354,12 @@ impl RepoHandle {
   pub async fn write_checkpoint(&self) -> Result<CheckpointRef, WalError>;
   /// Read log entries [from_seq, to_seq] from the store (provenance/rewind tooling).
   pub async fn read_log(&self, from_seq: u64, to_seq: Option<u64>) -> Result<Vec<LogEntry>, WalError>;
-  pub fn last_access(&self) -> Instant;  pub fn touch(&self);
+  pub fn last_access(&self) -> Instant;  pub fn touch(&self);   // each sync, also of the refs only
+  /// Start of the last sync that asked for objects, local or remote. The cache cleanup reads this time and not
+  /// last_access.
+  pub fn last_object_access(&self) -> Instant;
+  /// The cleanup removed the packs, and no object sync installed them again. packs_ready() is then false.
+  pub fn packs_evicted(&self) -> bool;
 }
 /// The blobs that can be absent, and the rule that made them so. Stored as `absent/<sha256>.pb`.
 pub struct AbsentRecord { pub object_format: String, pub blobs: Arc<AbsentSet>, pub ranges: Vec<ContentRange>,

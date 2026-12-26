@@ -30,12 +30,21 @@ pub struct RepoState {
     /// an object faulter). Counted as "installed" by the pack reconciler.
     #[serde(default)]
     pub remote_served: Vec<String>,
+    /// The cache cleanup removed the local packs (D59). Set before the first
+    /// removal and cleared by the reconcile that installs the packs again, so
+    /// a stop between the two never reads as a complete pack set.
+    #[serde(default)]
+    pub packs_evicted: bool,
 }
 
 impl RepoState {
-    /// True when the local pack set matches the applied manifest.
+    /// True when the local pack set matches the applied manifest. Never true
+    /// for an evicted repository: each lane that carries readiness forward
+    /// asks here first, so none of them can make it ready without its packs.
     pub fn packs_ready(&self) -> bool {
-        self.packs_revision == self.revision && self.pending_pack_removals.is_empty()
+        !self.packs_evicted
+            && self.packs_revision == self.revision
+            && self.pending_pack_removals.is_empty()
     }
 }
 
@@ -62,4 +71,36 @@ pub fn save_state(repo_dir: &Path, state: &RepoState) -> Result<(), WalError> {
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_evicted_repository_is_never_ready() {
+        let ready = RepoState {
+            revision: 3,
+            packs_revision: 3,
+            ..Default::default()
+        };
+        // A file from before this field.
+        let mut old = serde_json::to_value(&ready).unwrap();
+        let removed = old.as_object_mut().unwrap().remove("packs_evicted");
+        assert_eq!(removed, Some(false.into()));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(state_path(dir.path()), old.to_string()).unwrap();
+        let loaded = load_state(dir.path());
+        // The revision shows that the file was read and not replaced by a default.
+        assert_eq!(loaded.revision, 3);
+        assert!(!loaded.packs_evicted && loaded.packs_ready());
+
+        let evicted = RepoState {
+            packs_evicted: true,
+            ..ready
+        };
+        assert!(!evicted.packs_ready());
+        save_state(dir.path(), &evicted).unwrap();
+        assert!(load_state(dir.path()).packs_evicted);
+    }
 }

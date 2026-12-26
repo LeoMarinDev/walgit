@@ -1040,6 +1040,8 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             {
                 let packs = new_packs.clone();
                 tokio::spawn(async move {
+                    // The cache cleanup must not remove the packs under this task.
+                    let _pin = arc.pin_local_objects().await;
                     let manifest = arc.manifest();
                     crate::sync::maintain_commit_graph(&arc, &manifest, &packs).await;
                 });

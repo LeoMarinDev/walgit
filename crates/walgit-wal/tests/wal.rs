@@ -1079,6 +1079,16 @@ async fn test_serve_level_links_base_from_store_mount() {
         let p = link.with_extension(ext);
         assert!(p.is_file() && !p.is_symlink(), "{ext} is a real local file");
     }
+    // Sibling C has the link without its index: that pack is not installed.
+    let cache3 = tempfile::tempdir().unwrap();
+    let mut cfg3 = walgit_config::Config::clone(handle2.config());
+    cfg3.cache.dir = cache3.path().to_path_buf();
+    let registry3 = Registry::new(store.clone(), Arc::new(cfg3));
+    let handle3 = registry3.open(&id).await.unwrap();
+    let link3 = handle3.local().pack_path(&base.checksum);
+    std::os::unix::fs::symlink(&mounted_pack, &link3).unwrap();
+    drop(handle3.sync().await.unwrap());
+    assert!(link3.with_extension("idx").is_file(), "no index");
     // Base layer + one incremental layer for the tier-0 pack.
     assert_eq!(handle2.local().commit_graph_chain().unwrap().len(), 2);
     let top_oid = gix_hash::ObjectId::from_hex(top.as_bytes()).unwrap();

@@ -1024,6 +1024,120 @@ async fn an_old_tree_answer_in_the_store_is_not_used() -> TestResult {
     Ok(())
 }
 
+/// A server that has each object in its own file, so that a test can damage one.
+struct LooseFixture {
+    server: Server,
+    src: tempfile::TempDir,
+    objects: std::path::PathBuf,
+}
+
+async fn loose_fixture() -> anyhow::Result<LooseFixture> {
+    // A commit-graph would give the parent commit without its object.
+    let server = Server::start_with_tweak(|cfg| cfg.git.commit_graph = false).await?;
+    server.put_repo("o", "r").await?;
+    let src = tempfile::tempdir()?;
+    let dir = src.path();
+    git_in(dir, &["init", "-q", "-b", "main"])?;
+    git_in(dir, &["config", "user.email", "t@t"])?;
+    git_in(dir, &["config", "user.name", "Tester"])?;
+    let lines: Vec<String> = (0..4000).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(dir.join("README.md"), lines.concat())?;
+    std::fs::create_dir(dir.join("dir"))?;
+    std::fs::write(dir.join("dir/a.txt"), "a\n")?;
+    git_in(dir, &["add", "."])?;
+    git_in(dir, &["commit", "-q", "-m", "first"])?;
+    std::fs::write(dir.join("b.txt"), "b\n")?;
+    git_in(dir, &["add", "."])?;
+    git_in(dir, &["commit", "-q", "-m", "second"])?;
+    git_in(dir, &["push", "-q", &server.repo_url("o", "r"), "main"])?;
+
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = server.state.registry.open(&id).await?;
+    drop(handle.sync().await?);
+    let repo = handle.local().path();
+    let objects = repo.join("objects");
+    // Git does not unpack an object that a pack of the repository has.
+    let (packs, old) = (objects.join("pack"), objects.join("old"));
+    std::fs::rename(&packs, &old)?;
+    std::fs::create_dir(&packs)?;
+    for entry in std::fs::read_dir(&old)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "pack") {
+            let status = std::process::Command::new("git")
+                .args(["unpack-objects", "-q"])
+                .current_dir(repo)
+                .stdin(std::fs::File::open(path)?)
+                .status()?;
+            anyhow::ensure!(status.success(), "git unpack-objects: {status}");
+        }
+    }
+    std::fs::remove_dir_all(&old)?;
+    Ok(LooseFixture {
+        server,
+        src,
+        objects,
+    })
+}
+
+/// Reads the tree `path` by commit and by branch, first without the object `spec`
+/// and then with it. `lacks` tells whether a listing lacks what the object gives.
+async fn assert_incomplete_tree_is_not_kept(
+    path: &str,
+    spec: &str,
+    cut: bool,
+    lacks: fn(&Value) -> bool,
+) -> TestResult {
+    let fx = loose_fixture().await?;
+    let id = git_in(fx.src.path(), &["rev-parse", spec])?;
+    let file = fx.objects.join(&id[..2]).join(id[2..].trim());
+    let content = std::fs::read(&file)?;
+    std::fs::remove_file(&file)?;
+    if cut {
+        // Git reads the size at the start, but it cannot read the content.
+        std::fs::write(&file, &content[..content.len() / 2])?;
+    }
+    let commit = git_in(fx.src.path(), &["rev-parse", "main"])?;
+    let addresses = [commit.trim(), "main"].map(|rev| format!("/o/r/api/tree/{rev}{path}"));
+    for address in &addresses {
+        let (status, text, headers) = get_h(&fx.server, address, &[]).await?;
+        assert_eq!(status, 200, "{address}: {text}");
+        assert!(lacks(&serde_json::from_str(&text)?), "{address}: {text}");
+        assert_eq!(hdr(&headers, "cache-control"), "no-store", "{address}");
+        assert_eq!(hdr(&headers, "etag"), "", "{address}");
+    }
+    std::fs::write(&file, content)?;
+    for (address, cache) in addresses
+        .iter()
+        .zip(["immutable", "stale-while-revalidate"])
+    {
+        let (status, text, headers) = get_h(&fx.server, address, &[]).await?;
+        assert_eq!(status, 200, "{address}: {text}");
+        assert!(!lacks(&serde_json::from_str(&text)?), "{address}: {text}");
+        let control = hdr(&headers, "cache-control");
+        assert!(control.contains(cache), "{address}: {control}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_without_its_readable_readme_is_not_kept() -> TestResult {
+    let lacks = |tree: &Value| tree.get("readme").is_none();
+    assert_incomplete_tree_is_not_kept("", "main:README.md", true, lacks).await
+}
+
+/// The newest commit did not change `dir`, so git needs its parent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_without_its_newest_commit_is_not_kept() -> TestResult {
+    let lacks = |tree: &Value| tree.get("commit").is_none();
+    assert_incomplete_tree_is_not_kept("/dir", "main~1", false, lacks).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_without_a_blob_size_is_not_kept() -> TestResult {
+    let lacks = |tree: &Value| tree["entries"][0]["size"] == -1;
+    assert_incomplete_tree_is_not_kept("/dir", "main:dir/a.txt", false, lacks).await
+}
+
 /// `object-info` takes the size from the object header. The answer stays the same
 /// when the content of the large blob is damaged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1147,18 +1261,6 @@ async fn object_info_hides_the_text_of_a_panic() -> TestResult {
     Ok(())
 }
 
-/// The write side of a FIFO, or None if no thread reads it.
-fn fifo_writer(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).custom_flags(libc::O_NONBLOCK);
-    match options.open(path) {
-        Ok(file) => Ok(Some(file)),
-        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 /// A stopped request drops its read guard, but its blocking task can still read.
 /// The task has its own pin, so the cache does not remove the packs until the task
 /// ends. The task ends before the next object.
@@ -1202,7 +1304,7 @@ async fn a_stopped_object_info_request_keeps_the_packs() -> TestResult {
     });
     let writer = loop {
         assert!(!request.is_finished(), "the request must wait for its task");
-        if let Some(writer) = fifo_writer(&fifo)? {
+        if let Some(writer) = harness::fifo_writer(&fifo)? {
             break writer;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1221,15 +1323,143 @@ async fn a_stopped_object_info_request_keeps_the_packs() -> TestResult {
     assert_eq!(report.evicted, 0, "the cache removed packs under a read");
 
     drop(writer);
+    let pack_dir = handle.local().path().join("objects/pack");
     let end = async {
-        while registry.evict_idle().await?.evicted == 0 {
-            let reads = fifo_writer(&fifo)?.is_some();
-            assert!(!reads, "the task of a stopped request read the next object");
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        loop {
+            let registry = registry.clone();
+            let pass = tokio::spawn(async move { registry.evict_idle().await });
+            while !pass.is_finished() {
+                if let Some(writer) = harness::fifo_writer(&fifo)? {
+                    // A pass also reads this file, but only after it removed the packs.
+                    let removed = !has_pack_file(&pack_dir)?;
+                    if !removed {
+                        // Without the file, the read can end, and then this test can end.
+                        std::fs::remove_file(&fifo)?;
+                    }
+                    drop(writer);
+                    assert!(
+                        removed,
+                        "the task of a stopped request read the next object"
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if pass.await??.evicted > 0 {
+                return anyhow::Ok(());
+            }
         }
-        anyhow::Ok(())
     };
     tokio::time::timeout(Duration::from_secs(30), end).await??;
+    Ok(())
+}
+
+fn has_pack_file(pack_dir: &std::path::Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(pack_dir)? {
+        if entry?.path().extension().is_some_and(|e| e == "pack") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A web read has no pin. Only the idle time keeps the packs between its sync and
+/// the first object that git reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_keeps_the_packs_under_a_web_read() -> TestResult {
+    use std::time::Duration;
+    let server = Server::start_with_tweak(|cfg| {
+        cfg.cache.max_bytes = bytesize::ByteSize::b(0);
+        cfg.cache.evict_idle_after = Duration::from_mins(1);
+        // The commit-graph task of the push has a pin, which also keeps the packs.
+        cfg.git.commit_graph = false;
+    })
+    .await?;
+    server.put_repo("o", "r").await?;
+    let src = harness::TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["push", "-q", &server.repo_url("o", "r"), "main"])?;
+    let registry = &server.state.registry;
+    let handle = registry.open(&walgit_git::RepoId::new("o", "r")?).await?;
+    drop(handle.sync().await?);
+    // The first request reads the refs under its guard, and that read opens the
+    // file below. The later ones use the kept ref index.
+    json(&server, "/o/r/api/refs").await?;
+
+    // Git reads this file before it opens a pack, and a FIFO stops it there.
+    let info = handle.local().path().join("objects/info");
+    std::fs::create_dir_all(&info)?;
+    let fifo = info.join("alternates");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(made.success(), "mkfifo {}", fifo.display());
+    let pass = async {
+        let writer = loop {
+            if let Some(writer) = harness::fifo_writer(&fifo)? {
+                break writer;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        // Only the first git process waits. The pass and the later ones do not.
+        std::fs::remove_file(&fifo)?;
+        let report = registry.evict_idle().await?;
+        drop(writer);
+        anyhow::Ok(report)
+    };
+    let path = "/o/r/api/tree/main";
+    let (answer, report) = tokio::join!(
+        get(&server, path),
+        tokio::time::timeout(Duration::from_secs(30), pass)
+    );
+    let report = report??;
+    assert_eq!(report.evicted, 0, "the cache removed packs under a read");
+    assert!(has_pack_file(&handle.local().path().join("objects/pack"))?);
+    let (status, text, _) = answer?;
+    assert_eq!(status, 200, "{text}");
+    let after = json(&server, path).await?;
+    assert_eq!(serde_json::from_str::<Value>(&text)?, after);
+    Ok(())
+}
+
+/// The cleanup must also see a read that uses no local pack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_web_read_is_an_object_access() -> TestResult {
+    let big = Server::start().await?;
+    big.put_repo("o", "r").await?;
+    let src = harness::TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["push", "-q", &big.repo_url("o", "r"), "main"])?;
+    let small = big
+        .start_sibling_with(|cfg| {
+            cfg.cache.max_bytes = bytesize::ByteSize::b(1);
+        })
+        .await?;
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = small.state.registry.open(&id).await?;
+    let mut last = handle.last_object_access();
+    // The first read opens the remote reader, and the second one uses it again.
+    for read in ["first", "second"] {
+        json(&small, "/o/r/api/tree/main").await?;
+        let access = handle.last_object_access();
+        assert!(access > last, "the {read} read");
+        last = access;
+    }
+    assert!(
+        !small.registry_has_packs("o", "r").await,
+        "this server must read the packs from the store"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_deletes_the_evicted_directories_of_a_stopped_process() -> TestResult {
+    let server = Server::start_with_tweak(|cfg| {
+        let evicted = walgit_wal::evicted_dir(&cfg.cache.dir);
+        let packs = evicted.join("evicted-old/objects/pack");
+        std::fs::create_dir_all(&packs).unwrap();
+        std::fs::write(packs.join("pack-1.pack"), "x").unwrap();
+        std::fs::write(evicted.join("other"), "x").unwrap();
+    })
+    .await?;
+    let evicted = walgit_wal::evicted_dir(&server.state.cfg.cache.dir);
+    assert!(!evicted.join("evicted-old").exists());
+    assert!(evicted.join("other").exists());
     Ok(())
 }
 

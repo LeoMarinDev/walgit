@@ -88,13 +88,19 @@ bulk_clients = 4                  # separate data channels for pack/idx/side-fil
 bulk_concurrency = 32             # max concurrent bulk requests per process (control plane never queues behind them)
 
 [cache]
-dir = "/tmp/walgit"               # local materialized repos (+ tls/ for a self-signed certificate)
+dir = "/tmp/walgit"               # local materialized repos (+ tls/ for a self-signed certificate); one process only: give a
+                                  # CLI command its own directory while the server runs
 mode = "auto"                     # "budget" (max_bytes caps disk; too-large repos are served remotely) | "disk" (no budget,
                                   # full materialization, watermark eviction — a host with a real SSD) | "auto" = disk when
                                   # maintenance.disk = "ssd"
-max_bytes = "20GiB"               # budget mode only
+max_bytes = "20GiB"               # budget mode only: largest pack set that is kept complete on the disk, and soft limit for all
+                                  # repository directories (file lengths, not used blocks). Above it, a pass each 10 minutes
+                                  # removes the packs of idle repositories; the next object read downloads them again.
+                                  # 0 = no limit and no cleanup
 disk_high_watermark = 0.9         # disk mode: evict idle repos when the filesystem holding `dir` is fuller than this (0 = never)
-evict_idle_after = "6h"
+evict_idle_after = "6h"           # a repository keeps its packs for at least this time after the start of its last object
+                                  # request, also above the limit. Some seconds are not safe: a web read that takes longer
+                                  # can lose its packs
 prewarm = []                      # "owner/name" repos to materialize at startup
 prewarm_parallelism = 2
 prewarm_ready_timeout = "0s"      # >0: /readyz answers 503 until prewarm finished (or this long)

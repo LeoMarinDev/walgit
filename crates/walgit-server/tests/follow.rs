@@ -209,3 +209,119 @@ async fn start_op(
         Err(walgit_server::ops::StartError::UnknownOp) => Err("unknown op".into()),
     }
 }
+
+/// A round reads the objects also when no ref moved, because the next fetch
+/// from the upstream uses the packs. A followed repository is thus never idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followed_repository_keeps_its_packs() -> anyhow::Result<()> {
+    const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+    let up = step!("start upstream", Server::start())?;
+    step!("put upstream repo", up.put_repo("u", "src"))?;
+    let up_url = up.repo_url("u", "src");
+    let work = tempfile::tempdir()?;
+    git_in(work.path(), &["init", "-q", "-b", "main"])?;
+    git_in(work.path(), &["config", "user.email", "t@t"])?;
+    git_in(work.path(), &["config", "user.name", "Tester"])?;
+    commit(work.path(), "a")?;
+    git(&["push", "-q", &up_url, "main"], work.path())?;
+
+    let fo = step!(
+        "start follower",
+        Server::start_with_tweak(|c| {
+            c.server.roles = vec![walgit_config::Role::Serve, walgit_config::Role::Maintain];
+            c.upstream.git = Some(up_url.clone());
+            c.upstream.follow = vec!["refs/heads/main".into()];
+            c.packs.enabled = false;
+            c.wal.prefetch_packs = false;
+            c.cache.mode = walgit_config::CacheMode::Budget;
+            c.cache.max_bytes = walgit_config::ByteSize::b(0);
+            c.cache.evict_idle_after = IDLE_AFTER;
+        })
+    )?;
+    step!("put follower repo", fo.put_repo("o", "r"))?;
+    let r = step!("first round", walgit_server::follow::run_pass(&fo.state))?;
+    assert_eq!((r.published, r.failed), (1, 0), "{r:?}");
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let h = step!("open", fo.state.registry.open(&id))?;
+    let packs = || h.local().packs().map(|p| p.len());
+    assert_eq!(packs()?, 1);
+
+    let started = std::time::Instant::now();
+    while started.elapsed() <= IDLE_AFTER + IDLE_AFTER / 4 {
+        tokio::time::sleep(IDLE_AFTER / 4).await;
+        let r = step!("round", walgit_server::follow::run_pass(&fo.state))?;
+        assert_eq!((r.repos, r.behind, r.failed), (1, 0, 0), "{r:?}");
+    }
+    let report = step!("pass", fo.state.registry.evict_idle())?;
+    assert_eq!((report.evicted, packs()?), (0, 1), "{report:?}");
+
+    // Only the rounds kept them.
+    tokio::time::sleep(IDLE_AFTER + IDLE_AFTER / 4).await;
+    let report = step!("pass without rounds", fo.state.registry.evict_idle())?;
+    assert_eq!((report.evicted, packs()?), (1, 0), "{report:?}");
+    Ok(())
+}
+
+/// Without its guard, a round does not keep the packs, so it reads the target of a tag
+/// before the release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_during_a_round_does_not_hide_the_target_of_a_tag() -> anyhow::Result<()> {
+    let up = step!("start upstream", Server::start())?;
+    step!("put upstream repo", up.put_repo("u", "src"))?;
+    let up_url = up.repo_url("u", "src");
+    let fo = step!(
+        "start follower",
+        Server::start_with_tweak(|c| {
+            c.upstream.git = Some(up_url.clone());
+            c.upstream.follow = vec!["refs/tags/v1".into()];
+            c.packs.enabled = false;
+            c.cache.mode = walgit_config::CacheMode::Budget;
+            c.cache.max_bytes = walgit_config::ByteSize::b(0);
+            c.cache.evict_idle_after = std::time::Duration::ZERO;
+            // Its pin also keeps the packs.
+            c.git.commit_graph = false;
+            // The walk of the check loads the index with the target.
+            c.wal.check_connectivity = false;
+        })
+    )?;
+    step!("put follower repo", fo.put_repo("o", "r"))?;
+    let fo_url = fo.repo_url("o", "r");
+    let work = tempfile::tempdir()?;
+    git_in(work.path(), &["init", "-q", "-b", "main"])?;
+    git_in(work.path(), &["config", "user.email", "t@t"])?;
+    git_in(work.path(), &["config", "user.name", "Tester"])?;
+    let target = commit(work.path(), "a")?;
+    git_in(work.path(), &["tag", "-a", "v1", "-m", "v1"])?;
+    git(&["push", "-q", &up_url, "main", "v1"], work.path())?;
+    // The follower has all objects already, the commit and the tag in two packs.
+    git(&["push", "-q", &fo_url, "main"], work.path())?;
+    git(&["push", "-q", &fo_url, "v1:refs/tags/old"], work.path())?;
+
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let h = step!("open", fo.state.registry.open(&id))?;
+    drop(step!("sync", h.sync())?);
+    let manifest = h.manifest();
+    assert_eq!(manifest.packs.len(), 2);
+    let round = async {
+        let params = std::collections::HashMap::new();
+        let task = walgit_server::ops::start(fo.state.clone(), id, "follow", params).await;
+        let task = task.map_err(|_| anyhow::anyhow!("the round did not start"))?;
+        task.wait_done(std::time::Duration::from_mins(1)).await;
+        anyhow::ensure!(
+            matches!(task.outcome(), Some(Ok(_))),
+            "{:?}",
+            task.outcome()
+        );
+        Ok(())
+    };
+    let commits = &manifest.packs[0].checksum;
+    step!(
+        "round",
+        harness::evict_in_each_lookup(&fo, &h, commits, round)
+    )??;
+    let log = step!("log", h.read_log(1, None))?;
+    let update = log.last().and_then(|e| e.txn.as_ref()?.updates.first());
+    let update = update.map(|u| (u.name.as_str(), u.new_peeled.as_str()));
+    assert_eq!(update, Some(("refs/tags/v1", target.as_str())));
+    Ok(())
+}

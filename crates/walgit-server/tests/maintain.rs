@@ -920,6 +920,59 @@ async fn manual_base_rebuild_on_an_ssd_maintainer() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The unit starts after the plan, so a cache cleanup can remove the pack between
+/// them. The unit brings the pack back, and keeps it until the upload ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rev_index_unit_brings_its_pack_and_keeps_it() -> anyhow::Result<()> {
+    use std::time::Duration;
+    let server = step!("start", Server::start())?;
+    step!("put repo", server.put_repo("o", "r"))?;
+    let src = harness::TestRepo::synthetic(1, 1)?;
+    git(&["push", "-q", &server.repo_url("o", "r"), "main"], &src)?;
+
+    // This host has no pack, like a host after a cache cleanup.
+    let cache = tempfile::tempdir()?;
+    let mut cfg = (*server.state.cfg).clone();
+    cfg.cache.dir = cache.path().to_path_buf();
+    cfg.cache.max_bytes = bytesize::ByteSize::b(0);
+    cfg.cache.evict_idle_after = Duration::ZERO;
+    cfg.wal.prefetch_packs = false;
+    let link = walgit_store::fault::FaultStore::new(server.store.clone(), "unit", 1);
+    let state = walgit_server::AppState::new(std::sync::Arc::new(cfg), link.clone()).await?;
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = step!("open", state.registry.open(&id))?;
+    drop(step!("refs", handle.sync_refs())?);
+    assert!(handle.local().packs()?.is_empty(), "setup: a local pack");
+    let checksum = handle.manifest().packs[0].checksum.clone();
+
+    let gate = link.gate_next("put", ".rev");
+    let params = HashMap::from([("pack".to_string(), checksum.clone())]);
+    let task = walgit_server::ops::start(state.clone(), id, "rev-index", params)
+        .await
+        .map_err(|_| anyhow::anyhow!("rev-index op did not start"))?;
+    let limit = Duration::from_mins(1);
+    tokio::select! {
+        () = gate.entered() => {}
+        _ = task.wait_done(limit) => {
+            anyhow::bail!("the unit ends before its upload: {:?}", task.outcome());
+        }
+    }
+    let report = step!("pass during the upload", state.registry.evict_idle())?;
+    assert_eq!(report.evicted, 0, "the pass took the pack of the unit");
+    gate.release();
+    assert!(task.wait_done(limit).await, "the unit does not end");
+    let outcome = task.outcome();
+    assert!(matches!(outcome, Some(Ok(_))), "{outcome:?}");
+    let manifest = handle.manifest();
+    let pack = manifest.packs.iter().find(|p| p.checksum == checksum);
+    assert!(pack.is_some_and(|p| p.has_rev), "{:?}", manifest.packs);
+
+    // Only the unit kept it.
+    let report = step!("pass", state.registry.evict_idle())?;
+    assert_eq!(report.evicted, 1, "{report:?}");
+    Ok(())
+}
+
 /// A pack published without its `.rev` (git < 2.41 wrote none; a large repository's whole
 /// serving copy had none, 2.85 s per fetch — the original large-repository measurements) gets one
 /// from the maintainer: built where the pack is local, uploaded as the

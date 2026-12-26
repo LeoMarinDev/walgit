@@ -5,7 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex as PLMutex, RwLock as PLRwLock};
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc};
@@ -38,6 +38,40 @@ pub struct CheckpointTimes {
     pub as_of: Option<std::time::SystemTime>,
 }
 
+/// A step that a unit test runs at a fixed point of the code. No production
+/// build contains the hooks.
+#[cfg(test)]
+pub(crate) type TestHook = PLMutex<Option<Arc<dyn Fn() + Send + Sync>>>;
+
+#[cfg(test)]
+pub(crate) fn run_test_hook(hook: &TestHook) {
+    let step = hook.lock().clone();
+    if let Some(step) = step {
+        step();
+    }
+}
+
+/// The pack files of one repository, as the cache cleanup sees them.
+#[derive(Debug, Default)]
+pub(crate) struct PackFiles {
+    /// Files of the packs that the applied manifest or a pending removal names.
+    pub(crate) named: usize,
+    /// Bytes of all other packs. Such a pack can be a received pack before its
+    /// publish, so no cleanup removes it.
+    pub(crate) unnamed_bytes: u64,
+}
+
+/// Result of [`RepoHandle::evict_packs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Eviction {
+    /// A request or a download uses the repository.
+    InUse,
+    /// Every file of a named pack is still there, or there was none.
+    Nothing,
+    /// One or more files of a named pack are gone.
+    Removed,
+}
+
 pub struct RepoHandle {
     pub(crate) id: RepoId,
     pub(crate) local: LocalRepo,
@@ -52,8 +86,9 @@ pub struct RepoHandle {
     /// Serializes pack reconciliation (downloads/links/removals). Held
     /// *without* `sync_mutex`/`rw.write`, so a refs-level request is never
     /// stuck behind a multi-GB materialization (only removals take the write
-    /// lock, briefly).
-    pub(crate) pack_mutex: TokioMutex<()>,
+    /// lock, briefly). An `Arc`, so that a reconcile on the bulk runtime owns
+    /// its guard and keeps it when the request that started it ends.
+    pub(crate) pack_mutex: Arc<TokioMutex<()>>,
     /// Keeps the push batches of this host out of a late attempt of a
     /// replacement seal. A batch holds it from its start to its end, and the
     /// seal holds it for one attempt at a time. Lock sequence: `publish_gate`
@@ -73,6 +108,9 @@ pub struct RepoHandle {
 
     // Eviction tracking.
     pub(crate) last_access: PLMutex<Instant>,
+    /// Last request for objects. The cache cleanup orders by this time and not
+    /// by `last_access`, which each refs sync of the maintenance pass renews.
+    pub(crate) last_object_access: PLMutex<Instant>,
 
     // Self-referential Arc for spawning the publisher task.
     pub(crate) self_arc: std::sync::OnceLock<Arc<RepoHandle>>,
@@ -118,6 +156,28 @@ pub struct RepoHandle {
     // Remote object access (pack set too large to materialize).
     pub(crate) blocks: Arc<BlockCache>,
     pub(crate) remote: PLMutex<Option<Arc<RemotePacks>>>,
+
+    /// Runs in `sync_level` between the pack phase and the read guard.
+    #[cfg(test)]
+    pub(crate) before_read_guard: TestHook,
+}
+
+/// Delete each entry of `dir`. An absent directory is empty.
+fn clear_directory(dir: &std::path::Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// How a request may read objects after [`RepoHandle::sync_objects`].
@@ -159,13 +219,14 @@ impl RepoHandle {
             cfg,
             rw: Arc::new(TokioRwLock::new(())),
             sync_mutex: TokioMutex::new(()),
-            pack_mutex: TokioMutex::new(()),
+            pack_mutex: Arc::new(TokioMutex::new(())),
             publish_gate: TokioMutex::new(()),
             manifest: PLRwLock::new(Arc::new(manifest)),
             manifest_version: PLMutex::new(version),
             state: PLMutex::new(state),
             last_freshness: PLMutex::new(None),
             last_access: PLMutex::new(Instant::now()),
+            last_object_access: PLMutex::new(Instant::now()),
             self_arc: std::sync::OnceLock::new(),
             publish_tx: PLMutex::new(None),
             publish_waiters: AtomicUsize::new(0),
@@ -183,6 +244,8 @@ impl RepoHandle {
             active_reporter: PLMutex::new(None),
             blocks,
             remote: PLMutex::new(None),
+            #[cfg(test)]
+            before_read_guard: PLMutex::new(None),
         }
     }
 
@@ -283,8 +346,10 @@ impl RepoHandle {
         if let Some(r) = self.remote.lock().clone()
             && r.revision == manifest.revision
         {
+            self.touch_objects();
             return Ok((guard, ObjectAccess::Remote(r)));
         }
+        self.touch_objects();
         let remote = self.open_remote(&manifest).await?;
         Ok((guard, ObjectAccess::Remote(remote)))
     }
@@ -418,6 +483,125 @@ impl RepoHandle {
         *self.last_access.lock() = Instant::now();
     }
 
+    /// When a request last asked for objects (see the field).
+    pub fn last_object_access(&self) -> Instant {
+        *self.last_object_access.lock()
+    }
+
+    fn touch_objects(&self) {
+        *self.last_object_access.lock() = Instant::now();
+    }
+
+    /// Checksums that the applied manifest or a pending removal names.
+    fn named_packs(&self) -> std::collections::HashSet<String> {
+        let manifest = self.manifest();
+        let pending = self.state.lock().pending_pack_removals.clone();
+        manifest
+            .packs
+            .iter()
+            .map(|p| p.checksum.clone())
+            .chain(pending)
+            .collect()
+    }
+
+    pub(crate) fn pack_files(&self) -> std::io::Result<PackFiles> {
+        let named = self.named_packs();
+        let mut files = PackFiles::default();
+        for entry in std::fs::read_dir(self.local.path().join("objects/pack"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some((checksum, ext)) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("pack-"))
+                .and_then(|n| n.split_once('.'))
+            else {
+                continue;
+            };
+            if !named.contains(checksum) {
+                files.unnamed_bytes += entry.metadata().map_or(0, |m| m.len());
+            } else if walgit_git::PACK_FILE_EXTENSIONS.contains(&ext) {
+                files.named += 1;
+            }
+        }
+        Ok(files)
+    }
+
+    /// Directory of the downloads that are not installed yet.
+    fn download_scratch(&self) -> std::path::PathBuf {
+        self.local.path().join(".walgit-tmp")
+    }
+
+    pub(crate) fn has_download_scratch(&self) -> bool {
+        std::fs::read_dir(self.download_scratch()).is_ok_and(|mut d| d.next().is_some())
+    }
+
+    /// Remove the packs of an idle repository from the disk. The refs, the state
+    /// and this handle stay, and the next object sync downloads the packs again.
+    ///
+    /// The caller holds the `opening` gate of the repository and runs on a
+    /// blocking thread. Each lock is only tried: a waiting writer would block
+    /// every new reader (D19).
+    pub(crate) fn evict_packs(&self, idle_after: Duration) -> Result<Eviction, WalError> {
+        let Ok(_sync) = self.sync_mutex.try_lock() else {
+            return Ok(Eviction::InUse);
+        };
+        let Ok(_packs) = self.pack_mutex.try_lock() else {
+            return Ok(Eviction::InUse);
+        };
+        let Ok(_write) = self.rw.try_write() else {
+            return Ok(Eviction::InUse);
+        };
+        // A request can have come since the caller listed the idle repositories.
+        if self.last_object_access().elapsed() <= idle_after {
+            return Ok(Eviction::InUse);
+        }
+        // Each download holds `pack_mutex`, so these files have no writer.
+        clear_directory(&self.download_scratch())?;
+        let before = self.pack_files()?.named;
+        if before == 0 {
+            return Ok(Eviction::Nothing);
+        }
+        let named = self
+            .named_packs()
+            .iter()
+            .map(|checksum| {
+                gix_hash::ObjectId::from_hex(checksum.as_bytes())
+                    .map_err(|e| WalError::Corrupt(format!("invalid pack checksum: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // The state goes first. After a stop at any later point it says that the
+        // packs are not ready, and the next object sync repairs the rest.
+        let (previous, evicted) = {
+            let mut state = self.state.lock();
+            let previous = state.clone();
+            state.packs_revision = 0;
+            state.packs_evicted = true;
+            (previous, state.clone())
+        };
+        if let Err(error) = crate::state::save_state(self.local.path(), &evicted) {
+            let mut state = self.state.lock();
+            state.packs_revision = previous.packs_revision;
+            state.packs_evicted = previous.packs_evicted;
+            return Err(error);
+        }
+
+        let removed = self
+            .local
+            .remove_commit_graph()
+            .and_then(|()| self.local.remove_packs(&named));
+        // Also after an error: the old memory maps keep the disk space.
+        let refreshed = self.local.refresh();
+        if let Err(error) = removed.and(refreshed) {
+            tracing::warn!(repo = %self.id, %error, "cache cleanup did not remove every pack file; a later pass tries again");
+        }
+        Ok(if self.pack_files()?.named < before {
+            Eviction::Removed
+        } else {
+            Eviction::Nothing
+        })
+    }
+
     /// Freshness check + serving catch-up (refs **and** packs; base packs
     /// linked from the store mount when configured, see [`SyncLevel::Serve`]).
     /// Returns a read guard; while any guard is alive no pack is removed
@@ -466,11 +650,12 @@ impl RepoHandle {
     /// Whether a refs-level sync should pull the serving copy in the background:
     /// configured, not yet reconciled, this host serves the repository's objects
     /// (placement — a host that does not never pulls its packs, not even in the
-    /// background), the copy fits the cache, and what lands on disk is at most
+    /// background), the cache cleanup did not remove the packs (the next object
+    /// request brings them back), the copy fits the cache, and what lands on disk is at most
     /// `wal.prefetch_max_bytes` (0 = unbounded). Bigger sets are materialized by
     /// the request that needs them, narrated.
     pub fn prefetch_wanted(&self) -> bool {
-        if !self.cfg.wal.prefetch_packs || self.packs_ready() {
+        if !self.cfg.wal.prefetch_packs || self.packs_ready() || self.packs_evicted() {
             return false;
         }
         if !self.cfg.placement.serves(self.id.owner(), self.id.name()) || !self.serve_fits() {
@@ -496,6 +681,12 @@ impl RepoHandle {
     /// True when the local pack set matches the last applied manifest.
     pub fn packs_ready(&self) -> bool {
         self.state.lock().packs_ready()
+    }
+
+    /// True after the cache cleanup removed the local packs, until the next
+    /// object sync installs them again.
+    pub fn packs_evicted(&self) -> bool {
+        self.state.lock().packs_evicted
     }
 
     /// Install history packs (D18) in the background: a `history-pack` task
@@ -606,6 +797,9 @@ impl RepoHandle {
             entries_applied = 0u64,
         );
         self.touch();
+        if level.wants_packs() {
+            self.touch_objects();
+        }
         // Phase 1 — refs (manifest freshness + ref state), under sync_mutex
         // only; sub-second. Phase 2 — packs, under pack_mutex only. Neither
         // takes `rw.write()`: that lock exists solely so a superseded pack is
@@ -616,23 +810,37 @@ impl RepoHandle {
         // 24-minute clone + one queued writer = every info/refs on the
         // instance waited 60–680 s on `rw.read()`).
         self.sync_refs_phase(&span).instrument(span.clone()).await?;
-        if level.wants_packs() {
-            self.sync_packs_phase(level, &span)
-                .instrument(span.clone())
-                .await?;
+        loop {
+            if level.wants_packs() {
+                self.sync_packs_phase(level, &span)
+                    .instrument(span.clone())
+                    .await?;
+            }
+            #[cfg(test)]
+            run_test_hook(&self.before_read_guard);
+            let read_guard = crate::lockwait::timed(
+                "rw.read",
+                &self.id,
+                self.cfg.telemetry.lock_wait_warn,
+                || self.rw.try_read().ok(),
+                self.rw.read().instrument(span.clone()),
+            )
+            .await;
+            // The cache cleanup can remove the packs between the pack phase and
+            // the guard. It needs `rw.write()`, so a clear flag under the guard
+            // proves that they stay. A refs sync never clears the flag and must
+            // not wait for it.
+            if level.wants_packs() && self.packs_evicted() {
+                drop(read_guard);
+                // Without a wait in the round, a repeat would hold the thread.
+                tokio::task::yield_now().await;
+                continue;
+            }
+            return Ok(crate::sync::ReadGuard {
+                _guard: read_guard,
+                handle: self,
+            });
         }
-        let read_guard = crate::lockwait::timed(
-            "rw.read",
-            &self.id,
-            self.cfg.telemetry.lock_wait_warn,
-            || self.rw.try_read().ok(),
-            self.rw.read().instrument(span.clone()),
-        )
-        .await;
-        Ok(crate::sync::ReadGuard {
-            _guard: read_guard,
-            handle: self,
-        })
     }
 
     /// Manifest freshness check + ref state apply (never packs, never
@@ -668,12 +876,12 @@ impl RepoHandle {
             return Ok(());
         }
         // A second caller of a running materialize waits here: the task join, measured.
-        let _pack_guard = crate::lockwait::timed(
+        let pack_guard = crate::lockwait::timed(
             "pack_mutex",
             &self.id,
             self.cfg.telemetry.lock_wait_warn,
-            || self.pack_mutex.try_lock().ok(),
-            self.pack_mutex.lock(),
+            || Arc::clone(&self.pack_mutex).try_lock_owned().ok(),
+            Arc::clone(&self.pack_mutex).lock_owned(),
         )
         .await;
         if self.level_satisfied(level) {
@@ -691,31 +899,41 @@ impl RepoHandle {
         // The whole materialization runs on the bulk runtime (own threads):
         // nothing in it can stall this runtime's request workers.
         let arc = self.self_arc.get().cloned();
-        let res = if let Some(arc) = arc {
+        let (res, _pack_guard) = if let Some(arc) = arc {
             let m = manifest.clone();
             let task_span = task.as_ref().map(super::tasks::TaskHandle::span);
-            crate::sync::on_bulk_runtime(async move {
+            let done = crate::sync::on_bulk_runtime(async move {
                 let work = async {
                     crate::sync::reconcile_packs(&arc, &m, level).await?;
                     arc.local.refresh_async().await?;
                     Ok::<(), WalError>(())
                 };
-                match task_span {
+                let res = match task_span {
                     Some(sp) => work.instrument(sp).await,
                     None => work.await,
-                }
+                };
+                // The work continues when the request that started it ends, so
+                // it owns the guard: nobody may remove packs under it. A live
+                // request gets the guard back and ends the task record first;
+                // otherwise the next caller finds the task still running.
+                Ok((res, pack_guard))
             })
-            .await
+            .await;
+            match done {
+                Ok((res, guard)) => (res, Some(guard)),
+                Err(e) => (Err(e), None),
+            }
         } else {
-            let res = async {
+            let work = async {
                 crate::sync::reconcile_packs(self, &manifest, level).await?;
                 self.local.refresh_async().await?;
                 Ok::<(), WalError>(())
             };
-            match &task {
-                Some(t) => res.instrument(t.span()).await,
-                None => res.await,
-            }
+            let res = match &task {
+                Some(t) => work.instrument(t.span()).await,
+                None => work.await,
+            };
+            (res, Some(pack_guard))
         };
         *self.active_reporter.lock() = None;
         if let Some(t) = task {

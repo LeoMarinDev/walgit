@@ -214,10 +214,11 @@ impl<'a> Push<'a> {
                 .map_err(disconnected)?;
             let pack = scratch.install(&filtered).await.map_err(internal)?;
             let result_bytes = pack.as_ref().map_or(0, |pack| pack.pack_size);
+            // It reads the packs, so it comes before the release of the guard.
+            local.fill_peeled(&mut txn);
             // A guard that stays blocks no publish, but it delays the delete of replaced packs.
             drop(guard);
 
-            local.fill_peeled(&mut txn);
             let meta = push_meta(self.caps, self.principal, &txn, self.request_id);
             let old = record.blobs.as_slice().iter();
             let kept_names = old.filter(|id| next.blobs.contains(id)).count();

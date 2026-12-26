@@ -623,6 +623,18 @@ pub struct LocalRepo {
     inner: Arc<Inner>,
 }
 
+/// Every file that can belong to one installed pack.
+pub const PACK_FILE_EXTENSIONS: [&str; 6] =
+    ["pack", "idx", "rev", "bitmap", "commit-graph", "history"];
+
+fn remove_if_present(path: &Path) -> Result<(), GitError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(GitError::Io(e)),
+    }
+}
+
 impl LocalRepo {
     /// Create a bare repo at `<root>/<owner>/<name>.git`.
     pub fn init(root: &Path, id: &RepoId, format: ObjectFormat) -> Result<Self, GitError> {
@@ -1000,19 +1012,45 @@ impl LocalRepo {
         {
             self.invalidate_midx()?;
         }
-        for ext in ["pack", "idx", "rev", "bitmap", "commit-graph", "history"] {
-            let p = pack_dir.join(format!("pack-{hex}.{ext}"));
-            match std::fs::remove_file(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(GitError::Io(e)),
-            }
+        for ext in PACK_FILE_EXTENSIONS {
+            remove_if_present(&pack_dir.join(format!("pack-{hex}.{ext}")))?;
         }
         if was_history {
             // The midx must not name a pack that is gone.
             self.write_history_midx_blocking()?;
         }
         Ok(())
+    }
+
+    /// Delete every file of `checksums` for the cache cleanup. Unlike
+    /// [`remove_pack`](Self::remove_pack) it writes no new MIDX and starts no
+    /// git process: the MIDX goes first and the next pack install writes it
+    /// again. A failed delete does not stop the others; the first error comes
+    /// back at the end. A `.pack` that stays keeps its other files, because no
+    /// one can read it without its index. Caller guarantees no readers and
+    /// calls `refresh`.
+    pub fn remove_packs(&self, checksums: &[gix_hash::ObjectId]) -> Result<(), GitError> {
+        let mut first_error = self.invalidate_midx().err();
+        let pack_dir = self.objects_pack_dir();
+        for checksum in checksums {
+            let hex = checksum.to_hex();
+            for ext in PACK_FILE_EXTENSIONS {
+                let removed = remove_if_present(&pack_dir.join(format!("pack-{hex}.{ext}")));
+                let pack_stays = ext == "pack" && removed.is_err();
+                first_error = first_error.or(removed.err());
+                if pack_stays {
+                    break;
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// True if the pack and its index are installed. An install or a delete that
+    /// stopped halfway can leave a `.pack` that no one can read.
+    pub fn has_pack(&self, checksum: &gix_hash::oid) -> bool {
+        let pack = self.pack_path(checksum);
+        pack.exists() && pack.with_extension("idx").exists()
     }
 
     pub fn packs(&self) -> Result<Vec<PackInfo>, GitError> {
@@ -2496,12 +2534,31 @@ impl LocalRepo {
         }
     }
 
+    /// Delete the commit-graph: the chain file first, then its layers, then a
+    /// monolithic file. A stop in the middle thus never leaves a chain that
+    /// names an absent layer. Caller guarantees no readers and calls `refresh`.
+    pub fn remove_commit_graph(&self) -> Result<(), GitError> {
+        let dir = self.commit_graphs_dir();
+        remove_if_present(&dir.join("commit-graph-chain"))?;
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    remove_if_present(&entry.map_err(GitError::Io)?.path())?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(GitError::Io(e)),
+        }
+        remove_if_present(&self.inner.path.join("objects/info/commit-graph"))
+    }
+
     /// Install `pack-<checksum>.commit-graph` as the *base* layer of the
     /// repository's commit-graph chain: `commit-graphs/graph-<hash>.graph` +
     /// a chain file naming only that layer (a monolithic
     /// `objects/info/commit-graph` is removed — git would otherwise fold it
     /// into a full rewrite on the next `--split` write). Returns false when
-    /// the side-file is absent. No-op when it already heads the chain.
+    /// the side-file is absent. No-op when it already heads the chain and the
+    /// file of its layer exists.
     pub fn install_commit_graph_base(&self, checksum: &gix_hash::oid) -> Result<bool, GitError> {
         let side = self.pack_path(checksum).with_extension("commit-graph");
         if !side.exists() {
@@ -2509,12 +2566,12 @@ impl LocalRepo {
         }
         let hash = commit_graph_layer_hash(&side)?;
         let chain = self.commit_graph_chain()?;
-        if chain.first().is_some_and(|h| h == &hash) {
+        let dir = self.commit_graphs_dir();
+        let layer = dir.join(format!("graph-{hash}.graph"));
+        if chain.first().is_some_and(|h| h == &hash) && layer.exists() {
             return Ok(true);
         }
-        let dir = self.commit_graphs_dir();
         std::fs::create_dir_all(&dir).map_err(GitError::Io)?;
-        let layer = dir.join(format!("graph-{hash}.graph"));
         if !layer.exists() {
             let tmp = dir.join(format!("graph-{hash}.graph.tmp"));
             if std::fs::hard_link(&side, &tmp).is_err() {

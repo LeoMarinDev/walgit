@@ -180,8 +180,9 @@ Every request: conditional GET of `manifest.pb` (skippable for `wal.freshness_tt
 | **Objects** | Serve when the pack set fits `cache.max_bytes`, else Refs + **remote reader** → `ObjectAccess::{Local,Remote}` | web API object endpoints |
 Long syncs register as tasks (`materialize`, `remote-index`) and stream progress; pack work runs on the **bulk
 runtime** and never takes the refs phase's lock (D19). `check_fits` refuses to pull a pack set that cannot fit
-(TooLarge → 503 / pkt ERR with a truthful resource/placement explanation). Local disk is a bounded LRU (`cache.max_bytes`,
-`evict_idle_after`) in budget mode, watermark eviction in disk mode (D25).
+(TooLarge → 503 / pkt ERR with a truthful resource/placement explanation). A cleanup pass each 10 minutes removes the
+packs of idle repositories, the oldest object access first: above `cache.max_bytes` in budget mode, above the
+watermark in disk mode (D25). The limit is soft, and refs and handles stay (D59).
 
 ### 2.4 Getting the most out of the WAL (the strategies)
 - **Refs-first everything.** Ref advertisement, peeled tags (`RefUpdate.new_peeled` recorded by the writer so
@@ -366,6 +367,7 @@ Unrelated constraints remain in force. The current design target and migration g
 - **D25** **Two cache modes.** `cache.mode = "budget" | "disk" | "auto"` (auto = disk when `maintenance.disk =
   "ssd"`); in **disk** mode `cache_budget_bytes()` is 0 = unlimited — every repo fully local, never the
   too-large/remote/link path, eviction only under disk pressure (`cache.disk_high_watermark`, idle-oldest first).
+  D59 says what an eviction removes and who runs it.
 - **D26** **Routing is by repo prefix, nothing else.** Everything whose path starts with `/<owner>/<repo>` (git
   smart HTTP, `.git` suffix, bundles, LFS, `/{o}/{r}/api*`, `/{o}/{r}/settings`, the SPA pages) is one routing
   unit; an edge maps `^/<o>/<r>[./?]` → a host. "Which machine serves a repo" is decidable from the first path
@@ -591,6 +593,35 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   dry-run judges after the baseline. The overlapping-bypass check stays per document (`docs/POLICY.md`).
   The filtered push (D50) and the content fetch (D52) are judged in the same way; follow (D33) and the
   import are not.
+
+- **D59 (2026-12-26): The cache cleanup removes packs, not repositories.** No code of the server called
+  `evict_idle`, so `cache.max_bytes` limited one repository and never the sum. A loop now runs one pass at the
+  start and one each 10 minutes, for every role. Above the target, a pass first deletes directories that no
+  request opened since the start, and then the packs and the commit-graph of idle repositories, the oldest
+  object access first. Refs, state and handle stay. The next object sync downloads the packs again; a refs sync
+  and the prefetch do not.
+  - **Soft limit.** The total is the sum of all repository directories, and of the removed directories that a pass
+    could not delete; each pass tries them again. A repository stays for at least `cache.evict_idle_after` after
+    the start of its last object sync, also above the limit; the pass then writes a warning. A reader that takes
+    longer needs a guard or a pin until its last read.
+    `cache.max_bytes = 0` in budget mode means "no limit", and no pass runs.
+  - **`evict_idle_after` protects web reads.** The web API reads without a pin, because web reads that overlap
+    would keep superseded packs without an end. A value of some seconds is thus not safe. A local tree listing
+    with a failed read gets `no-store` and no ETag.
+  - **Readiness.** `packs_evicted` is in the state file before the first delete, and `packs_ready()` is false
+    while it is set. An object sync reads it again under its read guard. A pass only tries its locks (D19).
+    A pack without its index is not installed, and an object sync downloads it again.
+  - **Waits.** The stop of the server waits for a running pass. An `open` waits for a running `delete` of the same
+    name.
+  - **A followed repository (D33) keeps its packs** while its rounds come more often than `evict_idle_after`,
+    because each round does an object sync for the next fetch.
+  - **Size.** A file counts with its length, not with its used blocks: a running download counts with its full
+    size, and a hard link counts in each directory. A pack that neither the manifest nor a pending removal names
+    can be a push before its publish. In an open repository it counts, no pass removes it, and
+    `walgit_cache_unnamed_pack_bytes` shows it. A directory that no request opened goes with all its files, because
+    no push of this process can use it.
+  - **One process for each `cache.dir`.** The locks are in memory, so a CLI command needs its own `cache.dir`
+    while the server runs.
 
 ## 5. Working rules
 

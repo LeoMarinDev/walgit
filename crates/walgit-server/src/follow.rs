@@ -413,7 +413,6 @@ pub(crate) async fn op(
         }
         publishable.push(u);
     }
-    drop(guard);
     if publishable.is_empty() {
         delta.discard_pack().await;
         metrics::counter!("walgit_follow_rounds_total", "repo" => id.to_string(), "outcome" => "refused").increment(1);
@@ -426,7 +425,9 @@ pub(crate) async fn op(
         updates: publishable,
         ..Default::default()
     };
+    // It reads the packs, so it comes before the release of the guard.
     local.fill_peeled(&mut txn);
+    drop(guard);
     let meta = HashMap::from([
         ("principal".to_string(), "upstream".to_string()),
         ("upstream".to_string(), upstream.clone()),

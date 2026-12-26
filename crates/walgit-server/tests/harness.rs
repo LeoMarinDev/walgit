@@ -378,3 +378,61 @@ pub fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
     );
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
+
+/// The write side of a FIFO, or None if no thread reads it.
+pub fn fifo_writer(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).custom_flags(libc::O_NONBLOCK);
+    match options.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Does `work` while the loaded indexes do not have the pack `hidden`. A lookup of its
+/// objects then reads the disk, and a pass of the cache cleanup runs in each such read.
+pub async fn evict_in_each_lookup<T>(
+    server: &Server,
+    handle: &walgit_wal::RepoHandle,
+    hidden: &str,
+    work: impl Future<Output = T>,
+) -> Result<T> {
+    let local = handle.local();
+    let checksum = gix_hash::ObjectId::from_hex(hidden.as_bytes())?;
+    let index = local.pack_path(&checksum).with_extension("idx");
+    let away = index.with_extension("away");
+    std::fs::rename(&index, &away)?;
+    local.refresh()?;
+    std::fs::rename(&away, &index)?;
+
+    // The lookup reads this file before it reads the names of the packs.
+    let info = local.path().join("objects/info");
+    std::fs::create_dir_all(&info)?;
+    let (fifo, away) = (info.join("alternates"), info.join("away"));
+    let made = Command::new("mkfifo").arg(&fifo).status()?;
+    ensure!(made.success(), "mkfifo {}", fifo.display());
+    let passes = async {
+        loop {
+            if let Some(writer) = fifo_writer(&fifo)? {
+                // The pass reads this file too, and it must not wait for itself.
+                std::fs::rename(&fifo, &away)?;
+                server.registry.evict_idle().await?;
+                std::fs::rename(&away, &fifo)?;
+                drop(writer);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    let result = tokio::select! {
+        result = work => Ok(result),
+        end = passes => end,
+    };
+    // A reader that waits for a writer would stop the end of the test.
+    if fifo.exists() {
+        std::fs::rename(&fifo, &away)?;
+    }
+    drop(fifo_writer(&away)?);
+    result
+}

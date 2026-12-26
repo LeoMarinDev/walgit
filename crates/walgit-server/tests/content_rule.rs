@@ -723,6 +723,72 @@ async fn the_tree_api_gives_no_readme_for_an_absent_blob() {
     }
 }
 
+async fn tree_answer(server: &Server, path: &str) -> (reqwest::header::HeaderMap, Value) {
+    let url = format!("{}/o/r/api/tree/{path}", server.base_url);
+    let answer = step("read tree", reqwest::get(url)).await.unwrap();
+    assert_eq!(answer.status(), 200, "{path}");
+    let headers = answer.headers().clone();
+    let text = step("read answer", answer.text()).await.unwrap();
+    (headers, serde_json::from_str(&text).unwrap())
+}
+
+/// A later request gives the same listing for each of these directories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_final_tree_without_a_readme_is_immutable() {
+    let mut src = source();
+    let files = [
+        ("none/a.txt", b"a\n".to_vec()),
+        ("bytes/README.md", vec![0xff, 0xfe]),
+        ("big/README.md", vec![b'a'; 2 * 1024 * 1024 + 1]),
+        ("gone/README.md", b"gone\n".to_vec()),
+    ];
+    for (name, content) in files {
+        let path = src.dir.path().join(name);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    src.c3 = commit_on(&src, &src.c3, "last.txt", "last");
+    let absent = blob(&src, &src.c3, "gone/README.md");
+
+    let server = start().await;
+    let handle = store_with(&server, &src, "r", &[&absent]).await;
+    let paths = ["*", "!gone/README.md"];
+    permit(&handle, MAIN, &src.c3, &[&absent], &paths).await;
+    assert!(!handle.local().has_object(&oid(&absent)));
+    for (dir, size) in [("none", 2), ("bytes", 2), ("big", 2_097_153), ("gone", -1)] {
+        let (headers, listing) = tree_answer(&server, &format!("{}/{dir}", src.c3)).await;
+        assert_eq!(listing["entries"][0]["size"], size, "{dir}");
+        assert!(listing.get("readme").is_none(), "{dir}");
+        let control = headers["cache-control"].to_str().unwrap();
+        assert!(control.contains("immutable"), "{dir}: {control}");
+    }
+}
+
+/// Without the record, the server does not know if the blob is only absent now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_is_not_kept_if_the_record_cannot_be_read() {
+    let mut src = source();
+    std::fs::create_dir(src.dir.path().join("gone")).unwrap();
+    src.c3 = commit_on(&src, &src.c3, "gone/README.md", "gone");
+    let absent = blob(&src, &src.c3, "gone/README.md");
+    let server = start().await;
+    let handle = store_with(&server, &src, "r", &[&absent]).await;
+    let paths = ["*", "!gone/README.md"];
+    permit(&handle, MAIN, &src.c3, &[&absent], &paths).await;
+
+    // The first host knows the record from its own publish.
+    let cold = step("sibling", server.start_sibling_with(|_| {})).await;
+    let cold = cold.unwrap();
+    drop(open(&cold, "r").await);
+    damage(&handle, "deleted").await;
+    for rev in [src.c3.as_str(), "main"] {
+        let (headers, listing) = tree_answer(&cold, &format!("{rev}/gone")).await;
+        assert_eq!(listing["entries"][0]["size"], -1, "{rev}");
+        assert_eq!(headers["cache-control"], "no-store", "{rev}");
+        assert!(!headers.contains_key("etag"), "{rev}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn object_info_gives_no_size_for_an_absent_blob() {
     let mut src = source();
@@ -4081,6 +4147,49 @@ async fn send_push(base: &str, name: &str, body: Vec<u8>) -> String {
     push_report(push_request(base, name, body)).await
 }
 
+/// Without its guard, a push does not keep the packs, so it reads the target of a tag
+/// before the release. Other servers show the target only from the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_during_a_push_does_not_hide_the_target_of_a_tag() {
+    for guarded in [false, true] {
+        let src = source();
+        let (server, handle) = empty_front(|c| {
+            c.cache.disk_high_watermark = f64::MIN_POSITIVE;
+            c.cache.evict_idle_after = Duration::ZERO;
+            // Its pin also keeps the packs.
+            c.git.commit_graph = false;
+            // The walk of the check loads the index with the target.
+            c.wal.check_connectivity = false;
+        })
+        .await;
+        let work = src.dir.path();
+        git(work, &["tag", "-a", "-m", "v1", "v1", &src.c3], "");
+        let tag = git(work, &["rev-parse", "refs/tags/v1"], "");
+        let url = server.repo_url("o", "r");
+        for spec in [&format!("{}:{MAIN}", src.c3), "v1:refs/tags/old"] {
+            git(work, &["push", "-q", &url, spec], "");
+        }
+        if guarded {
+            permit(&handle, "refs/heads/next", &src.c3, &[], &[]).await;
+        }
+        drop(step("sync", handle.sync()).await.unwrap());
+        let manifest = handle.manifest();
+        assert_eq!(manifest.packs.len(), 2);
+        assert_eq!(manifest.absent_blobs.is_some(), guarded);
+
+        let body = push_body(&[("refs/tags/new", "", &tag)], &pack_for(&src, &[], ""));
+        let push = send_push(&server.base_url, "r", body);
+        let commits = &manifest.packs[0].checksum;
+        let push = harness::evict_in_each_lookup(&server, &handle, commits, push);
+        let report = step("push", push).await.unwrap();
+        assert!(report.contains("ok refs/tags/new"), "{report}");
+        let log = step("read log", handle.read_log(1, None)).await.unwrap();
+        let updates = &log.last().unwrap().txn.as_ref().unwrap().updates;
+        assert_eq!(updates[0].name, "refs/tags/new");
+        assert_eq!(updates[0].new_peeled, src.c3, "guarded: {guarded}");
+    }
+}
+
 /// The keys in the store with this extension.
 async fn stored_keys(handle: &RepoHandle, extension: &str) -> Vec<String> {
     let metas: Vec<_> = handle.store().list("", None).collect().await;
@@ -6599,4 +6708,44 @@ async fn a_pass_sweeps_an_idle_cache() {
     let pass = walgit_server::maintain::run_pass(&server.state);
     step("pass", pass).await.unwrap();
     assert_eq!(attempt_count(&attempts), 0);
+}
+
+/// A unit writes a log line between its sync and the copy of its inputs, if it
+/// removes an old attempt. Only the pin of the unit keeps the packs at that time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cache_cleanup_keeps_the_packs_of_a_unit() {
+    let src = source();
+    let started = Server::start_with_tweak(|c| {
+        c.cache.mode = walgit_config::CacheMode::Disk;
+        c.cache.disk_high_watermark = f64::MIN_POSITIVE;
+        c.cache.evict_idle_after = Duration::ZERO;
+        c.packs.frozen_coverage_target = 0.0;
+    });
+    let server = step("start", started).await.unwrap();
+    let handle = store_with(&server, &src, "unit", &[]).await;
+    point(&handle, MAIN, &src.c3).await;
+    let before = objects(&handle);
+    let attempts = server.state.cfg.cache.dir.join("_pack-lifecycle/attempts");
+    std::fs::create_dir_all(attempts.join("maintenance-input-old")).unwrap();
+
+    let registry = &server.state.registry;
+    let evicted = Mutex::new(Vec::new());
+    let log = |line: String| {
+        if line.contains("abandoned scratch") {
+            let runtime = tokio::runtime::Handle::current();
+            let pass = || runtime.block_on(registry.evict_idle());
+            let report = tokio::task::block_in_place(pass).unwrap();
+            evicted.lock().unwrap().push(report.evicted);
+        }
+    };
+    let outcome = step("compact", Box::pin(compact_repo(&handle, FULL, &log))).await;
+    let published = matches!(outcome, Ok(CompactOutcome::Published { .. }));
+    assert!(published, "{outcome:?}");
+    assert_eq!(evicted.into_inner().unwrap(), [0]);
+    drop(step("sync", handle.sync()).await.unwrap());
+    assert_eq!(objects(&handle), before);
+
+    // Only the pin kept them.
+    let report = step("pass", registry.evict_idle()).await.unwrap();
+    assert_eq!(report.evicted, 1, "{report:?}");
 }

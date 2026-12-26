@@ -28,7 +28,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1533,32 +1533,1113 @@ async fn liveness_frozen_task_owner_does_not_wedge_readiness() -> Result<()> {
 
 /// A request `ReadGuard` is the pin that promises packs remain on disk. Even a
 /// leaked guard must make eviction skip the repo; after it drops, eviction may
-/// reclaim the cache.
+/// reclaim the packs. The directory stays, because it has the refs.
 #[tokio::test]
 async fn liveness_leaked_read_guard_pins_cache_until_drop() -> Result<()> {
     let mut c = Cluster::new(19, 1).await?;
+    let id = seed_blobby_repo(&c.instances[0], "pinned", 96, &mut Lcg(0x9177)).await?;
     let pinned = c.add_instance("pinned", &|cfg| {
         cfg.cache.max_bytes = walgit_config::ByteSize::b(0);
         cfg.cache.evict_idle_after = Duration::ZERO;
     });
-    let h = c.instances[pinned].open(&c.id).await?;
+    let pinned = &c.instances[pinned];
+    let h = pinned.open(&id).await?;
     let guard = h.sync_full().await?;
     let path = h.local().path().to_path_buf();
 
-    let report = c.instances[pinned].registry.evict_idle().await?;
+    let report = pinned.registry.evict_idle().await?;
     ensure!(
         report.evicted == 0,
         "evicted a repo under an active ReadGuard"
     );
-    ensure!(path.exists(), "deleted a pinned repo directory");
+    ensure!(has_pack(pinned, &id), "deleted the packs of a pinned repo");
 
     drop(guard);
-    let report = c.instances[pinned].registry.evict_idle().await?;
+    let report = pinned.registry.evict_idle().await?;
     ensure!(
         report.evicted == 1,
         "repo was not evictable after guard drop"
     );
-    ensure!(!path.exists(), "evicted repo directory remains");
+    ensure!(!has_pack(pinned, &id), "evicted packs remain");
+    ensure!(path.exists(), "the directory with the refs is gone");
+    Ok(())
+}
+
+/// One repository with one pack of about `kb` KiB, pushed through `writer`.
+async fn seed_blobby_repo(
+    writer: &Instance,
+    name: &str,
+    kb: usize,
+    rng: &mut Lcg,
+) -> Result<RepoId> {
+    let id = RepoId::new("sim", name)?;
+    writer.registry.create(&id, ObjectFormat::Sha1).await?;
+    let mut p = Pusher::new(0);
+    let new = push_blobby(&mut p, kb, rng);
+    let h = writer.registry.open(&id).await?;
+    let ingested = h
+        .local()
+        .ingest_pack(
+            std::io::Cursor::new(p.work.pack(&new, None)),
+            IngestOptions {
+                fsck: false,
+                max_bytes: None,
+                thin: false,
+            },
+        )
+        .await?
+        .unwrap();
+    let txn = RefTransaction {
+        updates: vec![RefUpdate {
+            name: "refs/heads/main".into(),
+            new_oid: new,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    h.publish_push(Some(ingested), txn, HashMap::new()).await?;
+    Ok(id)
+}
+
+fn pack_dir_of(inst: &Instance, id: &RepoId) -> PathBuf {
+    id.local_dir(&inst.cfg.cache.dir).join("objects/pack")
+}
+
+fn has_pack(inst: &Instance, id: &RepoId) -> bool {
+    std::fs::read_dir(pack_dir_of(inst, id)).is_ok_and(|rd| {
+        rd.flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "pack"))
+    })
+}
+
+/// Above the limit, a pass removes the packs of the repository whose objects
+/// nobody read for the longest time, and stops at the limit. The repository in
+/// use keeps its packs.
+#[tokio::test]
+async fn eviction_takes_the_oldest_idle_packs_and_stops_at_the_limit() -> Result<()> {
+    let mut rng = Lcg(0xE71C);
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let mut ids = Vec::new();
+    for name in ["evict-a", "evict-b", "evict-c"] {
+        ids.push(seed_blobby_repo(&writer, name, 96, &mut rng).await?);
+    }
+    // Measure on a first instance, so that the limit needs no size estimate.
+    let probe = Instance::new(&truth, "probe", 2, &|_| {});
+    for id in &ids {
+        drop(probe.open(id).await?.sync_full().await?);
+    }
+    let total: u64 = ids
+        .iter()
+        .map(|id| dir_size_of(&id.local_dir(&probe.cfg.cache.dir)))
+        .sum();
+    let pack_set = dir_size_of(&pack_dir_of(&probe, &ids[0]));
+
+    let front = Instance::new(&truth, "front", 3, &|cfg| {
+        cfg.cache.max_bytes = walgit_config::ByteSize::b(total - pack_set / 2);
+        cfg.cache.evict_idle_after = Duration::from_secs(2);
+        cfg.wal.prefetch_packs = false;
+    });
+    for id in &ids[..2] {
+        drop(front.open(id).await?.sync_full().await?);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    // Not idle, so the two idle ones alone are below the limit. The guard keeps
+    // it in use on a slow machine too.
+    let newest = front.open(&ids[2]).await?;
+    let in_use = newest.sync_full().await?;
+
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1, "one repository is enough: {report:?}");
+    ensure!(!has_pack(&front, &ids[0]), "the oldest one kept its packs");
+    ensure!(has_pack(&front, &ids[1]), "the pass went below the limit");
+    ensure!(has_pack(&front, &ids[2]), "the one in use lost its packs");
+    let sizes = ids
+        .iter()
+        .map(|id| dir_size_of(&id.local_dir(&front.cfg.cache.dir)));
+    let measured: u64 = sizes.sum();
+    ensure!(
+        report.remaining_bytes == measured,
+        "{report:?}, but the directories have {measured} bytes"
+    );
+    drop(in_use);
+    Ok(())
+}
+
+/// The maintenance pass reads the refs of each repository each minute. A refs
+/// read is not a use of the packs, so it does not keep them on the disk.
+#[tokio::test]
+async fn refs_reads_do_not_keep_packs_from_eviction() -> Result<()> {
+    let mut rng = Lcg(0x2EF5);
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let id = seed_blobby_repo(&writer, "refs-only", 96, &mut rng).await?;
+    let front = Instance::new(&truth, "front", 2, &|cfg| {
+        cfg.cache.max_bytes = walgit_config::ByteSize::b(0);
+        cfg.cache.evict_idle_after = Duration::from_millis(500);
+        cfg.wal.prefetch_packs = false;
+    });
+    let h = front.open(&id).await?;
+    drop(h.sync_full().await?);
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(h.sync_refs().await?);
+    }
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1, "refs reads kept the packs: {report:?}");
+    ensure!(!has_pack(&front, &id), "the packs are still on the disk");
+    Ok(())
+}
+
+/// After a restart nobody knows when a repository was last read. Its files can
+/// be old while it is in daily use, so the first idle period starts at the
+/// start of the process.
+#[tokio::test]
+async fn a_restart_gives_each_repository_one_idle_period() -> Result<()> {
+    let mut rng = Lcg(0x9E57);
+    let mut c = Cluster::new(29, 1).await?;
+    let writer = Instance::new(&c.truth, "writer", 1, &|_| {});
+    let id = seed_blobby_repo(&writer, "restarted", 96, &mut rng).await?;
+    let tweak = |cfg: &mut walgit_config::Config| {
+        cfg.cache.max_bytes = walgit_config::ByteSize::b(0);
+        cfg.cache.evict_idle_after = Duration::from_secs(2);
+        cfg.wal.prefetch_packs = false;
+    };
+    let i = c.add_instance("front", &tweak);
+    drop(c.instances[i].open(&id).await?.sync_full().await?);
+    c.restart_keep_disk(i, &tweak);
+    let front = &c.instances[i];
+    let dir = id.local_dir(&front.cfg.cache.dir);
+    let old = std::time::SystemTime::now() - Duration::from_hours(1);
+    for p in [dir.join("walgit-state.json"), dir.join("objects/pack"), dir] {
+        std::fs::File::open(&p)?.set_modified(old)?;
+    }
+
+    let report = front.registry.evict_idle().await?;
+    ensure!(
+        report.evicted == 0,
+        "evicted right after a start: {report:?}"
+    );
+    ensure!(has_pack(front, &id), "the packs went right after a start");
+    ensure!(
+        report.remaining_bytes >= dir_size_of(&pack_dir_of(front, &id)),
+        "a directory without a handle is not in the sum: {report:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let report = front.registry.evict_idle().await?;
+    ensure!(
+        report.removed_directories == 1 && report.evicted == 0,
+        "still kept after one period: {report:?}"
+    );
+    ensure!(
+        !id.local_dir(&front.cfg.cache.dir).exists(),
+        "the directory is still there"
+    );
+    Ok(())
+}
+
+/// No room and no idle time: a pass takes each pack that no request uses.
+fn evict_all(cfg: &mut walgit_config::Config) {
+    cfg.cache.max_bytes = walgit_config::ByteSize::b(0);
+    cfg.cache.evict_idle_after = Duration::ZERO;
+    cfg.wal.prefetch_packs = false;
+}
+
+/// A wrong flag gives a sync that repeats without an end, so each step has a limit.
+async fn in_time<T>(step: &str, work: impl Future<Output = Result<T, WalError>>) -> Result<T> {
+    let done = tokio::time::timeout(Duration::from_secs(20), work).await;
+    Ok(done.with_context(|| format!("{step} does not end"))??)
+}
+
+/// A repository with one pack for each push, and its pusher.
+async fn seed_pushes(writer: &Instance, name: &str, pushes: usize) -> Result<(RepoId, Pusher)> {
+    let id = RepoId::new("sim", name)?;
+    writer.registry.create(&id, ObjectFormat::Sha1).await?;
+    let mut p = Pusher::new(0);
+    for _ in 0..pushes {
+        push_file(&mut p, writer, &id, false).await?;
+    }
+    Ok((id, p))
+}
+
+fn state_file(inst: &Instance, id: &RepoId) -> PathBuf {
+    id.local_dir(&inst.cfg.cache.dir).join("walgit-state.json")
+}
+
+fn state_json(inst: &Instance, id: &RepoId) -> Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&std::fs::read(state_file(
+        inst, id,
+    ))?)?)
+}
+
+/// Clone the local copy, and let Git examine each object of the clone.
+fn check_clone(inst: &Instance, id: &RepoId, tip: &str) -> Result<()> {
+    let target = tempfile::tempdir()?;
+    let source = id.local_dir(&inst.cfg.cache.dir);
+    let source = source.to_str().context("the path is not UTF-8")?;
+    let args = ["clone", "-q", "--mirror", "--no-local", source, "copy.git"];
+    git_line(target.path(), &args);
+    let copy = target.path().join("copy.git");
+    git_line(&copy, &["fsck", "--full"]);
+    let found = git_line(&copy, &["rev-parse", "refs/heads/p0"]);
+    ensure!(found == tip, "the clone has {found}, not {tip}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_evicted_repository_takes_a_push_and_gives_a_complete_clone() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, mut p) = seed_pushes(&writer, "push-after", 2).await?;
+    let front = Instance::new(&truth, "front", 2, &evict_all);
+    let h = front.open(&id).await?;
+    drop(h.sync_full().await?);
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1 && !has_pack(&front, &id), "{report:?}");
+    let state = state_json(&front, &id)?;
+    ensure!(
+        state["packs_revision"] == 0 && state["packs_evicted"] == true,
+        "{state}"
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        push_file(&mut p, &front, &id, false),
+    )
+    .await
+    .context("the push does not end")??;
+    let guard = in_time("the sync", h.sync_full()).await?;
+    check_clone(&front, &id, &p.tip)?;
+    drop(guard);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refs_read_does_not_download_evicted_packs() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, p) = seed_pushes(&writer, "prefetch", 1).await?;
+    let front = Instance::new(&truth, "front", 2, &|cfg| {
+        evict_all(cfg);
+        cfg.wal.prefetch_packs = true;
+    });
+    let h = front.open(&id).await?;
+    drop(h.sync_full().await?);
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1, "{report:?}");
+
+    drop(in_time("the refs sync", h.sync_refs()).await?);
+    // A prefetch would run in the background.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure!(!has_pack(&front, &id), "a refs read started a download");
+
+    let guard = in_time("the object sync", h.sync()).await?;
+    ensure!(h.packs_ready(), "the repository is not ready");
+    let state = state_json(&front, &id)?;
+    ensure!(state["packs_evicted"] == false, "{state}");
+    check_clone(&front, &id, &p.tip)?;
+    drop(guard);
+    Ok(())
+}
+
+/// Name and size of each file of a pack.
+fn pack_files(inst: &Instance, id: &RepoId) -> Result<BTreeMap<String, u64>> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(pack_dir_of(inst, id))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("pack-") {
+            files.insert(name, entry.metadata()?.len());
+        }
+    }
+    Ok(files)
+}
+
+/// A pack without a name in the manifest can belong to a push that did not end.
+#[tokio::test]
+async fn a_pass_counts_and_keeps_a_pack_that_no_manifest_names() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, _) = seed_pushes(&writer, "unnamed", 1).await?;
+    let front = Instance::new(&truth, "front", 2, &evict_all);
+    let h = front.open(&id).await?;
+    drop(h.sync_full().await?);
+    let named = pack_files(&front, &id)?;
+    let other = Pusher::new(1);
+    let tip = other.work.commit(1, "other");
+    let options = IngestOptions {
+        fsck: false,
+        max_bytes: None,
+        thin: false,
+    };
+    let pack = std::io::Cursor::new(other.work.pack(&tip, None));
+    let ingested = h.local().ingest_pack(pack, options).await?;
+    ensure!(ingested.is_some(), "no pack came in");
+    let mut unnamed = pack_files(&front, &id)?;
+    unnamed.retain(|name, _| !named.contains_key(name));
+    ensure!(!unnamed.is_empty(), "the new pack is not in the directory");
+
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1, "{report:?}");
+    let left = pack_files(&front, &id)?;
+    ensure!(left == unnamed, "{left:?} is left, not {unnamed:?}");
+    let bytes: u64 = unnamed.values().sum();
+    ensure!(
+        report.unnamed_pack_bytes == bytes,
+        "{report:?}, not {bytes}"
+    );
+    Ok(())
+}
+
+/// A repository without packs has nothing to download, so a flag would never clear.
+#[tokio::test]
+async fn a_repository_without_packs_takes_a_push_after_a_pass_and_a_restart() -> Result<()> {
+    for old_flag in [false, true] {
+        let mut c = Cluster::new(31, 1).await?;
+        let front = c.add_instance("front", &evict_all);
+        let id = RepoId::new("sim", format!("empty-{old_flag}"))?;
+        let writer = &c.instances[0].registry;
+        writer.create(&id, ObjectFormat::Sha1).await?;
+        let h = c.instances[front].open(&id).await?;
+        drop(in_time("the first sync", h.sync()).await?);
+        let report = c.instances[front].registry.evict_idle().await?;
+        ensure!(report.evicted == 0, "{report:?}");
+        let mut state = state_json(&c.instances[front], &id)?;
+        ensure!(state["packs_evicted"] == false, "{state}");
+        if old_flag {
+            state["packs_evicted"] = true.into();
+            std::fs::write(state_file(&c.instances[front], &id), state.to_string())?;
+        }
+        drop(h);
+        c.restart_keep_disk(front, &evict_all);
+
+        let front = &c.instances[front];
+        let h = in_time("the open", front.registry.open(&id)).await?;
+        ensure!(h.packs_ready(), "not ready after the open ({old_flag})");
+        let mut p = Pusher::new(0);
+        let push = push_file(&mut p, front, &id, false);
+        tokio::time::timeout(Duration::from_secs(20), push)
+            .await
+            .context("the push does not end")??;
+        let guard = in_time("the sync", h.sync_full()).await?;
+        check_clone(front, &id, &p.tip)?;
+        drop(guard);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pass_clears_old_downloads_and_a_second_pass_changes_nothing() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, _) = seed_pushes(&writer, "twice", 1).await?;
+    let front = Instance::new(&truth, "front", 2, &evict_all);
+    drop(front.open(&id).await?.sync_full().await?);
+    let scratch = id.local_dir(&front.cfg.cache.dir).join(".walgit-tmp");
+    std::fs::create_dir_all(&scratch)?;
+    let old = scratch.join("old-download");
+    std::fs::write(&old, "partial")?;
+
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1, "{report:?}");
+    ensure!(!old.exists(), "the old download is still there");
+    // Each save makes a new file.
+    let saved = std::fs::metadata(state_file(&front, &id))?.ino();
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 0, "{report:?}");
+    let now = std::fs::metadata(state_file(&front, &id))?.ino();
+    ensure!(now == saved, "the second pass wrote the state again");
+    Ok(())
+}
+
+/// A CLI import into the same cache has no handle in this process.
+#[tokio::test]
+async fn a_pass_keeps_a_new_directory_without_a_handle() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let front = Instance::new(&truth, "front", 1, &|cfg| {
+        evict_all(cfg);
+        cfg.cache.evict_idle_after = Duration::from_secs(1);
+    });
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let id = RepoId::new("sim", "imported")?;
+    let dir = id.local_dir(&front.cfg.cache.dir);
+    std::fs::create_dir_all(pack_dir_of(&front, &id))?;
+    std::fs::write(state_file(&front, &id), "{}")?;
+    let report = front.registry.evict_idle().await?;
+    ensure!(
+        report.removed_directories == 0 && dir.exists(),
+        "{report:?}"
+    );
+
+    // One new time is sufficient.
+    let old = std::time::SystemTime::now() - Duration::from_hours(1);
+    let paths = [state_file(&front, &id), pack_dir_of(&front, &id)];
+    for (old_path, new_path) in [(&paths[0], &paths[1]), (&paths[1], &paths[0])] {
+        std::fs::File::open(old_path)?.set_modified(old)?;
+        std::fs::File::open(new_path)?.set_modified(std::time::SystemTime::now())?;
+        let report = front.registry.evict_idle().await?;
+        ensure!(
+            report.removed_directories == 0 && dir.exists(),
+            "only {} is new: {report:?}",
+            new_path.display()
+        );
+    }
+
+    // Only its times kept it.
+    for path in &paths {
+        std::fs::File::open(path)?.set_modified(old)?;
+    }
+    let report = front.registry.evict_idle().await?;
+    ensure!(
+        report.removed_directories == 1 && !dir.exists(),
+        "{report:?}"
+    );
+    Ok(())
+}
+
+/// The oldest directory without a handle goes first, and only until the limit.
+#[tokio::test]
+async fn a_pass_takes_the_oldest_unopened_directories_and_stops_at_the_limit() -> Result<()> {
+    const BYTES: usize = 10_000;
+    let truth: DynStore = MemoryStore::shared();
+    let front = Instance::new(&truth, "front", 1, &|cfg| {
+        evict_all(cfg);
+        // Room for two of the three directories.
+        cfg.cache.max_bytes = walgit_config::ByteSize::b(BYTES as u64 * 5 / 2);
+    });
+    let mut dirs = Vec::new();
+    // The sequence of the names is not the sequence of the times.
+    for (name, hours) in [("b", 2), ("c", 3), ("a", 1)] {
+        let id = RepoId::new("sim", name)?;
+        let packs = pack_dir_of(&front, &id);
+        std::fs::create_dir_all(&packs)?;
+        std::fs::write(packs.join("pack-1.pack"), vec![0; BYTES])?;
+        std::fs::write(state_file(&front, &id), "{}")?;
+        let old = std::time::SystemTime::now() - Duration::from_hours(hours);
+        for path in [state_file(&front, &id), packs] {
+            std::fs::File::open(path)?.set_modified(old)?;
+        }
+        dirs.push((hours, id.local_dir(&front.cfg.cache.dir)));
+    }
+    let report = front.registry.evict_idle().await?;
+    let left: Vec<u64> = dirs
+        .iter()
+        .filter(|(_, dir)| dir.exists())
+        .map(|(hours, _)| *hours)
+        .collect();
+    ensure!(left == [2, 1], "the ages {left:?} are left: {report:?}");
+    ensure!(report.removed_directories == 1, "{report:?}");
+    let evicted = walgit_wal::evicted_dir(&front.cfg.cache.dir);
+    let staged = std::fs::read_dir(evicted)?.count();
+    ensure!(staged == 0, "the removed directory is still on the disk");
+    Ok(())
+}
+
+/// The refs phase of a sync changes the state, so a pass must not run beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_does_not_touch_a_repository_during_a_refs_sync() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, _) = seed_pushes(&writer, "refs-phase", 1).await?;
+    let front = Instance::new(&truth, "front", 2, &evict_all);
+    let h = front.open(&id).await?;
+    drop(h.sync_full().await?);
+    let gate = front.link.gate_next("get", walgit_proto::keys::MANIFEST);
+    let reader = h.clone();
+    let request = tokio::spawn(async move { reader.sync_refs().await.map(drop) });
+    tokio::time::timeout(Duration::from_secs(20), gate.entered())
+        .await
+        .context("the sync does not read the manifest")?;
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 0 && has_pack(&front, &id), "{report:?}");
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(20), request)
+        .await
+        .context("the sync does not end")???;
+    // Only the sync kept the packs.
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1 && !has_pack(&front, &id), "{report:?}");
+    Ok(())
+}
+
+/// After a refs sync, the replaced packs of a compaction are not in the manifest,
+/// and they wait for the next pack phase.
+#[tokio::test]
+async fn a_pass_removes_the_packs_that_a_compaction_replaced() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, _) = seed_pushes(&writer, "replaced", 2).await?;
+    let front = Instance::new(&truth, "front", 2, &evict_all);
+    let h = front.open(&id).await?;
+    drop(h.sync_full().await?);
+
+    let w = writer.open(&id).await?;
+    drop(w.sync_full().await?);
+    let options = walgit_git::RepackOptions {
+        mode: walgit_git::RepackMode::Full,
+        write_bitmap: false,
+        write_midx: false,
+        keep: vec![],
+    };
+    let repack = w.local().repack(options).await?;
+    let base = repack.new_packs.first().context("no base")?.clone();
+    w.publish_compact(base, repack.removed, 2).await?;
+    drop(h.sync_refs().await?);
+    let state = state_json(&front, &id)?;
+    let pending = state["pending_pack_removals"].as_array().map(Vec::len);
+    ensure!(pending == Some(2), "setup: {state}");
+
+    let report = front.registry.evict_idle().await?;
+    let left = pack_files(&front, &id)?;
+    ensure!(
+        left.is_empty() && report.unnamed_pack_bytes == 0,
+        "{left:?} is left: {report:?}"
+    );
+    Ok(())
+}
+
+/// A stopped download of a repository that has no installed pack.
+#[tokio::test]
+async fn a_pass_clears_old_downloads_of_a_repository_without_packs() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let front = Instance::new(&truth, "front", 1, &evict_all);
+    let id = RepoId::new("sim", "only-downloads")?;
+    front.registry.create(&id, ObjectFormat::Sha1).await?;
+    let scratch = id.local_dir(&front.cfg.cache.dir).join(".walgit-tmp");
+    std::fs::create_dir_all(&scratch)?;
+    let old = scratch.join("old-download");
+    std::fs::write(&old, "partial")?;
+    let report = front.registry.evict_idle().await?;
+    ensure!(!old.exists(), "the old download is still there: {report:?}");
+    ensure!(report.evicted == 0, "{report:?}");
+    Ok(())
+}
+
+/// The process stopped after it saved the flag and removed one of two packs.
+#[tokio::test]
+async fn an_eviction_that_stopped_halfway_is_repaired_or_completed() -> Result<()> {
+    let mut c = Cluster::new(37, 1).await?;
+    let front = c.add_instance("front", &evict_all);
+    for read_first in [true, false] {
+        let name = format!("halfway-{read_first}");
+        let (id, p) = seed_pushes(&c.instances[0], &name, 2).await?;
+        drop(c.instances[front].open(&id).await?.sync_full().await?);
+        let mut state = state_json(&c.instances[front], &id)?;
+        state["packs_evicted"] = true.into();
+        state["packs_revision"] = 0.into();
+        std::fs::write(state_file(&c.instances[front], &id), state.to_string())?;
+        let files = pack_files(&c.instances[front], &id)?;
+        let first = files.keys().next().context("no pack")?;
+        let (first, _) = first.split_once('.').context("no extension")?;
+        let gone = files.keys().filter(|name| name.starts_with(first));
+        for name in gone {
+            std::fs::remove_file(pack_dir_of(&c.instances[front], &id).join(name))?;
+        }
+        ensure!(has_pack(&c.instances[front], &id), "both packs are gone");
+        c.restart_keep_disk(front, &evict_all);
+
+        let front = &c.instances[front];
+        let h = front.open(&id).await?;
+        if read_first {
+            let guard = in_time("the sync", h.sync_full()).await?;
+            check_clone(front, &id, &p.tip)?;
+            drop(guard);
+        } else {
+            let report = front.registry.evict_idle().await?;
+            ensure!(report.evicted == 1 && !has_pack(front, &id), "{report:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Disk mode has no budget: only the use of the filesystem starts an eviction.
+#[tokio::test]
+async fn disk_mode_evicts_above_the_watermark_and_not_by_the_budget() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, _) = seed_pushes(&writer, "disk", 1).await?;
+    let front = Instance::new(&truth, "front", 2, &|cfg| {
+        evict_all(cfg);
+        disk_cache(cfg);
+        cfg.cache.max_bytes = walgit_config::ByteSize::b(1 << 40);
+        cfg.cache.disk_high_watermark = 1e-9;
+    });
+    drop(front.open(&id).await?.sync_full().await?);
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1 && !has_pack(&front, &id), "{report:?}");
+    Ok(())
+}
+
+/// The bulk task owns the lock of the packs, so a pass skips the repository while
+/// a download runs, also after the request that started it is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_does_not_touch_a_repository_during_a_download() -> Result<()> {
+    for request_stops in [false, true] {
+        let truth: DynStore = MemoryStore::shared();
+        let writer = Instance::new(&truth, "writer", 1, &|_| {});
+        let (id, p) = seed_pushes(&writer, "download", 2).await?;
+        let front = Instance::new(&truth, "front", 2, &evict_all);
+        let h = front.open(&id).await?;
+        let held = h.manifest().packs[1].checksum.clone();
+        let gate = front
+            .link
+            .gate_next("get", &walgit_proto::keys::pack_key(&held));
+        let reader = h.clone();
+        let request = tokio::spawn(async move { reader.sync_full().await.map(drop) });
+        tokio::time::timeout(Duration::from_secs(20), async {
+            gate.entered().await;
+            while !has_pack(&front, &id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("the first pack does not come")?;
+        if request_stops {
+            request.abort();
+            let stopped = request.await;
+            ensure!(stopped.is_err_and(|e| e.is_cancelled()), "it did not stop");
+            let report = front.registry.evict_idle().await?;
+            ensure!(report.evicted == 0 && has_pack(&front, &id), "{report:?}");
+            gate.release();
+        } else {
+            let report = front.registry.evict_idle().await?;
+            ensure!(report.evicted == 0 && has_pack(&front, &id), "{report:?}");
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(20), request)
+                .await
+                .context("the request does not end")???;
+        }
+        let guard = in_time("the sync", h.sync_full()).await?;
+        check_clone(&front, &id, &p.tip)?;
+        drop(guard);
+    }
+    Ok(())
+}
+
+/// A download that continues after the end of the sync writes without the lock of
+/// the packs, so the sync ends after its last download, also if one failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_download_ends_after_the_other_downloads() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, p) = seed_pushes(&writer, "failed-download", 2).await?;
+    let front = Instance::new(&truth, "front", 2, &evict_all);
+    let h = front.open(&id).await?;
+    let manifest = h.manifest();
+    let keys = manifest.packs.iter();
+    let keys: Vec<String> = keys
+        .map(|pack| walgit_proto::keys::pack_key(&pack.checksum))
+        .collect();
+    ensure!(keys.len() == 2, "setup: {keys:?}");
+    front.link.set(FaultPlan {
+        deny_keys: vec![keys[0].clone()],
+        ..Default::default()
+    });
+    let gate = front.link.gate_next("get", &keys[1]);
+    let reader = h.clone();
+    let request = tokio::spawn(async move { reader.sync_full().await.map(drop) });
+    tokio::time::timeout(Duration::from_secs(20), gate.entered())
+        .await
+        .context("the second download does not start")?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure!(!request.is_finished(), "the sync left a download behind");
+    gate.release();
+    let end = tokio::time::timeout(Duration::from_secs(20), request)
+        .await
+        .context("the sync does not end")??;
+    ensure!(end.is_err(), "the failed download gave no error");
+
+    front.link.heal();
+    let guard = in_time("the next sync", h.sync_full()).await?;
+    check_clone(&front, &id, &p.tip)?;
+    drop(guard);
+    Ok(())
+}
+
+/// A stopped removal can leave a pack without its index, and Git does not read it.
+#[tokio::test]
+async fn a_sync_downloads_a_pack_without_its_index_again() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, p) = seed_pushes(&writer, "no-index", 2).await?;
+    let front = Instance::new(&truth, "front", 2, &evict_all);
+    let h = front.open(&id).await?;
+    drop(h.sync_full().await?);
+    let checksum = h.manifest().packs[0].checksum.clone();
+    let pack = h
+        .local()
+        .pack_path(&gix_hash::ObjectId::from_hex(checksum.as_bytes())?);
+    let bytes = std::fs::read(&pack)?;
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1 && !pack.exists(), "{report:?}");
+    std::fs::write(&pack, bytes)?;
+
+    let guard = in_time("the sync", h.sync_full()).await?;
+    ensure!(
+        pack.with_extension("idx").is_file(),
+        "the pack has no index"
+    );
+    check_clone(&front, &id, &p.tip)?;
+    drop(guard);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_waits_until_the_delete_of_the_same_name_ends() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let front = Instance::new(&truth, "front", 1, &|_| {});
+    let (id, _) = seed_pushes(&front, "again", 1).await?;
+    let pack = front.open(&id).await?.manifest().packs[0].checksum.clone();
+    // The manifest is gone at this point, so only the gate stops a `create`.
+    let gate = front
+        .link
+        .gate_next("delete", &walgit_proto::keys::pack_key(&pack));
+    let (registry, name) = (front.registry.clone(), id.clone());
+    let delete = tokio::spawn(async move { registry.delete(&name).await });
+    tokio::time::timeout(Duration::from_secs(20), gate.entered())
+        .await
+        .context("the delete does not start")?;
+    let (registry, name) = (front.registry.clone(), id.clone());
+    let create =
+        tokio::spawn(async move { registry.create(&name, ObjectFormat::Sha1).await.map(drop) });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure!(!create.is_finished(), "the create did not wait");
+    gate.release();
+    let both = async { tokio::try_join!(delete, create) };
+    let (deleted, created) = tokio::time::timeout(Duration::from_secs(20), both)
+        .await
+        .context("the delete or the create does not end")??;
+    deleted?;
+    created?;
+    ensure!(
+        state_file(&front, &id).exists(),
+        "the delete took the directory of the new repository"
+    );
+    Ok(())
+}
+
+/// The warnings of this test program. A pass runs on another thread, so the
+/// subscriber is for the full program; a test looks for its own repository.
+#[derive(Clone, Default)]
+struct Warnings(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Warnings {
+    fn get() -> &'static Self {
+        static WARNINGS: std::sync::OnceLock<Warnings> = std::sync::OnceLock::new();
+        WARNINGS.get_or_init(|| {
+            let warnings = Warnings::default();
+            let writer = warnings.clone();
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .init();
+            warnings
+        })
+    }
+
+    fn has(&self, id: &RepoId, message: &str) -> bool {
+        let id = id.to_string();
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .any(|line| line.contains(&id) && line.contains(message))
+    }
+}
+
+impl Write for Warnings {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Without the saved flag, a restart would trust a pack set that is not there.
+#[tokio::test]
+async fn a_pass_removes_no_pack_if_it_cannot_save_the_state() -> Result<()> {
+    let warnings = Warnings::get();
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, _) = seed_pushes(&writer, "unsaved", 1).await?;
+    let front = Instance::new(&truth, "front", 2, &evict_all);
+    let h = front.open(&id).await?;
+    drop(h.sync_full().await?);
+    let before = pack_files(&front, &id)?;
+    let blocker = state_file(&front, &id).with_extension("json.tmp");
+    std::fs::create_dir(&blocker)?;
+    // Its last read is newer, so it comes after the one with the error.
+    let (next, _) = seed_pushes(&writer, "after-unsaved", 1).await?;
+    drop(front.open(&next).await?.sync_full().await?);
+
+    let report = front.registry.evict_idle().await?;
+    ensure!(
+        report.evicted == 1 && !has_pack(&front, &next),
+        "the error stopped the pass: {report:?}"
+    );
+    ensure!(pack_files(&front, &id)? == before, "a pack file is gone");
+    ensure!(h.packs_ready(), "the flag is set in memory");
+    ensure!(
+        warnings.has(&id, "cache cleanup did not remove the packs"),
+        "no warning about the state"
+    );
+
+    std::fs::remove_dir(&blocker)?;
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1 && !has_pack(&front, &id), "{report:?}");
+    Ok(())
+}
+
+/// A deleted file keeps its disk space while the process maps it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_pass_leaves_no_map_of_a_removed_pack() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, _) = seed_pushes(&writer, "mapped", 2).await?;
+    let front = Instance::new(&truth, "front", 2, &evict_all);
+    let h = front.open(&id).await?;
+    drop(h.sync_full().await?);
+    let dir = pack_dir_of(&front, &id).canonicalize()?;
+    let maps = |checksum: &str, ext: &str| -> Result<bool> {
+        let file = dir.join(format!("pack-{checksum}.{ext}"));
+        let file = file.to_str().context("the path is not UTF-8")?;
+        Ok(std::fs::read_to_string("/proc/self/maps")?.contains(file))
+    };
+    let packs = h.manifest().packs.clone();
+    for pack in &packs {
+        let checksum = gix_hash::ObjectId::from_hex(pack.checksum.as_bytes())?;
+        let objects = pack_objects(h.local().path(), &checksum);
+        let object = objects.iter().next().context("an empty pack")?;
+        let object = gix_hash::ObjectId::from_hex(object.as_bytes())?;
+        h.local().gix().find_object(object)?;
+        ensure!(
+            maps(&pack.checksum, "pack")? && maps(&pack.checksum, "idx")?,
+            "the read did not map the pack {}",
+            pack.checksum
+        );
+    }
+
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1 && !has_pack(&front, &id), "{report:?}");
+    for pack in &packs {
+        ensure!(
+            !maps(&pack.checksum, "pack")? && !maps(&pack.checksum, "idx")?,
+            "the process still maps the pack {}",
+            pack.checksum
+        );
+    }
+    Ok(())
+}
+
+/// A writer whose repository has a base with a commit-graph, its history pack
+/// and one pushed pack. A rebuild gives classified packs, which use the
+/// segmented MIDX, so this base comes from a plain repack. Returns the writer
+/// and the base.
+async fn seed_history_host(seed: u64) -> Result<(Cluster, usize, Pusher, gix_hash::ObjectId)> {
+    let mut c = Cluster::new(seed, 1).await?;
+    let writer = c.add_instance("writer", &|_| {});
+    let mut p = Pusher::new(0);
+    let inst = &c.instances[writer];
+    for _ in 0..3 {
+        ensure!(p.push_once(inst, &c.id, Duration::from_secs(10)).await?);
+    }
+    let h = inst.open(&c.id).await?;
+    drop(h.sync_full().await?);
+    let repack = h
+        .local()
+        .repack(walgit_git::RepackOptions {
+            mode: walgit_git::RepackMode::Full,
+            write_bitmap: false,
+            write_midx: false,
+            keep: vec![],
+        })
+        .await?;
+    let mut base = repack.new_packs.first().context("no base")?.clone();
+    h.local()
+        .write_pack_commit_graph(&base.checksum, false)
+        .await?;
+    base.has_commit_graph = true;
+    let checksum = base.checksum;
+    h.publish_compact(base, repack.removed, 2).await?;
+    add_history_pack(&h, &checksum).await?;
+    ensure!(p.push_once(inst, &c.id, Duration::from_secs(10)).await?);
+    let manifest = h.manifest();
+    ensure!(
+        manifest.packs.len() == 3
+            && manifest.packs.iter().all(|x| x.pack_groups.is_empty())
+            && manifest.packs.iter().any(|x| x.has_commit_graph),
+        "setup: {manifest:?}"
+    );
+    Ok((c, writer, p, checksum))
+}
+
+/// Write and publish a history pack of `base` for the present refs.
+async fn add_history_pack(h: &RepoHandle, base: &gix_hash::ObjectId) -> Result<gix_hash::ObjectId> {
+    let history = h.local().write_history_pack(base).await?.checksum;
+    let pack = h.local().pack_path(&history);
+    h.add_pack(
+        &pack,
+        &pack.with_extension("idx"),
+        2,
+        Some(base.to_string()),
+    )
+    .await?;
+    Ok(history)
+}
+
+fn midx_file(inst: &Instance, id: &RepoId) -> PathBuf {
+    pack_dir_of(inst, id).join("multi-pack-index")
+}
+
+fn graph_dir(inst: &Instance, id: &RepoId) -> PathBuf {
+    id.local_dir(&inst.cfg.cache.dir)
+        .join("objects/info/commit-graphs")
+}
+
+/// The chain is not empty, and each layer that it names has its file.
+fn check_graph(inst: &Instance, id: &RepoId, h: &RepoHandle) -> Result<()> {
+    let chain = h.local().commit_graph_chain()?;
+    ensure!(!chain.is_empty(), "no commit-graph chain");
+    for layer in &chain {
+        let file = graph_dir(inst, id).join(format!("graph-{layer}.graph"));
+        ensure!(file.is_file(), "the chain names the absent layer {layer}");
+    }
+    Ok(())
+}
+
+/// As `evict_all`, with the commit-graph that the simulator does not build.
+fn evict_all_with_graph(cfg: &mut walgit_config::Config) {
+    evict_all(cfg);
+    cfg.git.commit_graph = true;
+}
+
+/// Open the repository and wait for all its packs, the history pack included.
+async fn open_complete(inst: &Instance, id: &RepoId) -> Result<Arc<RepoHandle>> {
+    let h = inst.open(id).await?;
+    drop(in_time("the object sync", h.sync_full()).await?);
+    h.wait_history_pack_installed().await;
+    Ok(h)
+}
+
+/// A chain file without its layer makes Git ignore the full commit-graph, so
+/// the next object sync must not trust the chain file alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_removes_the_commit_graph_and_a_sync_installs_it_again() -> Result<()> {
+    let (mut c, _, _p, _) = seed_history_host(5924).await?;
+    let front = c.add_instance("front", &evict_all_with_graph);
+    let front = &c.instances[front];
+    let h = open_complete(front, &c.id).await?;
+    check_graph(front, &c.id, &h)?;
+    let chain_file = graph_dir(front, &c.id).join("commit-graph-chain");
+    let chain = std::fs::read(&chain_file)?;
+    let base = h.local().commit_graph_chain()?.first().cloned();
+    // `git commit-graph write` without `--split` makes this file.
+    let single = graph_dir(front, &c.id).with_file_name("commit-graph");
+    std::fs::write(&single, "graph")?;
+
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1, "{report:?}");
+    ensure!(!single.exists(), "the commit-graph without a chain stays");
+    let left: Vec<_> = std::fs::read_dir(graph_dir(front, &c.id))?.collect();
+    ensure!(left.is_empty(), "the commit-graph stays: {left:?}");
+
+    std::fs::write(&chain_file, chain)?;
+    open_complete(front, &c.id).await?;
+    check_graph(front, &c.id, &h)?;
+    // Git can also write a new chain, but then the layer of the base pack is absent.
+    let after = h.local().commit_graph_chain()?;
+    ensure!(
+        after.first() == base.as_ref(),
+        "the layer of the base pack is not there again: {after:?}, not {base:?}"
+    );
+    Ok(())
+}
+
+/// One file that stays must not keep the other packs, a MIDX that names absent
+/// packs, or the disk space of the removed files.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_delete_does_not_stop_the_removal_of_the_other_files() -> Result<()> {
+    let warnings = Warnings::get();
+    let (mut c, writer, mut p, base) = seed_history_host(5925).await?;
+    let w = c.instances[writer].open(&c.id).await?;
+    let second = add_history_pack(&w, &base).await?;
+    ensure!(
+        p.push_once(&c.instances[writer], &c.id, Duration::from_secs(10))
+            .await?
+    );
+
+    let front = c.add_instance("front", &evict_all);
+    let front = &c.instances[front];
+    let h = open_complete(front, &c.id).await?;
+    let history = walgit_proto::v1::PackKind::History as i32;
+    let packs = h.manifest().packs.clone();
+    ensure!(
+        packs.iter().filter(|x| x.kind == history).count() == 2,
+        "setup: {packs:?}"
+    );
+    ensure!(midx_file(front, &c.id).is_file(), "setup: no MIDX");
+    for pack in &packs {
+        let checksum = gix_hash::ObjectId::from_hex(pack.checksum.as_bytes())?;
+        for object in pack_objects(h.local().path(), &checksum) {
+            let object = gix_hash::ObjectId::from_hex(object.as_bytes())?;
+            h.local().gix().find_object(object)?;
+        }
+    }
+    let dir = pack_dir_of(front, &c.id).canonicalize()?;
+    let mapped = || -> Result<Vec<String>> {
+        let dir = dir.to_str().context("the path is not UTF-8")?;
+        let maps = std::fs::read_to_string("/proc/self/maps")?;
+        let lines = maps.lines().filter(|line| line.contains(dir));
+        Ok(lines.map(str::to_string).collect())
+    };
+    ensure!(!mapped()?.is_empty(), "the reads mapped no pack");
+    let blocker = format!("pack-{second}.bitmap");
+    let _ = std::fs::remove_file(dir.join(&blocker));
+    std::fs::create_dir(dir.join(&blocker))?;
+
+    let report = front.registry.evict_idle().await?;
+    ensure!(report.evicted == 1, "{report:?}");
+    ensure!(!midx_file(front, &c.id).exists(), "the MIDX stays");
+    let left: Vec<String> = pack_files(front, &c.id)?.into_keys().collect();
+    ensure!(left == [blocker], "more files stay: {left:?}");
+    let maps = mapped()?;
+    ensure!(maps.is_empty(), "the process still maps {maps:?}");
+    ensure!(
+        warnings.has(&c.id, "cache cleanup did not remove every pack file"),
+        "no warning about the file"
+    );
+    Ok(())
+}
+
+/// A pass that stopped before its first pack leaves nothing to download, but
+/// the commit-graph and the MIDX are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_without_a_download_repairs_the_commit_graph_and_the_midx() -> Result<()> {
+    let (mut c, _, _p, _) = seed_history_host(5930).await?;
+    let front = c.add_instance("front", &evict_all_with_graph);
+    let id = c.id.clone();
+    let h = open_complete(&c.instances[front], &id).await?;
+    check_graph(&c.instances[front], &id, &h)?;
+    drop(h);
+    let packs = pack_files(&c.instances[front], &id)?;
+    let mut state = state_json(&c.instances[front], &id)?;
+    state["packs_evicted"] = true.into();
+    state["packs_revision"] = 0.into();
+    std::fs::write(state_file(&c.instances[front], &id), state.to_string())?;
+    std::fs::remove_dir_all(graph_dir(&c.instances[front], &id))?;
+    std::fs::remove_file(midx_file(&c.instances[front], &id))?;
+
+    c.restart_keep_disk(front, &evict_all_with_graph);
+    let front = &c.instances[front];
+    let h = open_complete(front, &id).await?;
+    ensure!(h.packs_ready(), "the packs are not ready");
+    ensure!(pack_files(front, &id)? == packs, "the pack files changed");
+    check_graph(front, &id, &h)?;
+    ensure!(midx_file(front, &id).is_file(), "the MIDX is not there");
     Ok(())
 }
 
@@ -2973,7 +4054,6 @@ async fn run_cache_pressure(seed: u64) -> Result<()> {
 
     // Pin repo 0 with a live read guard for the whole run.
     let pinned = front.registry.open(&ids[0]).await?;
-    let pinned_path = pinned.local().path().to_path_buf();
     let guard = pinned.sync_full().await?;
 
     let mut refs_latencies = Vec::new();
@@ -3014,7 +4094,7 @@ async fn run_cache_pressure(seed: u64) -> Result<()> {
         total_evicted += report.evicted;
         let evict_took = before.elapsed();
         ensure!(
-            pinned_path.join("objects").exists(),
+            has_pack(&front, &ids[0]),
             "step {step}: pinned repo evicted (report {report:?})"
         );
         let on_disk: u64 = ids

@@ -344,8 +344,8 @@ shape for the *would-be* effective config with `ok: true`, or `{ok: false, error
 (body policy JSON, empty = the saved policy) → the policy evaluated, after the host baseline as receive-pack would
 (a baseline denial reads `rejected by baseline rule '<name>'`), against the last N PUSH entries of the live log
 (`{pushes, allowed, denied, results:[{seq,at,principal,atomic,refs:[{name,ok,reason,force}]}]}`; force = non-ancestor
-update when objects are local). SDK: `repo.settings.{get,put,delete,effective,history,describe,validate}`,
-`repo.policy.{validate,dryRun}`.
+update; only a `protect` rule in the policy or the baseline needs it, and the dry-run then downloads absent packs).
+SDK: `repo.settings.{get,put,delete,effective,history,describe,validate}`, `repo.policy.{validate,dryRun}`.
 
 ### `GET /{owner}/{repo}/api/refs`
 
@@ -431,10 +431,10 @@ Directory listing (one round trip for the repo home).
   limit is 2 MiB; the limit is the server's choice). Rendered as Markdown under
   the listing. A README above the limit stays in `entries` with its `size`, so
   a client can see that it exists.
-- If the server cannot read a size or the README at this time, the answer is
-  still `200`: the `size` is `-1`, or `readme` is absent. This answer has
-  `Cache-Control: no-store` and no ETag, also for a full sha, so the next
-  request reads the objects again.
+- If the server cannot read a size, the newest commit or the README at this
+  time, the answer is still `200`: the `size` is `-1`, or `commit` or `readme`
+  is absent. This answer has `Cache-Control: no-store` and no ETag, also for a
+  full sha, so the next request reads the objects again.
 - `404` if `ref` is unknown or `path` is not a tree (e.g. a blob path).
 - `{ref}` may be a name (resolved per §3; response SWR + ETag) or a full sha
   (response **immutable**). The UI always sends the sha. `sha` in the

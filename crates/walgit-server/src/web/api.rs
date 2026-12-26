@@ -912,7 +912,7 @@ async fn tree(
             }
             let (body, complete) = match r.remote() {
                 Some(remote) => render_tree_remote(&remote, &res).await?,
-                None => (render_tree(&r.local, &res).await?, true),
+                None => render_tree(&r.handle, &r.local, &res).await?,
             };
             if !complete {
                 // The next request reads the objects again.
@@ -924,10 +924,14 @@ async fn tree(
     .await
 }
 
+/// Tree listing from the local packs. The flag is false if a read of a size, of
+/// the newest commit or of the README failed: the cache cleanup can remove the
+/// packs under a web read, and such a listing is not the final answer.
 async fn render_tree(
+    handle: &RepoHandle,
     local: &walgit_git::LocalRepo,
     res: &Resolved,
-) -> Result<bytes::Bytes, ApiError> {
+) -> Result<(bytes::Bytes, bool), ApiError> {
     let spec = if res.path.is_empty() {
         format!("{}^{{tree}}", res.sha)
     } else {
@@ -968,28 +972,59 @@ async fn render_tree(
         });
     }
     sort_entries(&mut entries);
-    let commit = newest_commit(local, &res.sha, &res.path)
-        .await
-        .ok()
-        .and_then(|b| parse_commits(&b).into_iter().next());
+    let mut complete = missing_sizes_are_final(handle, &entries).await;
+    let (commit, known) = header_commit(newest_commit(local, &res.sha, &res.path).await);
+    complete &= known;
     let mut readme = None;
-    if let Some(e) = readable_readme(&entries)
-        && let Ok(content) = git(local, vec!["cat-file".into(), "blob".into(), e.sha.clone()]).await
-        && let Ok(s) = String::from_utf8(content)
-    {
-        readme = Some(Readme {
-            name: e.name.clone(),
-            contents: s,
-        });
+    if let Some(e) = readable_readme(&entries) {
+        match git(local, vec!["cat-file".into(), "blob".into(), e.sha.clone()]).await {
+            Ok(content) => {
+                readme = String::from_utf8(content).ok().map(|contents| Readme {
+                    name: e.name.clone(),
+                    contents,
+                });
+            }
+            Err(_) => complete = false,
+        }
     }
-    Ok(json_bytes(&Tree {
+    let body = json_bytes(&Tree {
         ref_name: res.ref_name.clone(),
         sha: res.sha.clone(),
         path: res.path.clone(),
         entries,
         commit,
         readme,
-    }))
+    });
+    Ok((body, complete))
+}
+
+/// Whether a later request gives the same sizes. Git writes the same text for a
+/// blob that the content rule left absent and for one that it cannot read now;
+/// only the absent-blob record tells them apart.
+async fn missing_sizes_are_final(handle: &RepoHandle, entries: &[TreeEntry]) -> bool {
+    let unsized_blobs: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.kind == "blob" && e.size < 0)
+        .map(|e| e.sha.as_str())
+        .collect();
+    if unsized_blobs.is_empty() {
+        return true;
+    }
+    let Ok(Some(record)) = handle.load_absent(&handle.manifest()).await else {
+        return false;
+    };
+    unsized_blobs.iter().all(|sha| {
+        gix_hash::ObjectId::from_hex(sha.as_bytes()).is_ok_and(|id| record.blobs.contains(&id))
+    })
+}
+
+/// The commit in the header of a listing, and whether that answer is final. A
+/// `git log` that names no commit is final; one that failed is not.
+fn header_commit(log: Result<Vec<u8>, ApiError>) -> (Option<Commit>, bool) {
+    match log {
+        Ok(bytes) => (parse_commits(&bytes).into_iter().next(), true),
+        Err(_) => (None, false),
+    }
 }
 
 fn sort_entries(entries: &mut [TreeEntry]) {
@@ -1519,6 +1554,14 @@ mod tests {
         let absent = b"100644 blob 1234     BAD\ta\0";
         let no_size = Some(("blob", "1234", None));
         assert_eq!(super::sole_entry(absent, b"a"), no_size);
+    }
+
+    #[test]
+    fn a_listing_without_a_commit_is_final_only_if_git_log_succeeded() {
+        let (commit, complete) = super::header_commit(Ok(Vec::new()));
+        assert!(commit.is_none() && complete);
+        let (commit, complete) = super::header_commit(Err(super::internal("no object")));
+        assert!(commit.is_none() && !complete);
     }
 
     #[test]

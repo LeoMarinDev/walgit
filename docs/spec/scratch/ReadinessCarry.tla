@@ -12,6 +12,7 @@
 (*   manifest edit       publish.rs      EditCarry ("packs_proven")         *)
 (*   refs sync apply     sync.rs         ApplyCarry (proven inventory)     *)
 (*   pack reconcile      sync.rs         stamps the manifest it worked from *)
+(*   cache cleanup       handle.rs       EvictRule: packs_revision := 0     *)
 (*   open after restart  registry.rs     OpenApplies, EmptyReady            *)
 (*   handle construction handle.rs       Sentinel: packs_revision := 0      *)
 (*                                                                          *)
@@ -48,6 +49,7 @@ CONSTANTS
                   \* "log_or_revision": also when state.revision < manifest.revision
   EmptyReady,     \* an open onto a manifest that names no packs is ready: an empty
                   \* inventory is installed in any directory (registry.rs)
+  EvictRule,      \* "none" | "reset" | "keep": the cache cleanup and its counter
   Crashes         \* whether the host may lose its process (and, on tmpfs, its disk)
 
 ASSUME Role \in {"creator", "opener"}
@@ -56,6 +58,7 @@ ASSUME PushCarry \in {"packs", "packs_proven"}
 ASSUME EditCarry \in {"none", "packs", "packs_proven"}
 ASSUME Sentinel \in BOOLEAN /\ ApplyCarry \in BOOLEAN /\ Crashes \in BOOLEAN
 ASSUME OpenApplies \in {"log", "log_or_revision"} /\ EmptyReady \in BOOLEAN
+ASSUME EvictRule \in {"none", "reset", "keep"}
 ASSUME MaxRev \in Nat /\ MaxRev >= 2
 ASSUME Packs \cap SideFiles = {}
 
@@ -215,6 +218,18 @@ ReconcileEnd ==
   /\ Persist
   /\ last' = "reconcile" /\ wasReady' = FALSE /\ UNCHANGED syncRev
 
+\* The cache cleanup removes the packs of an idle repository and keeps the
+\* handle and the refs. `target = 0`: it holds pack_mutex, so no reconcile
+\* runs. "reset" is the code: the counter goes to 0 before the first removal.
+\* "keep" is the negative control, a removal that leaves the counter.
+Evict ==
+  /\ EvictRule # "none" /\ alive /\ target = 0 /\ installed # {}
+  /\ installed' = {}
+  /\ hPacksRev' = IF EvictRule = "reset" THEN 0 ELSE hPacksRev
+  /\ UNCHANGED <<rev, inv, seq, alive, hManifest, hRev, hSeq, target, syncRev>>
+  /\ Persist
+  /\ last' = "evict" /\ wasReady' = FALSE
+
 -----------------------------------------------------------------------------
 (* Process life. A crash keeps the directory (a persistent cache); a wipe   *)
 (* loses it (a fresh container). Registry::open then loads the current      *)
@@ -259,7 +274,7 @@ WorkNext ==
   \/ \E p \in Packs : Push(p) \/ ExtPush(p)
   \/ Edit \/ ExtEdit
   \/ \E s \in SideFiles : Annotate(s) \/ ExtAnnotate(s)
-  \/ ApplyDelta \/ ReconcileStart \/ ReconcileEnd
+  \/ ApplyDelta \/ ReconcileStart \/ ReconcileEnd \/ Evict
   \/ Crash \/ Wipe \/ Restart
 
 Next == WorkNext \/ UNCHANGED vars
@@ -274,7 +289,7 @@ TypeOK ==
   /\ hManifest \in Revs /\ hRev \in Revs /\ hPacksRev \in Revs
   /\ pRev \in Revs /\ pPacksRev \in Revs
   /\ installed \subseteq Items /\ target \in Revs
-  /\ last \in {"none", "push", "edit", "annotate", "apply", "reconcile", "open"}
+  /\ last \in {"none", "push", "edit", "annotate", "apply", "reconcile", "evict", "open"}
   /\ wasReady \in BOOLEAN /\ syncRev \in Revs
 
 \* Safety. Readiness is a promise about the revision `revision` names: a

@@ -508,6 +508,11 @@ async fn run(
                 .ok_or("rev-index: missing `pack` (checksum)")?;
             let oid = gix_hash::ObjectId::from_hex(checksum.as_bytes())
                 .map_err(|e| format!("rev-index: bad checksum {checksum}: {e}"))?;
+            // The pin keeps the pack and the new file on the disk until the upload ends.
+            let synced = handle.sync().await;
+            let synced = synced.map_err(|e| format!("rev-index: sync: {e}"))?;
+            let pin = handle.pin_local_objects().await;
+            drop(synced);
             let t0 = Instant::now();
             let rev = handle
                 .local()
@@ -523,6 +528,7 @@ async fn run(
                 .annotate_pack(&checksum, Some(rev), None, None)
                 .await
                 .map_err(|e| format!("rev-index publish: {e}"))?;
+            drop(pin);
             tracing::info!(repo = %id, pack = %checksum, bytes, elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX), "rev index published");
             Ok((
                 format!("pack-{checksum}.rev ({bytes} bytes) published"),

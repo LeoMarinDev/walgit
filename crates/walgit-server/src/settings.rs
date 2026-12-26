@@ -372,8 +372,8 @@ pub async fn http_policy_validate(
 /// policy): evaluate it, after the host baseline exactly as receive-pack
 /// would, against the last N PUSH entries in the live log
 /// (principal + ref transaction as recorded) → per push, per ref: allowed or
-/// the denying rule. Force detection uses the local copy when objects are
-/// local, else "unknown" (treated as fast-forward).
+/// the denying rule. Only a policy with a `protect` rule needs the force
+/// detection, which reads the packs and thus downloads them if they are absent.
 pub async fn http_policy_dry_run(
     st: &AppState,
     route: &RepoRoute,
@@ -412,6 +412,15 @@ pub async fn http_policy_dry_run(
         .filter(|e| e.kind() == walgit_proto::v1::EntryKind::Push && e.txn.is_some())
         .take(last)
         .collect();
+    let baseline = st.policy_baseline.as_ref();
+    let force_check = crate::policy::needs_force_check(baseline, &policy);
+    // An absent commit looks like a force push, so the packs stay until the last check.
+    let _objects = if force_check {
+        let synced = h.sync().await;
+        Some(synced.map_err(crate::smart::wal_err)?)
+    } else {
+        None
+    };
     let local = h.local();
     let mut results = Vec::new();
     let (mut allowed_n, mut denied_n) = (0usize, 0usize);
@@ -422,9 +431,8 @@ pub async fn http_policy_dry_run(
             .get("principal")
             .cloned()
             .unwrap_or_else(|| e.writer.clone());
-        let baseline = st.policy_baseline.as_ref();
         let mut forces = std::collections::HashSet::new();
-        if crate::policy::needs_force_check(baseline, &policy) {
+        if force_check {
             for u in &txn.updates {
                 if crate::policy::classify(&u.old_oid, &u.new_oid) == crate::policy::RefOp::Update
                     && matches!(local.is_ancestor(&u.old_oid, &u.new_oid).await, Ok(false))

@@ -139,6 +139,8 @@ witness-readiness-apply-waste ReadinessCarry ReadinessCarry_apply_waste - - - Ap
 readiness-fixed-opener-birth ReadinessCarry ReadinessCarry_fixed_opener_birth - - - pass
 witness-readiness-open-not-empty-ready ReadinessCarry ReadinessCarry_open_not_empty_ready - - - OpenNeverWastes
 witness-readiness-open-waste ReadinessCarry ReadinessCarry_open_waste - - - OpenNeverWastes
+readiness-evict ReadinessCarry ReadinessCarry_evict - - - pass
+bug-readiness-evict-no-reset ReadinessCarry ReadinessCarry_evict_no_reset - - - ReadyNamesInventory
 
 # Cache evidence and temporary ownership reference obligations.
 cache-discipline-fixed CacheDiscipline CacheDiscipline_fixed - - - pass

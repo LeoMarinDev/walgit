@@ -583,7 +583,11 @@ pub async fn run(
     // gives a view with a pack that is not on this disk. More packs on the disk
     // than in the view do no harm.
     let current = handle.publication_view().await?;
-    drop(handle.sync_full().await?);
+    // The pin starts before the guard ends, so the cache cleanup cannot remove
+    // the packs before the copy of the inputs.
+    let synced = handle.sync_full().await?;
+    let pin = handle.pin_local_objects().await;
+    drop(synced);
     // A damaged record stops the unit here, before the copy of the packs.
     let absent = permitted(handle, &current.manifest).await?;
     let cpu = std::thread::available_parallelism().map_or(1, usize::from);
@@ -685,6 +689,8 @@ pub async fn run(
         log(format!("scratch sweep failed: {error}"));
     }
     let (mut journal, captured, mut physical) = if let Some(value) = restored {
+        // A resumed unit reads its own copy.
+        drop(pin);
         value
     } else {
         let selected = match &work {
@@ -703,7 +709,6 @@ pub async fn run(
             _ => 2,
         };
         let global = matches!(work, Work::FirstFreeze | Work::Resegment);
-        let pin = handle.pin_local_objects().await;
         let mut input = maintenance_input::prepare(
             handle.local().path().to_path_buf(),
             root,

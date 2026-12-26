@@ -1179,13 +1179,14 @@ async fn receive_pack_process(
     let mut txn = ev.publish;
     let mut per_ref_policy = ev.per_ref;
 
+    // Writer-side peel: replicas advertise annotated tags without objects. It reads
+    // the packs, so it comes before the release of the guard.
+    local.fill_peeled(&mut txn);
+
     // Release the sync read guard before publishing. `publish_push_synced`
     // reuses this request's freshness check while still syncing after CAS
     // conflicts.
     drop(_guard);
-
-    // Writer-side peel: replicas advertise annotated tags without objects.
-    local.fill_peeled(&mut txn);
     let meta = push_meta(&caps, principal, &txn, &request_id);
     let updates = txn.updates.clone();
     let pack_ref = match ingest {

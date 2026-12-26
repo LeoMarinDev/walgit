@@ -3,8 +3,10 @@
 //! Opens the object store and constructs the WAL registry, authenticator,
 //! semaphores and metrics. The maintain role runs bounded maintenance tasks
 //! and upstream following; otherwise the compact role runs bounded pack lifecycle units.
+//! Every role runs the cache cleanup.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::signal;
@@ -13,6 +15,9 @@ use tracing::{info, warn};
 use walgit_config::{Config, Role};
 use walgit_server::{AppState, serve};
 use walgit_store::open_store;
+
+/// Time between two passes of the cache cleanup.
+const EVICT_INTERVAL: Duration = Duration::from_mins(10);
 
 pub async fn run(cfg: &Arc<Config>) -> Result<()> {
     info!(backend = ?cfg.store.backend, "opening store");
@@ -25,8 +30,11 @@ pub async fn run(cfg: &Arc<Config>) -> Result<()> {
     // AppState::new constructs the registry, auth, semaphores, metrics.
     let state = AppState::new(cfg.clone(), store).await?;
 
-    // Spawn background loops for non-serving roles.
-    let mut bg_handles = Vec::new();
+    // Every role fills the cache, so the cleanup does not depend on a role.
+    let mut bg_handles = vec![tokio::spawn(evict_loop(
+        state.registry.clone(),
+        EVICT_INTERVAL,
+    ))];
 
     let maintainer = cfg.has_role(Role::Maintain);
     if maintainer {
@@ -81,6 +89,22 @@ pub async fn run(cfg: &Arc<Config>) -> Result<()> {
     Ok(())
 }
 
+/// Cache cleanup: one pass at the start, then one after each `interval`.
+async fn evict_loop(registry: Arc<walgit_wal::Registry>, interval: Duration) {
+    let cfg = registry.config();
+    // As for the size check of one repository, 0 means "no limit" here.
+    if !cfg.cache_is_disk() && cfg.cache.max_bytes.as_u64() == 0 {
+        info!("cache.max_bytes is 0, so the cache has no limit and no cleanup");
+        return;
+    }
+    loop {
+        if let Err(e) = registry.evict_idle().await {
+            warn!(error = %e, "cache cleanup failed; the next pass tries again");
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
 /// Compaction loop: every 60s, check each repo for compaction triggers.
 async fn compact_loop(registry: Arc<walgit_wal::Registry>, cfg: Arc<Config>) {
     if !cfg.packs.enabled {
@@ -124,4 +148,157 @@ async fn run_compaction_pass(registry: &walgit_wal::Registry) -> anyhow::Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::Path;
+    use walgit_git::{IngestOptions, ObjectFormat, RepoId};
+    use walgit_proto::v1::{RefTransaction, RefUpdate};
+    use walgit_wal::Registry;
+
+    const SHORT_INTERVAL: Duration = Duration::from_millis(20);
+
+    /// A cache in budget mode where each repository is idle at once.
+    fn config(cache: &Path, max_bytes: u64) -> Config {
+        let mut cfg = Config::default();
+        cfg.cache.dir = cache.to_path_buf();
+        cfg.cache.mode = walgit_config::CacheMode::Budget;
+        cfg.cache.max_bytes = walgit_config::ByteSize::b(max_bytes);
+        cfg.cache.evict_idle_after = Duration::ZERO;
+        cfg.store.backend = walgit_config::StoreBackend::Memory;
+        cfg.store.bucket = "test".into();
+        cfg.wal.fsck_objects = false;
+        cfg.wal.check_connectivity = false;
+        cfg.wal.prefetch_packs = false;
+        cfg
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    /// Push one commit to a new repository. Its pack is then in the cache.
+    async fn push_one_pack(registry: &Arc<Registry>) -> RepoId {
+        let id = RepoId::new("t", "loop").unwrap();
+        let handle = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+        let work = tempfile::tempdir().unwrap();
+        git(work.path(), &["init", "-q"]);
+        git(work.path(), &["commit", "-q", "--allow-empty", "-m", "c"]);
+        let tip = String::from_utf8(git(work.path(), &["rev-parse", "HEAD"])).unwrap();
+        let pack = git(work.path(), &["pack-objects", "--all", "--stdout", "-q"]);
+        let options = IngestOptions {
+            fsck: false,
+            max_bytes: None,
+            thin: false,
+        };
+        let pack = std::io::Cursor::new(pack);
+        let ingested = handle.local().ingest_pack(pack, options).await.unwrap();
+        let txn = RefTransaction {
+            updates: vec![RefUpdate {
+                name: "refs/heads/main".into(),
+                new_oid: tip.trim().into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        handle
+            .publish_push(ingested, txn, HashMap::new())
+            .await
+            .unwrap();
+        id
+    }
+
+    fn has_pack(cache: &Path, id: &RepoId) -> bool {
+        std::fs::read_dir(id.local_dir(cache).join("objects/pack"))
+            .unwrap()
+            .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "pack"))
+    }
+
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(SHORT_INTERVAL).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_pass_of_the_loop_removes_the_packs() {
+        let cache = tempfile::tempdir().unwrap();
+        let store = walgit_store::memory::MemoryStore::shared();
+        let registry = Registry::new(store, Arc::new(config(cache.path(), 1)));
+        let cleanup = tokio::spawn(evict_loop(registry.clone(), SHORT_INTERVAL));
+        // The first pass finds an empty cache.
+        tokio::time::sleep(SHORT_INTERVAL * 5).await;
+        let id = push_one_pack(&registry).await;
+        wait_until("no later pass removed the packs", || {
+            !has_pack(cache.path(), &id)
+        })
+        .await;
+        assert!(!cleanup.is_finished());
+        cleanup.abort();
+    }
+
+    #[tokio::test]
+    async fn a_budget_without_a_limit_has_no_cleanup() {
+        let cache = tempfile::tempdir().unwrap();
+        let store = walgit_store::memory::MemoryStore::shared();
+        let registry = Registry::new(store, Arc::new(config(cache.path(), 0)));
+        let id = push_one_pack(&registry).await;
+        let cleanup = evict_loop(registry.clone(), SHORT_INTERVAL);
+        let ended = tokio::time::timeout(SHORT_INTERVAL * 10, cleanup).await;
+        assert!(has_pack(cache.path(), &id), "the loop removed the packs");
+        assert!(ended.is_ok(), "the loop runs without a limit");
+    }
+
+    /// Disk mode has no budget, so 0 does not mean "no limit" there.
+    #[tokio::test]
+    async fn disk_mode_without_a_budget_has_a_cleanup() {
+        let cache = tempfile::tempdir().unwrap();
+        let store = walgit_store::memory::MemoryStore::shared();
+        let mut cfg = config(cache.path(), 0);
+        cfg.cache.mode = walgit_config::CacheMode::Disk;
+        cfg.cache.disk_high_watermark = f64::MIN_POSITIVE;
+        let registry = Registry::new(store, Arc::new(cfg));
+        let id = push_one_pack(&registry).await;
+        let cleanup = tokio::spawn(evict_loop(registry.clone(), SHORT_INTERVAL));
+        wait_until("no pass removed the packs", || {
+            assert!(!cleanup.is_finished(), "disk mode has no cleanup");
+            !has_pack(cache.path(), &id)
+        })
+        .await;
+        cleanup.abort();
+    }
+
+    #[tokio::test]
+    async fn a_server_with_only_the_serve_role_cleans_its_cache() {
+        let cache = tempfile::tempdir().unwrap();
+        let old = RepoId::new("t", "old").unwrap().local_dir(cache.path());
+        std::fs::create_dir_all(old.join("objects/pack")).unwrap();
+        std::fs::write(old.join("walgit-state.json"), "{}").unwrap();
+        let mut cfg = config(cache.path(), 1);
+        cfg.server.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.server.roles = vec![Role::Serve];
+        let server = tokio::spawn(async move { run(&Arc::new(cfg)).await });
+        wait_until("the old directory stays", || {
+            assert!(!server.is_finished(), "the server stopped");
+            !old.exists()
+        })
+        .await;
+        server.abort();
+    }
 }

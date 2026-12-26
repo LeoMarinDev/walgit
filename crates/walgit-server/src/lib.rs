@@ -140,6 +140,10 @@ impl AppState {
         if let Err(e) = clear_leftovers(&audit_dir, audit_view::AUDIT_PREFIX).await {
             tracing::warn!(error = %e, dir = %audit_dir.display(), "old audit files stay");
         }
+        let evicted_dir = walgit_wal::evicted_dir(&cfg.cache.dir);
+        if let Err(e) = clear_leftovers(&evicted_dir, walgit_wal::EVICTED_PREFIX).await {
+            tracing::warn!(error = %e, dir = %evicted_dir.display(), "old evicted repositories stay");
+        }
         let registry = walgit_wal::Registry::new(store.clone(), cfg.clone());
         let bridge = bridge::Bridge::new(&cfg, registry.clone());
         let metrics_handle = metrics::install()?;

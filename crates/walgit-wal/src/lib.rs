@@ -27,7 +27,7 @@ pub use error::{CoordError, RefError, WalError};
 pub use handle::{ObjectAccess, RepoHandle};
 pub use progress::{Progress, Reporter};
 pub use publish::PublishResult;
-pub use registry::{EvictReport, Registry};
+pub use registry::{EVICTED_PREFIX, EvictReport, Registry, evicted_dir};
 pub use remote::{BlockCache, RemotePacks};
 pub use snapshots::{CoverageSnapshot, FetchView, PublicationView, validate_manifest};
 pub use sync::{PackPlan, ReadGuard, SyncLevel};

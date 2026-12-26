@@ -185,6 +185,44 @@ async fn install_and_remove_pack() {
     assert!(Path::new(&p).ends_with(format!("pack-{checksum}.pack")));
 }
 
+/// Without its index, a pack that stays has no use, and nothing repairs it from
+/// the local files. The delete of the other packs continues.
+#[tokio::test]
+async fn a_pack_that_stays_keeps_its_index() {
+    let root = tempfile::TempDir::new().unwrap();
+    let id = RepoId::new("acme", "stays").unwrap();
+    let repo = LocalRepo::init(root.path(), &id, ObjectFormat::Sha1).unwrap();
+    let src = cm::SourceRepo::new();
+    let first = src.head();
+    let second = src.commit_file("file2.txt", "world\n", "second");
+    let exclude = format!("^{first}");
+    let mut checksums = Vec::new();
+    for revs in [
+        vec![first.as_str()],
+        vec![second.as_str(), exclude.as_str()],
+    ] {
+        let options = IngestOptions {
+            fsck: false,
+            max_bytes: None,
+            thin: false,
+        };
+        let pack = cm::cursor(src.pack(&revs, &[], false));
+        let pack = repo.ingest_pack(pack, options).await.unwrap().unwrap();
+        checksums.push(pack.checksum);
+    }
+    let [stays, goes] = [0, 1].map(|n| repo.pack_path(&checksums[n]));
+    // `remove_file` cannot remove a directory.
+    std::fs::remove_file(&stays).unwrap();
+    std::fs::create_dir(&stays).unwrap();
+
+    repo.remove_packs(&checksums).unwrap_err();
+    assert!(stays.with_extension("idx").exists(), "the index is gone");
+    for extension in walgit_git::PACK_FILE_EXTENSIONS {
+        let file = goes.with_extension(extension);
+        assert!(!file.exists(), "{} stays", file.display());
+    }
+}
+
 #[tokio::test]
 async fn ingest_distinct_packs_concurrently() {
     let root = tempfile::TempDir::new().unwrap();

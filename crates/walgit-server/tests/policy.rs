@@ -464,6 +464,77 @@ async fn a_baseline_refuses_a_force_push_without_a_repository_policy() -> TestRe
     Ok(())
 }
 
+/// A host that took two pushes to main, and a host that never had their packs, like a
+/// host after a cache cleanup. Each pass on the second host takes the packs without a user.
+async fn two_pushes_and_a_second_host() -> anyhow::Result<(Server, Server)> {
+    let first = Server::start_with_tweak(principals).await?;
+    let (st, body) = api(&first, reqwest::Method::PUT, "/t/r/api", None).await?;
+    assert!(st == 201 || st == 200, "{st} {body}");
+    let src = TestRepo::synthetic(2, 1)?;
+    let url = first.repo_url("t", "r");
+    git_in(&src, &["remote", "add", "origin", &url])?;
+    push_as(&src, "member", &["origin", "main"])?.map_err(anyhow::Error::msg)?;
+    git_in(&src, &["commit", "--allow-empty", "-m", "next"])?;
+    push_as(&src, "member", &["origin", "main"])?.map_err(anyhow::Error::msg)?;
+    let second = first
+        .start_sibling_with(|c| {
+            principals(c);
+            c.wal.prefetch_packs = false;
+            c.cache.mode = walgit_config::CacheMode::Budget;
+            c.cache.max_bytes = walgit_config::ByteSize::b(0);
+            c.cache.evict_idle_after = std::time::Duration::ZERO;
+        })
+        .await?;
+    Ok((first, second))
+}
+
+/// Without its objects, a fast-forward looks like a force push. A dry-run thus
+/// brings the packs, but only for a policy that asks for the force check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dry_run_without_local_packs_knows_a_fast_forward() -> TestResult {
+    let (_first, front) = two_pushes_and_a_second_host().await?;
+    let id = walgit_git::RepoId::new("t", "r")?;
+    let handle = front.state.registry.open(&id).await?;
+    let path = "/t/r/api/policy/dry-run?last=50";
+    let (st, dr) = api(&front, reqwest::Method::POST, path, Some(EMPTY)).await?;
+    assert_eq!(st, 200, "{dr}");
+    assert_eq!(dr["pushes"], 2, "{dr}");
+    let packs = handle.local().packs()?.len();
+    assert_eq!(packs, 0, "a dry-run without a force check brought packs");
+
+    let (st, dr) = api(&front, reqwest::Method::POST, path, Some(PROTECT_MAIN)).await?;
+    assert_eq!(st, 200, "{dr}");
+    assert_eq!(dr["pushes"], 2, "{dr}");
+    let newest = &dr["results"][0]["refs"][0];
+    assert_eq!(newest["force"], false, "{dr}");
+    assert_eq!(newest["ok"], true, "{dr}");
+    Ok(())
+}
+
+/// The packs stay until the last force check of a dry-run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_during_a_dry_run_does_not_hide_a_fast_forward() -> TestResult {
+    let (_first, front) = two_pushes_and_a_second_host().await?;
+    let id = walgit_git::RepoId::new("t", "r")?;
+    let handle = front.state.registry.open(&id).await?;
+    drop(handle.sync().await?);
+    let pack = handle.manifest().packs[0].checksum.clone();
+    let path = "/t/r/api/policy/dry-run?last=1";
+    let dry_run = api(&front, reqwest::Method::POST, path, Some(PROTECT_MAIN));
+    let dry_run = harness::evict_in_each_lookup(&front, &handle, &pack, dry_run);
+    let limit = std::time::Duration::from_mins(1);
+    let (st, dr) = tokio::time::timeout(limit, dry_run)
+        .await
+        .context("the dry-run does not end")???;
+    assert_eq!(st, 200, "{dr}");
+    assert_eq!(dr["results"][0]["refs"][0]["force"], false, "{dr}");
+
+    // Only the dry-run kept them.
+    let report = front.state.registry.evict_idle().await?;
+    assert_eq!(report.evicted, 1, "{report:?}");
+    Ok(())
+}
+
 /// Fail closed: a baseline that cannot be read or does not pass the policy.json
 /// validator stops startup instead of serving allow-all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
