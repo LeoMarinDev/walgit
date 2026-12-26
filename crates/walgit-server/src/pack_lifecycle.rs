@@ -317,6 +317,7 @@ use walgit_wal::{PackClassification, PublicationView, RepoHandle};
 pub enum Phase {
     Prepared,
     Step,
+    Graph,
     Sealed,
 }
 pub static TEST_ABORT_AFTER: parking_lot::Mutex<Option<(String, Phase)>> =
@@ -871,9 +872,9 @@ pub async fn run(
             .repo
             .pack_path(&oid)
             .with_extension("commit-graph");
-        tokio::fs::copy(&generated, source.with_extension("commit-graph")).await?;
+        // Git makes the file read-only, so a copy cannot replace the file of a stopped unit.
+        tokio::fs::rename(&generated, source.with_extension("commit-graph")).await?;
         pack.has_commit_graph = true;
-        tokio::fs::remove_file(generated).await?;
         let info = finished
             .input
             .repo
@@ -883,22 +884,38 @@ pub async fn run(
             tokio::fs::remove_dir_all(info).await?;
         }
     }
+    abort_after(handle, Phase::Graph)?;
     let mut classes = Vec::new();
+    let mut unattached = Vec::new();
     for (pack, source) in outputs.values() {
         lease.lock().await.heartbeat(cfg.packs.lease_ttl).await?;
-        let class = PackClassification::from_pack(pack);
-        if !handle
+        let mut sealed = pack.clone();
+        let live = handle
             .manifest()
             .packs
             .iter()
-            .any(|p| p.checksum == pack.checksum)
-        {
-            handle
-                .publish_prepared_pack(source, pack, class.clone())
-                .await?;
+            .find(|p| p.checksum == pack.checksum)
+            .cloned();
+        if let Some(live) = live {
+            // The seal compares the side files with the live entry, so it gets the live flags.
+            let absent = |made: bool, has: bool, ext: &str| {
+                (made && !has).then(|| source.with_extension(ext))
+            };
+            let rev = absent(pack.has_rev, live.has_rev, "rev");
+            let bitmap = absent(pack.has_bitmap, live.has_bitmap, "bitmap");
+            let graph = absent(pack.has_commit_graph, live.has_commit_graph, "commit-graph");
+            if rev.is_some() || bitmap.is_some() || graph.is_some() {
+                unattached.push((pack.checksum.clone(), rev, bitmap, graph));
+            }
+            sealed.has_rev = live.has_rev;
+            sealed.has_bitmap = live.has_bitmap;
+            sealed.has_commit_graph = live.has_commit_graph;
+        } else {
+            let class = PackClassification::from_pack(pack);
+            handle.publish_prepared_pack(source, pack, class).await?;
             log(format!("committed additive pack {}", pack.checksum));
         }
-        classes.push(pack.clone());
+        classes.push(sealed);
     }
     let final_ids = captured
         .manifest
@@ -939,6 +956,14 @@ pub async fn run(
         .seal_pack_replacement(&captured, &journal.selected, &classes, &[], lease)
         .await?;
     abort_after(handle, Phase::Sealed)?;
+    for (checksum, rev, bitmap, graph) in unattached {
+        // A side file only makes reads faster, and the seal is already durable.
+        if let Err(error) = handle.annotate_pack(&checksum, rev, bitmap, graph).await {
+            log(format!(
+                "side files of pack {checksum} not attached: {error}"
+            ));
+        }
+    }
     let outcome = Outcome {
         packs: outputs.into_keys().collect(),
         superseded: journal.selected.len(),

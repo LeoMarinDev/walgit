@@ -225,7 +225,9 @@ watermark in disk mode (D25). The limit is soft, and refs and handles stay (D59)
   removes an attempt that no process locks and that no journal of the last 24 hours names (D56).
 - Plan/step receipts are disposable progress. Outputs publish additively; only the final seal retires
   exact captured inputs, rechecking live descriptors and policy on each CAS attempt. An overlapping
-  output checksum stays live. Readers retain local files until their guards release. MIDX bitmaps over
+  output checksum stays live. A unit does not publish an output that is already live. After the seal, it
+  attaches the side files that the manifest entry of this output lacks. A failure there does not stop the unit.
+  Readers retain local files until their guards release. MIDX bitmaps over
   the readable inventory are verified before use, but a failed MIDX write does not stop a unit.
   `walgit compact --base` forces the same conserving cut.
 - Superseded pack records and bucket bytes remain indefinitely for issued downloads; there is no timed GC knob.

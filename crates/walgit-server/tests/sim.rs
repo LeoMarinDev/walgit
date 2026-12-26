@@ -3220,9 +3220,7 @@ async fn base_rebuild_resumes_after_a_kill_between_any_two_phases() -> Result<()
     use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER};
     let _slot = ABORT_SLOT.lock().await;
     let mut c = Cluster::new(33, 1).await?;
-    let i = c.add_instance("ssd", &|cfg| {
-        cfg.cache.mode = walgit_config::CacheMode::Disk;
-    });
+    let i = c.add_instance("ssd", &disk_cache_with_graph);
     let mut p = Pusher::new(0);
     for _ in 0..4 {
         ensure!(
@@ -3245,7 +3243,7 @@ async fn base_rebuild_resumes_after_a_kill_between_any_two_phases() -> Result<()
         ));
     }
     let repo_key = c.id.to_string();
-    for phase in [Phase::Prepared, Phase::Step] {
+    for phase in [Phase::Prepared, Phase::Step, Phase::Graph] {
         *TEST_ABORT_AFTER.lock() = Some((repo_key.clone(), phase));
         let (out, log) = rebuild_attempt(&c, i).await;
         ensure!(
@@ -3265,7 +3263,7 @@ async fn base_rebuild_resumes_after_a_kill_between_any_two_phases() -> Result<()
             h.manifest().packs == before.packs,
             "inputs changed before final seal"
         );
-        c.restart_keep_disk(i, &|cfg| cfg.cache.mode = walgit_config::CacheMode::Disk);
+        c.restart_keep_disk(i, &disk_cache_with_graph);
     }
     *TEST_ABORT_AFTER.lock() = None;
     let (out, log) = rebuild_attempt(&c, i).await;
@@ -3345,6 +3343,12 @@ fn disk_cache(cfg: &mut walgit_config::Config) {
     cfg.cache.mode = walgit_config::CacheMode::Disk;
 }
 
+/// A base rebuild on this host writes a commit graph, as with the default settings.
+fn disk_cache_with_graph(cfg: &mut walgit_config::Config) {
+    disk_cache(cfg);
+    cfg.git.commit_graph = true;
+}
+
 fn git_line(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
@@ -3370,7 +3374,12 @@ async fn push_file(p: &mut Pusher, inst: &Instance, id: &RepoId, amend: bool) ->
         args.push("--amend");
     }
     git_line(&dir, &args);
-    let new = git_line(&dir, &["rev-parse", "HEAD"]);
+    push_head(p, inst, id).await
+}
+
+/// One push of the commit at `HEAD` of the work repository.
+async fn push_head(p: &mut Pusher, inst: &Instance, id: &RepoId) -> Result<()> {
+    let new = git_line(p.work.path(), &["rev-parse", "HEAD"]);
     let base = (!p.tip.is_empty()).then_some(p.tip.as_str());
     let pack = p.work.pack(&new, base);
     let handle = inst.open(id).await?;
@@ -3765,6 +3774,182 @@ async fn stopped_units_leave_no_scratch() -> Result<()> {
         }
     }
     assert!(left.is_empty(), "{left:?}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Base rebuild with an output that is already live
+// ---------------------------------------------------------------------------
+
+/// A repository whose packs a fold merged: each live pack has tier 1. A base rebuild of the
+/// same objects makes the same packs again.
+async fn folded_repository(seed: u64) -> Result<(Cluster, usize, Pusher)> {
+    let mut c = Cluster::new(seed, 1).await?;
+    let i = c.add_instance("ssd", &disk_cache_with_graph);
+    let mut p = Pusher::new(0);
+    for _ in 0..4 {
+        push_file(&mut p, &c.instances[i], &c.id, false).await?;
+    }
+    for _ in 0..5 {
+        lifecycle_unit(&c.instances[i], &c.id, true).await?;
+        if c.truth_manifest().await?.packs.iter().all(|p| p.tier == 1) {
+            return Ok((c, i, p));
+        }
+    }
+    bail!("the fold is not complete after five units")
+}
+
+/// One base rebuild that must publish.
+async fn rebuild_base(c: &Cluster, i: usize) -> Result<Vec<String>> {
+    use walgit_server::ops::CompactOutcome;
+    let (out, log) = rebuild_attempt(c, i).await;
+    let out = out.with_context(|| log.join("\n"))?;
+    ensure!(
+        matches!(
+            out,
+            CompactOutcome::Published {
+                rebuild_base: true,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    Ok(log)
+}
+
+fn history_pack(manifest: &Manifest) -> &walgit_proto::v1::PackRef {
+    let history = walgit_proto::v1::PackKind::History as i32;
+    manifest.packs.iter().find(|p| p.kind == history).unwrap()
+}
+
+async fn in_store(c: &Cluster, key: String) -> Result<bool> {
+    let key = format!("{}{key}", c.repo_prefix());
+    Ok(c.truth.head(&key).await?.is_some())
+}
+
+/// The rebuild makes the packs of the fold again, so no output is new. The base must still
+/// get its commit graph, and a second rebuild must change nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_rebuild_after_a_fold_attaches_the_commit_graph() -> Result<()> {
+    let _slot = ABORT_SLOT.lock().await;
+    let (c, i, p) = folded_repository(1400).await?;
+    let folded = c.truth_manifest().await?;
+    assert!(!history_pack(&folded).has_commit_graph);
+    for attempt in 1..=2 {
+        rebuild_base(&c, i).await?;
+        let manifest = c.truth_manifest().await?;
+        // Different packs would not test an output that is already live.
+        assert_eq!(live_packs(&manifest), live_packs(&folded), "{attempt}");
+        assert!(manifest.packs.iter().all(|p| p.tier == 2), "{attempt}");
+        let base = history_pack(&manifest);
+        assert!(base.has_commit_graph, "{attempt}");
+        let key = walgit_proto::keys::commit_graph_key(&base.checksum);
+        assert!(in_store(&c, key).await?, "{attempt}");
+        let scratch = lifecycle_scratch(&c.instances[i], &c.id);
+        assert_eq!(scratch, (0, false), "{attempt}");
+        check_truth(&c, std::slice::from_ref(&p)).await?;
+    }
+    Ok(())
+}
+
+/// The store refuses the commit graph after the seal. The unit is complete all the same, and
+/// the next rebuild attaches the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_annotation_does_not_fail_a_base_rebuild() -> Result<()> {
+    let _slot = ABORT_SLOT.lock().await;
+    let (c, i, p) = folded_repository(1403).await?;
+    let refused = FaultPlan {
+        p_err_before: 1.0,
+        ..Default::default()
+    };
+    let link = &c.instances[i].link;
+    link.set(refused.with_only(&[".commit-graph"]));
+    let log = rebuild_base(&c, i).await?;
+    link.heal();
+    assert!(
+        log.iter().any(|line| line.contains("not attached")),
+        "{}",
+        log.join("\n")
+    );
+    let manifest = c.truth_manifest().await?;
+    assert!(manifest.packs.iter().all(|p| p.tier == 2));
+    assert!(!history_pack(&manifest).has_commit_graph);
+    assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (0, false));
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+
+    rebuild_base(&c, i).await?;
+    let manifest = c.truth_manifest().await?;
+    let base = history_pack(&manifest);
+    assert!(base.has_commit_graph);
+    let key = walgit_proto::keys::commit_graph_key(&base.checksum);
+    assert!(in_store(&c, key).await?);
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
+/// A pushed pack has no reverse index in the store, and a rebuild makes one for each output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_rebuild_of_an_equal_pushed_pack_attaches_the_reverse_index() -> Result<()> {
+    let _slot = ABORT_SLOT.lock().await;
+    let mut c = Cluster::new(1401, 1).await?;
+    let i = c.add_instance("ssd", &disk_cache);
+    let mut p = Pusher::new(0);
+    // An output has its objects in the order of their IDs, and a push has the commit first.
+    // The two packs are equal only if the ID of the commit is before the empty tree.
+    let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let dir = p.work.path().to_path_buf();
+    git_line(&dir, &["commit", "-q", "--allow-empty", "-m", "c0"]);
+    for n in 1..=60 {
+        if git_line(&dir, &["rev-parse", "HEAD"]).as_str() < empty_tree {
+            break;
+        }
+        let message = format!("c{n}");
+        let args = ["commit", "-q", "--allow-empty", "--amend", "-m", &message];
+        git_line(&dir, &args);
+    }
+    push_head(&mut p, &c.instances[i], &c.id).await?;
+    let pushed = c.truth_manifest().await?;
+    assert_eq!(pushed.packs.len(), 1);
+    assert!(!pushed.packs[0].has_rev);
+    for attempt in 1..=2 {
+        rebuild_base(&c, i).await?;
+        let manifest = c.truth_manifest().await?;
+        assert_eq!(live_packs(&manifest), live_packs(&pushed), "{attempt}");
+        assert!(manifest.packs[0].has_rev, "{attempt}");
+        let key = walgit_proto::keys::rev_key(&manifest.packs[0].checksum);
+        assert!(in_store(&c, key).await?, "{attempt}");
+        check_truth(&c, std::slice::from_ref(&p)).await?;
+    }
+    Ok(())
+}
+
+/// The next unit resumes the stopped rebuild, also if its own work is different.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_base_rebuild_does_not_stop_the_next_unit() -> Result<()> {
+    use walgit_server::ops::CompactOutcome;
+    use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER};
+    let _slot = ABORT_SLOT.lock().await;
+    let mut c = Cluster::new(1402, 1).await?;
+    let i = c.add_instance("ssd", &disk_cache_with_graph);
+    let mut p = Pusher::new(0);
+    for _ in 0..4 {
+        push_file(&mut p, &c.instances[i], &c.id, false).await?;
+    }
+    *TEST_ABORT_AFTER.lock() = Some((c.id.to_string(), Phase::Graph));
+    let (stopped, _) = rebuild_attempt(&c, i).await;
+    *TEST_ABORT_AFTER.lock() = None;
+    assert!(stopped.is_err());
+    assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (1, true));
+    c.restart_keep_disk(i, &disk_cache_with_graph);
+
+    let out = lifecycle_unit(&c.instances[i], &c.id, true).await?;
+    assert!(
+        matches!(out, CompactOutcome::Published { tier: 2, .. }),
+        "{out:?}"
+    );
+    assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (0, false));
+    assert!(history_pack(&c.truth_manifest().await?).has_commit_graph);
+    check_truth(&c, std::slice::from_ref(&p)).await?;
     Ok(())
 }
 
