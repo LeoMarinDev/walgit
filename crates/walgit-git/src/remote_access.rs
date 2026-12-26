@@ -20,6 +20,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::time::{Instant, timeout_at};
 
 use crate::git_command::git_program;
+use crate::stop::task_failed;
 
 /// Name prefix of the directories of [`RemoteAccess`], for [`clear_leftovers`].
 pub const ACCESS_PREFIX: &str = "access-";
@@ -448,7 +449,7 @@ pub async fn clear_leftovers(parent: &Path, prefix: &'static str) -> std::io::Re
     let parent = parent.to_path_buf();
     tokio::task::spawn_blocking(move || clear_leftovers_blocking(&parent, prefix))
         .await
-        .map_err(std::io::Error::other)?
+        .map_err(task_failed)?
 }
 
 fn clear_leftovers_blocking(parent: &Path, prefix: &str) -> std::io::Result<()> {
@@ -597,7 +598,7 @@ impl RemoteAccess {
         let dir = timeout_at(req.deadline, create)
             .await
             .map_err(|_| RemoteError::Limit(Limit::Time))?
-            .map_err(std::io::Error::other)??;
+            .map_err(task_failed)??;
 
         let mut env = vec![("GIT_ALLOW_PROTOCOL", req.url.scheme.name().into())];
         let mut config = Vec::new();

@@ -2,6 +2,7 @@
 use std::sync::Arc;
 
 use prost::Message;
+use walgit_git::stop::task_failed;
 use walgit_proto::v1::{Checkpoint, CheckpointRef, Manifest, RefSnapshot};
 use walgit_store::{ObjectStoreExt, Prefixed, PutMode, StoreError, Version};
 
@@ -174,7 +175,7 @@ impl RepoHandle {
         let local = self.local.clone();
         let refs = tokio::task::spawn_blocking(move || local.refs_arc())
             .await
-            .map_err(|e| WalError::Corrupt(e.to_string()))??;
+            .map_err(task_failed)??;
         Ok((refs, manifest))
     }
 
@@ -184,7 +185,7 @@ impl RepoHandle {
         let local = self.local.clone();
         let refs = tokio::task::spawn_blocking(move || local.ref_view())
             .await
-            .map_err(|e| WalError::Corrupt(e.to_string()))??;
+            .map_err(task_failed)??;
         let config = self.validated_config_for_manifest(&manifest)?;
         Ok(FetchView {
             manifest,
@@ -225,7 +226,7 @@ impl RepoHandle {
         let local = self.local.clone();
         let refs = tokio::task::spawn_blocking(move || local.refs())
             .await
-            .map_err(|e| WalError::Corrupt(e.to_string()))??;
+            .map_err(task_failed)??;
         let mut snapshot: RefSnapshot = refs.into();
         snapshot.seq = manifest.head_seq;
         snapshot.object_format.clone_from(&manifest.object_format);

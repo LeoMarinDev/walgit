@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine;
 use futures::StreamExt;
 use gix_hash::ObjectId;
-use harness::Server;
+use harness::{Server, TestRepo, git_in};
 use prost::Message;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -6781,4 +6781,66 @@ async fn a_cache_cleanup_keeps_the_packs_of_a_unit() {
     // Only the pin kept them.
     let report = step("pass", registry.evict_idle()).await.unwrap();
     assert_eq!(report.evicted, 1, "{report:?}");
+}
+
+/// Pushes a new branch at a commit that the server has. With `damage`, the loaded pack
+/// index is bad, so the walk of the push panics.
+async fn push_new_branch(damage: bool) -> anyhow::Result<String> {
+    // An index of version 2: header, fanout table, IDs, checksums, offsets.
+    const TABLES: usize = 8 + 256 * 4;
+    let server = Server::start_with_tweak(|_| {}).await.unwrap();
+    server.put_repo("o", "panic").await.unwrap();
+    let url = server.repo_url("o", "panic");
+    let src = TestRepo::synthetic(1, 1).unwrap();
+    git_in(&src, &["push", "-q", &url, "main"]).unwrap();
+    let id = RepoId::new("o", "panic").unwrap();
+    let handle = server.state.registry.open(&id).await.unwrap();
+    let local = handle.local();
+    let mut indexes = Vec::new();
+    for pack in local.packs().unwrap() {
+        let idx = local.pack_path(&pack.checksum).with_extension("idx");
+        // Git writes a read-only file, and this test needs to change it.
+        let copy = idx.with_extension("copy");
+        std::fs::write(&copy, std::fs::read(&idx).unwrap()).unwrap();
+        std::fs::rename(&copy, &idx).unwrap();
+        indexes.push(idx);
+    }
+    assert!(!indexes.is_empty(), "the host must have a local pack");
+    // This examines each index. The server sees a later change in its map.
+    local.refresh().unwrap();
+    for idx in indexes.iter().filter(|_| damage) {
+        let bytes = std::fs::read(idx).unwrap();
+        let count = u32::from_be_bytes(bytes[TABLES - 4..TABLES].try_into().unwrap()) as usize;
+        // Each offset names an entry of a table that this index does not have.
+        let offsets = TABLES + count * (20 + 4);
+        let mut file = std::fs::OpenOptions::new().write(true).open(idx).unwrap();
+        file.seek(std::io::SeekFrom::Start(offsets as u64)).unwrap();
+        file.write_all(&vec![0xff; count * 4]).unwrap();
+    }
+    // A push without a new object does not open the index again.
+    git_in(&src, &["push", &url, "main:refs/heads/feature"])?;
+    git_in(&src, &["ls-remote", &url])
+}
+
+/// The client gets a fixed text, and the log gets the text of the panic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_report_hides_the_text_of_a_panic() {
+    Logs::get();
+    let answer = push_new_branch(true).await.unwrap_err().to_string();
+    assert!(!answer.contains("with message"), "{answer}");
+    let fixed = "connectivity: io error: task panicked";
+    assert!(answer.contains(fixed), "{answer}");
+    let log = Logs::get().text();
+    let mut lines = log.lines().filter(|l| l.contains("a task gave no result"));
+    assert!(
+        lines.any(|l| l.contains("with message")),
+        "no cause in the log"
+    );
+}
+
+/// The control of the test above: only the damage makes that push fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_of_a_new_branch_passes_with_a_good_index() {
+    let refs = push_new_branch(false).await.unwrap();
+    assert!(refs.contains("refs/heads/feature"), "{refs}");
 }

@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use gix_hash::ObjectId;
 use gix_object::Kind;
+use walgit_git::stop::task_failed;
 use walgit_wal::remote::Obj;
 use walgit_wal::{RemotePacks, Reporter};
 
@@ -142,7 +143,7 @@ impl Remote {
             (written, Ok(()))
         })
         .await
-        .map_err(|e| ApiError::Internal(format!("fault write task: {e}")))?;
+        .map_err(|e| ApiError::Internal(format!("fault write task: {}", task_failed(e))))?;
         if !written.is_empty() {
             self.faulted.lock().extend(written);
         }

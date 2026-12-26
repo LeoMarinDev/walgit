@@ -12,6 +12,7 @@ use std::time::Duration;
 use walgit_config::Config;
 use walgit_git::live_packs::{link_live_packs, live_packs};
 use walgit_git::remote_access::PrivateDir;
+use walgit_git::stop::task_failed;
 use walgit_git::{GitError, LocalRepo};
 use walgit_store::util::backoff;
 use walgit_wal::{AbsentRecord, PublicationView, ReadGuard, RepoHandle, WalError};
@@ -95,7 +96,7 @@ impl AuditView {
                 dir: Some(dir),
             })
         });
-        let made = made.await.map_err(|e| WalError::Corrupt(e.to_string()))?;
+        let made = made.await.map_err(task_failed)?;
         Ok(made?)
     }
 }

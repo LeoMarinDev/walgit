@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use walgit_proto::v1::{PackRef, RefSnapshot};
 
+use crate::stop::task_failed;
 use crate::{AbsentSet, GitError, LocalRepo, ObjectFormat, RepoId, ge, git_command};
 
 pub struct MaintenanceInput {
@@ -122,7 +123,7 @@ pub async fn reopen(
         })
     })
     .await
-    .map_err(ge)?
+    .map_err(task_failed)?
 }
 
 fn lock_attempt(root: &Path) -> Result<std::fs::File, GitError> {
@@ -239,7 +240,7 @@ pub async fn prepare<P: Send + 'static>(
         prepare_blocking(&source, &scratch_parent, packs, refs)
     })
     .await
-    .map_err(ge)?
+    .map_err(task_failed)?
 }
 
 fn prepare_blocking(

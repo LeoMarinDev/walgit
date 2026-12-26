@@ -10,6 +10,7 @@ use prost::Message;
 use walgit_git::AbsentSet;
 use walgit_git::content_rule::PathList;
 use walgit_git::object_links::verified_index;
+use walgit_git::stop::task_failed;
 use walgit_proto::keys;
 use walgit_proto::v1::{AbsentBlobs, AbsentBlobsRef, ContentRange, Manifest, PackRef};
 use walgit_store::ObjectStoreExt;
@@ -417,7 +418,7 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, WalError> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|e| WalError::Corrupt(e.to_string()))
+        .map_err(|e| task_failed(e).into())
 }
 
 #[cfg(test)]
@@ -571,6 +572,13 @@ mod tests {
             assert!(error.contains(reason), "{reason}: {error}");
             assert!(!error.contains("hidden-part"), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_a_record_task_has_a_fixed_text() {
+        let work = || -> () { panic!("private text") };
+        let error = blocking(work).await.unwrap_err().to_string();
+        assert_eq!(error, "task panicked");
     }
 
     #[tokio::test]

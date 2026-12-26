@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tracing::warn;
 
+use crate::stop::task_failed;
 use crate::{GitError, LocalRepo, ObjectId, ge, git_command};
 
 #[derive(Debug)]
@@ -273,6 +274,6 @@ impl LocalRepo {
             Ok(verified)
         })
         .await
-        .map_err(|e| GitError::Protocol(format!("bitmap task: {e}")))?
+        .map_err(task_failed)?
     }
 }

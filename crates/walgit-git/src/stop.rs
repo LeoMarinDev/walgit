@@ -39,6 +39,13 @@ impl Drop for Waiting {
     }
 }
 
+/// The error of a task that gave no result. The log gets the full cause with the text of
+/// a panic. The returned error has a fixed text, because it can go to a client.
+pub fn task_failed(e: tokio::task::JoinError) -> std::io::Error {
+    tracing::error!(error = %e, "a task gave no result");
+    e.into()
+}
+
 /// Runs `work` on a blocking thread. Its signal stops at `deadline` and when the caller
 /// drops this future. None is no time limit.
 pub async fn stoppable<T, E>(
@@ -56,5 +63,22 @@ where
     let _waiting = Waiting(Arc::clone(&signal.dropped));
     tokio::task::spawn_blocking(move || work(&signal))
         .await
-        .map_err(|e| GitError::from(std::io::Error::other(e)))?
+        .map_err(|e| GitError::from(task_failed(e)))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_task_has_a_fixed_text() {
+        let work = |_: &StopSignal| -> Result<(), GitError> { panic!("private text") };
+        let error = stoppable(None, work).await.unwrap_err();
+        assert_eq!(error.to_string(), "io error: task panicked");
+
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        let error = task_failed(task.await.unwrap_err());
+        assert_eq!(error.to_string(), "task was cancelled");
+    }
 }

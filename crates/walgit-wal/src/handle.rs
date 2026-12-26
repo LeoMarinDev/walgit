@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex as PLMutex, RwLock as PLRwLock};
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc};
 use tracing::Instrument;
+use walgit_git::stop::task_failed;
 use walgit_git::{LocalRepo, RepoId};
 use walgit_proto::v1::Manifest;
 use walgit_store::{Prefixed, Version};
@@ -1522,7 +1523,7 @@ impl RepoHandle {
             Ok(dir)
         })
         .await
-        .map_err(|e| WalError::Invalid(format!("output staging: {e}")))??;
+        .map_err(task_failed)??;
         let path = staging
             .path()
             .join(format!("pack-{}.pack", descriptor.checksum));

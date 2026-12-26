@@ -14,6 +14,7 @@ use walgit_proto::v1::{PackKind, PackRef};
 
 use crate::maintenance_input::MaintenanceInput;
 use crate::pack_groups::resolve_groups;
+use crate::stop::task_failed;
 use crate::{AbsentSet, GitError, RefSnapshotData, ge, git_command};
 
 /// Explicit worker resource headroom. Delta memory bounds the search window,
@@ -76,7 +77,7 @@ pub async fn plan(
 ) -> Result<SegmentPlan, GitError> {
     tokio::task::spawn_blocking(move || plan_blocking(input, selected, &refs, resources))
         .await
-        .map_err(ge)?
+        .map_err(task_failed)?
 }
 
 fn plan_blocking(
@@ -270,7 +271,7 @@ pub async fn step(
 ) -> Result<SegmentPlan, GitError> {
     tokio::task::spawn_blocking(move || step_blocking(plan, family, &tuning))
         .await
-        .map_err(ge)?
+        .map_err(task_failed)?
 }
 
 fn step_blocking(
@@ -415,7 +416,7 @@ pub async fn finish(plan: SegmentPlan) -> Result<SegmentedInput, GitError> {
         })
     })
     .await
-    .map_err(ge)?
+    .map_err(task_failed)?
 }
 
 /// One completed family's disposable output receipt. The server persists its
@@ -543,7 +544,7 @@ pub async fn resume(
         Ok(plan)
     })
     .await
-    .map_err(ge)?
+    .map_err(task_failed)?
 }
 
 // The input holds an exclusive OS lock. Keep only receipt output directories
@@ -898,7 +899,7 @@ pub async fn classify(plan: SegmentPlan) -> Result<(SegmentPlan, Classification)
         ))
     })
     .await
-    .map_err(ge)?
+    .map_err(task_failed)?
 }
 
 fn intersection_count(index: &gix_pack::index::File, list: &Path) -> Result<u64, GitError> {

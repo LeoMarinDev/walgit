@@ -9,6 +9,7 @@ use std::time::Instant;
 use dashmap::DashMap;
 use futures::StreamExt;
 use prost::Message;
+use walgit_git::stop::task_failed;
 use walgit_git::{LocalRepo, ObjectFormat, RepoId};
 use walgit_proto::WAL_FORMAT_VERSION;
 use walgit_proto::keys;
@@ -235,7 +236,7 @@ impl Registry {
             }
         })
         .await
-        .map_err(|e| WalError::Corrupt(format!("delete task: {e}")))?
+        .map_err(task_failed)?
     }
 
     /// CAS-create manifest.pb (`PutMode::Create`). Err(AlreadyExists) on 412.
@@ -408,7 +409,7 @@ impl Registry {
         let registry = Arc::clone(self);
         tokio::task::spawn_blocking(move || registry.evict_idle_blocking())
             .await
-            .map_err(|e| WalError::Corrupt(format!("cache eviction task: {e}")))?
+            .map_err(task_failed)?
     }
 
     fn evict_idle_blocking(&self) -> Result<EvictReport, WalError> {

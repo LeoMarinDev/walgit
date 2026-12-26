@@ -19,6 +19,7 @@ use crate::remote_access::{
     Limit, PrivateDir, RemoteAccess, RemoteCommand, RemoteError, base_command,
 };
 use crate::special_files::{self, SpecialFiles};
+use crate::stop::task_failed;
 use crate::{AbsentSet, GitError, IngestedPack, LocalRepo, ObjectId, RepoId};
 
 /// Name prefix of the directories of [`Scratch`], for
@@ -175,7 +176,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 ) -> Result<T, GitError> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(std::io::Error::other)?
+        .map_err(task_failed)?
 }
 
 /// Runs a local command to its end and returns its stdout.

@@ -19,7 +19,7 @@ use crate::content_rule::PathList;
 use crate::live_packs::{LivePack, empty_dir, link_live_packs};
 use crate::remote_access::{PrivateDir, base_command};
 use crate::special_files::{self, SpecialFiles};
-use crate::stop::{StopSignal, stoppable};
+use crate::stop::{StopSignal, stoppable, task_failed};
 use crate::{
     AbsentSet, GitError, IngestOptions, IngestedPack, Inner, LocalRepo, RefSnapshotData,
     RefsCached, ge, idx_object_count, peel_tip, refs_key,
@@ -682,7 +682,7 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, GitError> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(std::io::Error::other)?
+        .map_err(task_failed)?
 }
 
 #[cfg(test)]
@@ -713,5 +713,12 @@ mod tests {
         })?;
         assert!(!path.exists());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_a_step_has_a_fixed_text() {
+        let step = || -> Result<(), GitError> { panic!("private text") };
+        let error = blocking(step).await.unwrap_err();
+        assert_eq!(error.to_string(), "io error: task panicked");
     }
 }

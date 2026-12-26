@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use walgit_git::stop::task_failed;
 use walgit_proto::v1::PackRef;
 use walgit_store::Prefixed;
 
@@ -97,7 +98,7 @@ async fn one(
         }
     })
     .await
-    .map_err(|e| WalError::Corrupt(e.to_string()))??;
+    .map_err(task_failed)??;
     if let Some(index) = reuse {
         return Ok((pack, index));
     }
@@ -114,7 +115,7 @@ async fn one(
         }
     })
     .await
-    .map_err(|e| WalError::Corrupt(e.to_string()))??;
+    .map_err(task_failed)??;
     crate::sync::download_object(
         &store,
         &walgit_proto::keys::idx_key(&pack.checksum),
@@ -130,7 +131,7 @@ async fn one(
         Ok((pack, index))
     })
     .await
-    .map_err(|e| WalError::Corrupt(e.to_string()))?
+    .map_err(task_failed)?
 }
 
 /// Cold downloads run four at a time; cancellation aborts siblings. Temp names
@@ -173,7 +174,7 @@ pub(crate) async fn load(
         let Some(result) = tasks.join_next().await else {
             break;
         };
-        loaded.push(result.map_err(|e| WalError::Corrupt(e.to_string()))??);
+        loaded.push(result.map_err(task_failed)??);
         reporter.bar(
             "Validating pack indexes",
             loaded.len() as u64,
@@ -221,7 +222,7 @@ pub(crate) async fn reuse(
         Ok(true)
     })
     .await
-    .map_err(|e| WalError::Corrupt(e.to_string()))?
+    .map_err(task_failed)?
 }
 
 #[cfg(test)]

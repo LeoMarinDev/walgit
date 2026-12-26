@@ -34,7 +34,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::stop::{StopSignal, stoppable};
+use crate::stop::{StopSignal, stoppable, task_failed};
 pub use gix_hash::{self, ObjectId};
 use gix_object::{FindExt, FindHeader, Kind as ObjKind};
 use gix_traverse::tree::Visit as TreeVisit;
@@ -775,7 +775,7 @@ impl LocalRepo {
         let this = self.clone();
         tokio::task::spawn_blocking(move || this.refresh())
             .await
-            .map_err(|e| GitError::Protocol(format!("refresh task: {e}")))?
+            .map_err(task_failed)?
     }
 
     fn objects_pack_dir(&self) -> PathBuf {
@@ -904,7 +904,7 @@ impl LocalRepo {
         })
         .instrument(index_span.clone())
         .await
-        .map_err(|e| GitError::Io(std::io::Error::other(e)));
+        .map_err(task_failed);
         let _ = tokio::fs::remove_file(&tmp_path)
             .instrument(span.clone())
             .await;
@@ -994,7 +994,7 @@ impl LocalRepo {
         let rev_out = rev.clone();
         tokio::task::spawn_blocking(move || write_rev_from_idx(&idx, &rev_out, kind))
             .await
-            .map_err(|e| GitError::InvalidInput(format!("rev index task: {e}")))??;
+            .map_err(task_failed)??;
         self.refresh_async().await?;
         Ok(rev)
     }
@@ -1868,7 +1868,7 @@ impl LocalRepo {
         let tips = tips.to_vec();
         tokio::task::spawn_blocking(move || this.check_connectivity(&tips, stop_at_existing_refs))
             .await
-            .map_err(|e| GitError::Protocol(format!("connectivity task: {e}")))?
+            .map_err(task_failed)?
     }
 
     /// [`Self::check_connectivity_with`] on a blocking thread. The walk ends at
@@ -2397,7 +2397,7 @@ impl LocalRepo {
         let this = self.clone();
         tokio::task::spawn_blocking(move || this.write_history_midx_blocking())
             .await
-            .map_err(|e| GitError::Protocol(format!("midx task: {e}")))?
+            .map_err(task_failed)?
     }
 
     fn write_history_midx_blocking(&self) -> Result<(), GitError> {
@@ -2777,7 +2777,7 @@ impl LocalRepo {
             child.wait_with_output().map_err(GitError::Io)
         })
         .await
-        .map_err(|e| GitError::Io(std::io::Error::other(e)))??;
+        .map_err(task_failed)??;
         Ok(res)
     }
 

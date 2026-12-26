@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use gix_hash::ObjectId;
+use walgit_git::stop::task_failed;
 use walgit_proto::v1::{Manifest, PackRef, RefSnapshot};
 
 use crate::{RepoHandle, WalError, classification::same_pack_bytes, progress::Reporter};
@@ -141,7 +142,7 @@ impl ReplacementInventory {
             Ok(self)
         })
         .await
-        .map_err(|e| WalError::Corrupt(e.to_string()))?
+        .map_err(task_failed)?
     }
 
     fn indexes_of(&self, checksums: &[String]) -> Vec<&gix_pack::index::File> {

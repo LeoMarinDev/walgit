@@ -37,6 +37,7 @@ use gix_pack::data::output::count;
 use gix_pack::data::output::entry;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+use crate::stop::task_failed;
 use crate::{
     GitError, LocalRepo, PackFilter, UploadPackRequest, UploadPackStats, ge, parse_filter, pkt,
 };
@@ -389,9 +390,7 @@ impl LocalRepo {
             bytes += chunk.len() as u64;
             sink.data(&chunk).await?;
         }
-        let num_objects = generator
-            .await
-            .map_err(|e| GitError::Protocol(format!("pack generator panicked: {e}")))??;
+        let num_objects = generator.await.map_err(task_failed)??;
         tracing::debug!(
             enumerate_ms = u64::try_from(t_enum.as_millis()).unwrap_or(u64::MAX),
             total_ms = u64::try_from(t_start.elapsed().as_millis()).unwrap_or(u64::MAX),

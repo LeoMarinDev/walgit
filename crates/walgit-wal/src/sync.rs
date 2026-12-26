@@ -6,6 +6,7 @@ use crate::error::WalError;
 use crate::store_proto::{get_message, get_message_if_changed};
 use tracing::Instrument;
 use walgit_git::LocalRepo;
+use walgit_git::stop::task_failed;
 use walgit_proto::keys;
 use walgit_proto::v1::{EntryKind, LogEntry, Manifest, PackRef};
 use walgit_store::{GetOptions, GetResult, ObjectStore, Prefixed, Version};
@@ -455,7 +456,7 @@ pub(crate) async fn download_object(
                 let n = bytes.len() as u64;
                 tokio::task::spawn_blocking(move || file.write_all_at(&bytes, start))
                     .await
-                    .map_err(|e| WalError::Corrupt(format!("write task failed: {e}")))??;
+                    .map_err(task_failed)??;
                 report(n);
                 Ok::<(), WalError>(())
             }
@@ -781,7 +782,7 @@ pub(crate) async fn reconcile_packs_inner(
     // write without it.
     let mut downloads = Ok(());
     for t in tasks {
-        let end = t.await.map_err(|e| WalError::Corrupt(e.to_string()));
+        let end = t.await.map_err(|e| WalError::from(task_failed(e)));
         downloads = downloads.and(end.flatten());
     }
     downloads?;
@@ -858,7 +859,7 @@ pub(crate) async fn reconcile_packs_inner(
                 (refs, pin)
             })
             .await
-            .map_err(|e| WalError::Corrupt(format!("MIDX refs: {e}")))?;
+            .map_err(task_failed)?;
             let refs = refs?;
             if let Some(commit) = refs.refs.iter().find(|r| r.name.starts_with("refs/heads/")) {
                 let oid = gix_hash::ObjectId::from_hex(commit.oid.as_bytes())

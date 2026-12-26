@@ -16,7 +16,7 @@ use walgit_git::content_rule::{PathList, select_contents};
 use walgit_git::live_packs::{LivePack, live_packs};
 use walgit_git::push_filter::{PushScratch, PushSelection, ReceivedPack, in_live_packs};
 use walgit_git::receive::ReceiveCaps;
-use walgit_git::stop::stoppable;
+use walgit_git::stop::{stoppable, task_failed};
 use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, LocalRepo, RefSnapshotData};
 use walgit_proto::v1::{Manifest, RefTransaction};
 use walgit_store::util::backoff;
@@ -276,7 +276,7 @@ impl<'a> Push<'a> {
             let found = tokio::task::spawn_blocking(move || live_packs(&repo, &named.packs));
             let found = found
                 .await
-                .map_err(|e| ApiError::Internal(format!("live packs: {e}")))?;
+                .map_err(|e| ApiError::Internal(format!("live packs: {}", task_failed(e))))?;
             match found {
                 Ok(packs) => {
                     return Ok(Live {

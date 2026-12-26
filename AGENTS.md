@@ -110,6 +110,8 @@ machines whose "disk" is 20 GiB of tmpfs, next to a long tail of small repositor
   must be public, or the host must be in `content_fetch.private_hosts` (host-only, empty by default; only such a host
   can use `http`). `git` and `ssh` get the checked addresses and ask no resolver again. A redirect is an error, and a
   proxy has no effect. A credential is never in an argument, a log line, an error or a `Debug` output.
+- **The error of a task** (`JoinError`) goes through `walgit_git::stop::task_failed`, so a client never gets the text
+  of a panic. The log has the full cause.
 - Tests never write the user's global git config (private `GIT_CONFIG_GLOBAL`, `tests/lib-auth.sh`).
 
 ### 1.4 Requirements (the bar)

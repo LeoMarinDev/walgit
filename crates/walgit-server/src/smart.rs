@@ -10,6 +10,7 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use walgit_git::stop::task_failed;
 
 use crate::AppState;
 use crate::error::ApiError;
@@ -1083,7 +1084,7 @@ async fn receive_pack_process(
                         .map_or(Ok(()), |t| Err(format!("missing object {t}")))
                 })
                 .await
-                .map_err(|e| ApiError::Internal(format!("tip check: {e}")))?
+                .map_err(|e| ApiError::Internal(format!("tip check: {}", task_failed(e))))?
             };
             if let Err(msg) = verdict {
                 // Every refusal names the reason on each ref: `unpack ng`
