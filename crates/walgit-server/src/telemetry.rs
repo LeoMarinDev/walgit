@@ -692,6 +692,69 @@ mod tests {
         );
     }
 
+    /// A pooled connection outlives the request that opened it, so its task must
+    /// not hold the span of that request. With its feature `tracing`, `hyper-util`
+    /// 0.1.20 starts the task inside the current span: a 7 ms request then logged
+    /// `elapsed_ms = 243279`. Cargo unifies features, so any dependency can turn
+    /// the feature on again.
+    #[tokio::test]
+    async fn pooled_connection_does_not_hold_the_span_of_its_first_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing::Instrument;
+        use tracing_subscriber::prelude::*;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        // Answers each request on one connection and never closes it.
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            while sock.read(&mut buf).await.unwrap() > 0 {
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let sink = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let layer = CloudLoggingLayer::with_sink(sink.clone());
+        // The test runtime has one thread, so spawned tasks see this subscriber too.
+        // INFO as in production: the trace events of the HTTP client are not records.
+        let _guard = tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::LevelFilter::INFO)
+            .with(layer)
+            .set_default();
+
+        // The server accepts one connection. Without its reuse, a request gets no
+        // answer, so the limit makes the test fail and not hang.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        for name in ["first", "second"] {
+            let span = tracing::info_span!("http.request", name);
+            let body = async { client.get(&url).send().await?.text().await }
+                .instrument(span)
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+        }
+
+        assert!(!server.is_finished(), "the connection is still in the pool");
+        let closed: Vec<_> = sink
+            .lock()
+            .iter()
+            .filter(|r| r["message"] == "http.request")
+            .map(|r| r["name"].clone())
+            .collect();
+        assert_eq!(
+            closed,
+            ["first", "second"],
+            "each span closes with its request, not with the connection"
+        );
+    }
+
     #[test]
     fn ids_have_expected_shape() {
         assert_eq!(generate_span_id().len(), 16);
