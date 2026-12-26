@@ -2643,29 +2643,42 @@ impl LocalRepo {
 
     /// Full `git fsck` of the local copy, streaming every output line (stdout
     /// and stderr, interleaved by arrival) to `on_line`. `connectivity_only`
-    /// skips object content checks (much faster on big repos). Returns the
-    /// number of problem lines git printed; `Err` only when git itself failed
-    /// to run.
+    /// skips the content checks of packed objects (much faster on big repos).
+    /// Returns the number of problem lines git printed; `Err` only when git
+    /// itself failed to run.
     pub async fn fsck_streaming(
         &self,
         connectivity_only: bool,
         mut on_line: impl FnMut(String) + Send,
     ) -> Result<FsckReport, GitError> {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut args = vec![
-            "fsck",
-            "--full",
-            "--strict",
-            "--no-progress",
-            "--no-dangling",
-        ];
-        if connectivity_only {
-            args.push("--connectivity-only");
+        if !connectivity_only {
+            return self.fsck_run(&["--full", "--strict"], &mut on_line).await;
         }
+        let objects = ["--full", "--strict", "--connectivity-only"];
+        let mut report = self.fsck_run(&objects, &mut on_line).await?;
+        // From Git 2.56, `--connectivity-only` does not check `.rev`, `.bitmap`, the multi-pack
+        // index and the commit-graph. `--no-full` does, and it does not check the packs.
+        let files = self.fsck_run(&["--no-full"], &mut on_line).await?;
+        report.ok &= files.ok;
+        report.problems += files.problems;
+        // The codes are bit sets. A signal has no code.
+        let codes = report.exit_code.zip(files.exit_code);
+        report.exit_code = codes.map(|(objects, files)| objects | files);
+        Ok(report)
+    }
+
+    /// One `git fsck` with the flags `mode`.
+    async fn fsck_run(
+        &self,
+        mode: &[&str],
+        on_line: &mut (impl FnMut(String) + Send),
+    ) -> Result<FsckReport, GitError> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
         let mut child = tokio::process::Command::from(git_command())
             .current_dir(&self.inner.path)
             .env("GIT_DIR", &self.inner.path)
-            .args(&args)
+            .args(["fsck", "--no-progress", "--no-dangling"])
+            .args(mode)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

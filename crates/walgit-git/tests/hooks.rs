@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 //! No hook of a repository directory starts, also if a file is in its `hooks/`
-//! or its configuration names another directory.
+//! or its configuration names another directory or defines a hook.
 
 mod common;
 
@@ -68,6 +68,26 @@ impl Traps {
         );
     }
 
+    /// Hooks that the configuration of the repository defines. Git 2.54 is the first version that
+    /// has them, so the result is `false` for an earlier Git.
+    fn define(&self, git_dir: &Path) -> bool {
+        use std::io::Write as _;
+        let version = run_git(git_dir, &["version"]);
+        let mut numbers = version.split(['.', ' ']).filter_map(|n| n.parse().ok());
+        let version: (u32, u32) = (numbers.next().unwrap(), numbers.next().unwrap());
+        let config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(git_dir.join("config"));
+        let (mut config, log) = (config.unwrap(), self.log());
+        for name in HOOKS {
+            let command = format!("echo {name} >> '{}'; :", log.display());
+            let text =
+                format!("[hook \"trap-{name}\"]\n\tevent = {name}\n\tcommand = \"{command}\"\n");
+            config.write_all(text.as_bytes()).unwrap();
+        }
+        version >= (2, 54)
+    }
+
     fn started(&self) -> String {
         std::fs::read_to_string(self.log()).unwrap_or_default()
     }
@@ -113,14 +133,25 @@ async fn a_serving_copy_starts_no_hook() {
     let (root, src) = (tempfile::tempdir().unwrap(), SourceRepo::new());
     let repo = serving_copy(root.path(), &src).await;
     let head = src.head();
-    for (step, by_config) in [("planted", false), ("configured", true)] {
+    for step in ["planted", "configured", "defined"] {
         let traps = Traps::new();
-        if by_config {
-            traps.configure(repo.path());
-        } else {
-            traps.plant(repo.path());
+        let active = match step {
+            "planted" => {
+                traps.plant(repo.path());
+                true
+            }
+            "configured" => {
+                traps.configure(repo.path());
+                true
+            }
+            _ => {
+                run_git(repo.path(), &["config", "core.hooksPath", "/dev/null"]);
+                traps.define(repo.path())
+            }
+        };
+        if active {
+            traps.assert_active(repo.path(), &head);
         }
-        traps.assert_active(repo.path(), &head);
 
         let name = format!("refs/heads/{step}");
         repo.apply_ref_txn(&set(&name, &head), true).unwrap();
@@ -147,15 +178,25 @@ async fn a_follow_starts_no_hook() {
         .await
         .unwrap();
 
-    let traps = Traps::new();
-    traps.plant(&scratch);
-    traps.assert_active(&scratch, &first);
-    for token in [None, Some("t")] {
-        src.commit_file("file2.txt", &format!("{token:?}\n"), "next");
-        follow::fetch_refs(upstream, token, &objects, &have, &refs, &scratch)
-            .await
-            .unwrap();
-        assert_eq!(traps.started(), "", "{token:?}");
+    for defined in [false, true] {
+        let traps = Traps::new();
+        let active = if defined {
+            std::fs::remove_dir_all(scratch.join("hooks")).unwrap();
+            traps.define(&scratch)
+        } else {
+            traps.plant(&scratch);
+            true
+        };
+        if active {
+            traps.assert_active(&scratch, &first);
+        }
+        for token in [None, Some("t")] {
+            src.commit_file("file2.txt", &format!("{defined} {token:?}\n"), "next");
+            follow::fetch_refs(upstream, token, &objects, &have, &refs, &scratch)
+                .await
+                .unwrap();
+            assert_eq!(traps.started(), "", "{defined} {token:?}");
+        }
     }
 }
 

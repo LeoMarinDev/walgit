@@ -86,6 +86,8 @@ pub async fn fetch_objects_as_pack(
             "fetch",
             "--no-tags",
             "--no-write-fetch-head",
+            // A detached maintenance process must not work in a scratch that this function reads.
+            "--no-auto-gc",
             "--quiet",
             "--depth=1",
             upstream,

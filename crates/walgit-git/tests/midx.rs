@@ -152,9 +152,16 @@ async fn a_tip_without_its_own_bitmap_keeps_the_index() {
 #[tokio::test]
 async fn only_a_stale_index_lock_is_removed() {
     let root = tempfile::tempdir().unwrap();
-    let (repo, [_, last], packs) = one_pack(root.path(), 2).await;
+    let (repo, [_, last], mut packs) = one_pack(root.path(), 2).await;
     let commit = last.parse().unwrap();
     repo.write_verified_midx(&packs, commit, ()).await.unwrap();
+    // One more pack: with the same packs, Git 2.98.0 keeps the index and does not take the lock.
+    let tree = format!("{last}^{{tree}}");
+    let next = ["commit-tree", "-p", &last, "-m", "next", &tree];
+    let next = common::run_git(repo.path(), &next);
+    common::run_git(repo.path(), &["update-ref", "refs/heads/main", next.trim()]);
+    let pack = common::run_git(repo.path(), &["pack-objects", "--all", "objects/pack/pack"]);
+    packs.push(pack.trim().parse().unwrap());
     let lock = repo.path().join("objects/pack/multi-pack-index.lock");
     let file = std::fs::File::create(&lock).unwrap();
     assert!(repo.write_verified_midx(&packs, commit, ()).await.is_err());
@@ -183,6 +190,45 @@ async fn only_a_stale_index_lock_is_removed_for_a_history_pack() {
     file.set_modified(old).unwrap();
     repo.write_history_midx().await.unwrap();
     assert!(repo.path().join("objects/pack/multi-pack-index").is_file());
+}
+
+/// The maintenance loop runs only this mode. From Git 2.56, `--connectivity-only` ignores these files.
+#[tokio::test]
+async fn an_audit_of_the_connectivity_finds_damage_beside_the_packs() {
+    let root = tempfile::tempdir().unwrap();
+    let (repo, [_, last], packs) = one_pack(root.path(), 2).await;
+    let pack = packs.first().unwrap();
+    let index = repo.write_verified_midx(&packs, last.parse().unwrap(), ());
+    let bitmap = index.await.unwrap().bitmap_path;
+    let rev = repo.pack_path(pack).with_extension("rev");
+    if !rev.exists() {
+        repo.write_rev_index(pack).await.unwrap();
+    }
+    common::run_git(repo.path(), &["commit-graph", "write", "--reachable"]);
+    let objects = repo.path().join("objects");
+    let report = repo.fsck_streaming(true, |_| {}).await.unwrap();
+    assert!(report.ok && report.exit_code == Some(0), "{report:?}");
+
+    for file in [
+        rev,
+        bitmap,
+        objects.join("pack/multi-pack-index"),
+        objects.join("info/commit-graph"),
+    ] {
+        let good = std::fs::read(&file).unwrap();
+        let mut damaged = good.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        // Git makes these files read-only.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, damaged).unwrap();
+        let mut log = Vec::new();
+        let report = repo.fsck_streaming(true, |line| log.push(line)).await;
+        let report = report.unwrap();
+        assert!(!report.ok, "{}: {log:#?}", file.display());
+        assert_ne!(report.exit_code, Some(0), "{}: {log:#?}", file.display());
+        std::fs::write(&file, good).unwrap();
+    }
+    assert!(repo.fsck_streaming(true, |_| {}).await.unwrap().ok);
 }
 
 /// A `git` first in `PATH`. A file beside it selects each fault:

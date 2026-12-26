@@ -91,6 +91,16 @@
         };
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
+        # The version of Containerfile. nixpkgs is behind it, and its tests of git take long.
+        git = pkgs.git.overrideAttrs (_: rec {
+          version = "2.98.0";
+          src = pkgs.fetchurl {
+            url = "https://www.kernel.org/pub/software/scm/git/git-${version}.tar.xz";
+            sha256 = "e47d8a27b093a7f1c3bb7dd0b11af9a9f187b14b62349033f45e7e3c7ad15725";
+          };
+          doInstallCheck = false;
+        });
+
         walgit = craneLib.buildPackage (commonArgs // {
           inherit cargoArtifacts;
           env.WALGIT_BUILD_SHA = self.shortRev or self.dirtyShortRev or "dev";
@@ -102,7 +112,7 @@
           nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
           postInstall = ''
             for b in walgit walgit-server; do
-              wrapProgram "$out/bin/$b" --prefix PATH : ${lib.makeBinPath [ pkgs.git pkgs.git-lfs pkgs.openssh pkgs.coreutils ]}
+              wrapProgram "$out/bin/$b" --prefix PATH : ${lib.makeBinPath [ git pkgs.git-lfs pkgs.openssh pkgs.coreutils ]}
             done
           '';
           meta = {
@@ -115,7 +125,7 @@
         image = pkgs.dockerTools.buildLayeredImage {
           name = "walgit";
           tag = version;
-          contents = [ walgit pkgs.git pkgs.git-lfs pkgs.openssh pkgs.cacert pkgs.tini pkgs.dockerTools.binSh pkgs.coreutils ];
+          contents = [ walgit git pkgs.git-lfs pkgs.openssh pkgs.cacert pkgs.tini pkgs.dockerTools.binSh pkgs.coreutils ];
           extraCommands = ''
             mkdir -p etc/walgit tmp
             chmod 1777 tmp

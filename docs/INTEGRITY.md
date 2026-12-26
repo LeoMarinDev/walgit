@@ -29,11 +29,12 @@ closure:
 ## 2. Audit: the `fsck` unit (✅ 2026-08-21)
 Lowest-priority maintainer unit (`maintenance.fsck_interval`, default 7 d; 0 = off), only on a host whose copy
 holds the whole pack set (`packs_fit()` — the SSD host for a large repository; never over a linked/remote base). Runs
-`git fsck --connectivity-only --no-dangling` (`ops.rs` `fsck`, `connectivity=1`) and writes the verdict to
-**`repos/<o>/<r>/fsck.pb`** (`FsckReport {seq, at, host, missing[≤100 k], missing_total, problems, elapsed_secs,
-repaired_seq}`; overwritten, not WAL). Missing objects are a *finding* (unit ok, plan shows `repair` next), corrupt
-objects a failure. Gauge `walgit_repo_missing_objects{repo}` is set from the report on every pass. Due when: never
-audited, older than the interval, or a repair landed since (`repaired_seq > 0` → re-verify). Manual: `POST
+`git fsck --connectivity-only --no-dangling` (`ops.rs` `fsck`, `connectivity=1`), then `git fsck --no-full` for the
+`.rev`, `.bitmap`, multi-pack index and commit-graph files, which the first command ignores from Git 2.56. It writes
+the verdict to **`repos/<o>/<r>/fsck.pb`** (`FsckReport {seq, at, host, missing[≤100 k], missing_total, problems,
+elapsed_secs, repaired_seq}`; overwritten, not WAL). Missing objects are a *finding* (unit ok, plan shows `repair`
+next), corrupt objects a failure. Gauge `walgit_repo_missing_objects{repo}` is set from the report on every pass. Due
+when: never audited, older than the interval, or a repair landed since (`repaired_seq > 0` → re-verify). Manual: `POST
 /{o}/{r}/api/ops/fsck` with `connectivity=1` (WAL page) writes the same report. the monorepo on the SSD host: ~10 min.
 
 With an absent-blob record (D50) the audit reads a private repository and not the serving copy (`audit_view.rs`). It is

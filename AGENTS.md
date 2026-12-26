@@ -564,9 +564,10 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
 - **D54 (2026-12-25): No hook starts.** Pushed content is only data and never reaches `hooks/` of a serving copy.
   But `update-ref`, `pack-refs` and `fetch` start `reference-transaction` if a file with this name is there, for
   example after a restore of a cache directory. So `git_command` in `walgit-git` is the only place that starts
-  `git`, and it gives `-c core.hooksPath=/dev/null`. An argument wins over the configuration of the repository and
-  over `GIT_CONFIG_*` of the host, which the follow and the mirror replace. Each `init` has an empty
-  `--template=`, so a new repository has no `hooks/`. A test refuses a direct start of `git` in production code.
+  `git`, and it gives `-c core.hooksPath=/dev/null` (D61 adds the hooks of the configuration). An argument wins
+  over the configuration of the repository and over `GIT_CONFIG_*` of the host, which the follow and the mirror
+  replace. Each `init` has an empty `--template=`, so a new repository has no `hooks/`. A test refuses a direct
+  start of `git` in production code.
 
 - **D55 (2026-12-25): A due fold comes before a classification.** Each push adds a pack without a class, so a
   planner that classifies first never folds under a constant load, and the pack count grows without a limit. A
@@ -660,6 +661,15 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Rejected.** A waiting place in the task registry: a restart loses it, and a wait for the lease of another
     host needs a guessed limit. A separate object: each plan needs one more GET, and one CAS cannot change two
     objects. A log entry: one more PUT, and one more GET for each reader. The log thus has no history of requests.
+
+- **D61 (2026-12-26): Each hook event is off by its name.** From Git 2.54, the configuration can define a hook
+  (`hook.<name>.event`, `hook.<name>.command`), and `core.hooksPath` does not stop it. Git has no setting that
+  stops all of them. So `git_command` also gives `-c hook.<event>.enabled=false` for each event of `githooks(5)`.
+  Git before 2.98 does not stop hook files with this setting, so both settings stay. Git 2.54 has the new hooks
+  and not the switch for an event, so do not use 2.54. A limit stays: a configuration that also has
+  `hook.<event>.command` makes Git ignore the switch. A person who can write the configuration of a repository
+  can start a program in other ways too, so this is not a new right. For a new version of Git, compare
+  `Documentation/githooks.adoc` with `HOOK_EVENTS`.
 
 ## 5. Working rules
 
