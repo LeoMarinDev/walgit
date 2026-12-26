@@ -337,6 +337,9 @@ pub struct Outcome {
     pub packs: Vec<String>,
     pub superseded: usize,
     pub tier: u32,
+    /// The unit replaced all packs. A resumed unit does the work of its journal, not the
+    /// work of the request.
+    pub whole_cut: bool,
     pub resumed: bool,
 }
 
@@ -619,6 +622,7 @@ pub async fn run(
         .await
         .ok()
         .and_then(|b| serde_json::from_slice::<Journal>(&b).ok());
+    let whole_cut = matches!(work, Work::FirstFreeze | Work::Resegment);
     let mut resumed = false;
     let mut restored = None;
     if let Some(journal) = old {
@@ -629,6 +633,11 @@ pub async fn run(
                     .canonicalize()?
                     .starts_with(root.canonicalize()?),
                 "scratch root outside lifecycle directory"
+            );
+            // A whole cut reads all packs, so the result of a smaller unit saves it no work.
+            ensure!(
+                journal.global || !whole_cut,
+                "a whole cut replaces the stopped smaller unit"
             );
             let captured = compatible(&journal, &current, &tuning)?;
             // The record of the captured packs, which can be older than the current one.
@@ -709,7 +718,6 @@ pub async fn run(
             Work::Classify(_) | Work::RepairCoverage => 0,
             _ => 2,
         };
-        let global = matches!(work, Work::FirstFreeze | Work::Resegment);
         let mut input = maintenance_input::prepare(
             handle.local().path().to_path_buf(),
             root,
@@ -742,7 +750,7 @@ pub async fn run(
             tuning,
             selected,
             tier,
-            global,
+            global: whole_cut,
             metadata: matches!(work, Work::Classify(_) | Work::RepairCoverage),
             receipts: Vec::new(),
         };
@@ -968,6 +976,7 @@ pub async fn run(
         packs: outputs.into_keys().collect(),
         superseded: journal.selected.len(),
         tier: journal.tier,
+        whole_cut: journal.global,
         resumed,
     };
     drop(finished);
@@ -1091,6 +1100,7 @@ async fn repair_metadata(
         packs: updates.into_iter().map(|p| p.checksum).collect(),
         superseded: 0,
         tier: 0,
+        whole_cut: false,
         resumed: false,
     })
 }

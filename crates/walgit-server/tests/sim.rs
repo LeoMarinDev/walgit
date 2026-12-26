@@ -3944,11 +3944,408 @@ async fn a_stopped_base_rebuild_does_not_stop_the_next_unit() -> Result<()> {
 
     let out = lifecycle_unit(&c.instances[i], &c.id, true).await?;
     assert!(
-        matches!(out, CompactOutcome::Published { tier: 2, .. }),
+        matches!(
+            out,
+            CompactOutcome::Published {
+                rebuild_base: true,
+                tier: 2,
+                ..
+            }
+        ),
         "{out:?}"
     );
     assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (0, false));
     assert!(history_pack(&c.truth_manifest().await?).has_commit_graph);
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
+/// A base rebuild does not finish a stopped smaller unit in place of its own work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_rebuild_replaces_a_stopped_smaller_unit() -> Result<()> {
+    use walgit_server::ops::CompactOutcome;
+    use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER};
+    let _slot = ABORT_SLOT.lock().await;
+    // The first unit gives the packs their class, and the second one is a fold.
+    for (seed, classified, phase) in [(1410, false, Phase::Prepared), (1411, true, Phase::Step)] {
+        let mut c = Cluster::new(seed, 1).await?;
+        let i = c.add_instance("ssd", &disk_cache_with_graph);
+        let mut p = Pusher::new(0);
+        for _ in 0..4 {
+            push_file(&mut p, &c.instances[i], &c.id, false).await?;
+        }
+        if classified {
+            lifecycle_unit(&c.instances[i], &c.id, false).await?;
+        }
+        *TEST_ABORT_AFTER.lock() = Some((c.id.to_string(), phase));
+        let stopped = lifecycle_unit(&c.instances[i], &c.id, false).await;
+        *TEST_ABORT_AFTER.lock() = None;
+        assert!(stopped.is_err(), "{phase:?}");
+        assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (1, true));
+
+        let (out, log) = rebuild_attempt(&c, i).await;
+        let out = out.with_context(|| log.join("\n"))?;
+        let CompactOutcome::Published {
+            rebuild_base: true,
+            tier: 2,
+            ..
+        } = out
+        else {
+            bail!("{phase:?}: {out:?}")
+        };
+        let manifest = c.truth_manifest().await?;
+        assert!(manifest.packs.iter().all(|p| p.tier == 2), "{phase:?}");
+        assert!(history_pack(&manifest).has_commit_graph, "{phase:?}");
+        assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (0, false));
+        check_truth(&c, std::slice::from_ref(&p)).await?;
+    }
+    Ok(())
+}
+
+/// A stopped fold keeps its progress for the next normal unit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_normal_unit_resumes_a_stopped_fold() -> Result<()> {
+    use walgit_server::ops::{CompactOutcome, CompactRequest, compact_repo};
+    use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER};
+    let _slot = ABORT_SLOT.lock().await;
+    let mut c = Cluster::new(1412, 1).await?;
+    let i = c.add_instance("ssd", &disk_cache_with_graph);
+    let mut p = Pusher::new(0);
+    for _ in 0..4 {
+        push_file(&mut p, &c.instances[i], &c.id, false).await?;
+    }
+    let classified = lifecycle_unit(&c.instances[i], &c.id, false).await?;
+    assert!(
+        matches!(
+            classified,
+            CompactOutcome::Published {
+                rebuild_base: false,
+                tier: 0,
+                ..
+            }
+        ),
+        "{classified:?}"
+    );
+    *TEST_ABORT_AFTER.lock() = Some((c.id.to_string(), Phase::Step));
+    let stopped = lifecycle_unit(&c.instances[i], &c.id, false).await;
+    *TEST_ABORT_AFTER.lock() = None;
+    assert!(stopped.is_err());
+
+    let h = c.instances[i].open(&c.id).await?;
+    let lines = std::sync::Mutex::new(Vec::new());
+    let log = |l: String| lines.lock().unwrap().push(l);
+    let out = compact_repo(&h, CompactRequest::default(), &log).await?;
+    let lines = lines.into_inner().unwrap().join("\n");
+    assert!(
+        matches!(
+            out,
+            CompactOutcome::Published {
+                rebuild_base: false,
+                tier: 1,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert!(lines.contains("resumed validated"), "{lines}");
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
+/// A fold stops with one output live beside its inputs. The base rebuild makes the same pack
+/// again, and it must replace the inputs and the output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_rebuild_replaces_a_fold_with_a_live_output() -> Result<()> {
+    use walgit_server::ops::{CompactOutcome, CompactRequest, compact_repo};
+    let _slot = ABORT_SLOT.lock().await;
+    let mut c = Cluster::new(1413, 1).await?;
+    let i = c.add_instance("ssd", &disk_cache_with_graph);
+    let mut p = Pusher::new(0);
+    for _ in 0..4 {
+        push_file(&mut p, &c.instances[i], &c.id, false).await?;
+    }
+    lifecycle_unit(&c.instances[i], &c.id, false).await?;
+    let h = c.instances[i].open(&c.id).await?;
+    let link = &c.instances[i].link;
+    let refuse_manifest = |line: String| {
+        if line.starts_with("committed additive pack") {
+            let refused = FaultPlan {
+                p_err_before: 1.0,
+                ..Default::default()
+            };
+            link.set(refused.with_only(&["manifest.pb"]));
+        }
+    };
+    let stopped = compact_repo(&h, CompactRequest::default(), &refuse_manifest).await;
+    link.heal();
+    assert!(stopped.is_err(), "{stopped:?}");
+    let tiers = |m: &Manifest| m.packs.iter().map(|p| p.tier).collect::<Vec<_>>();
+    let beside = tiers(&c.truth_manifest().await?);
+    assert_eq!(beside.iter().filter(|t| **t == 0).count(), 4, "{beside:?}");
+    assert_eq!(beside.iter().filter(|t| **t == 1).count(), 1, "{beside:?}");
+
+    let (out, log) = rebuild_attempt(&c, i).await;
+    let out = out.with_context(|| log.join("\n"))?;
+    let CompactOutcome::Published {
+        rebuild_base: true,
+        tier: 2,
+        ..
+    } = out
+    else {
+        bail!("{out:?}")
+    };
+    let manifest = c.truth_manifest().await?;
+    assert!(
+        manifest.packs.iter().all(|p| p.tier == 2),
+        "{:?}",
+        tiers(&manifest)
+    );
+    assert!(history_pack(&manifest).has_commit_graph);
+    assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (0, false));
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
+/// A freeze writes tier 2, but it rewrites one pack. The outcome does not name a whole cut, and
+/// a base rebuild replaces a stopped freeze.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_freeze_is_not_a_whole_cut() -> Result<()> {
+    use walgit_server::ops::CompactOutcome;
+    use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER, Work, plan};
+    let _slot = ABORT_SLOT.lock().await;
+    let mut c = Cluster::new(1416, 1).await?;
+    let i = c.add_instance("ssd", &|cfg| {
+        disk_cache_with_graph(cfg);
+        cfg.packfile_uri.uri_min_bytes = bytesize::ByteSize::b(1);
+        cfg.packs.freeze_when_settled = Duration::from_millis(1);
+    });
+    let mut p = Pusher::new(0);
+    for _ in 0..4 {
+        push_file(&mut p, &c.instances[i], &c.id, false).await?;
+    }
+    // The classification and the fold leave one history pack and one blob pack at tier 1.
+    for _ in 0..2 {
+        lifecycle_unit(&c.instances[i], &c.id, false).await?;
+    }
+    let folded = c.truth_manifest().await?;
+    assert_eq!(folded.packs.len(), 2);
+    assert!(folded.packs.iter().all(|p| p.tier == 1));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let h = c.instances[i].open(&c.id).await?;
+    let cfg = h.validated_effective_config()?;
+    let next = |m: &Manifest| plan(m, &cfg, std::time::SystemTime::now());
+
+    let work = next(&folded);
+    assert!(matches!(work, Some(Work::Freeze(_))), "{work:?}");
+    let out = lifecycle_unit(&c.instances[i], &c.id, false).await?;
+    assert!(
+        matches!(
+            out,
+            CompactOutcome::Published {
+                rebuild_base: false,
+                tier: 2,
+                superseded: 1,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+
+    let work = next(&c.truth_manifest().await?);
+    assert!(matches!(work, Some(Work::Freeze(_))), "{work:?}");
+    *TEST_ABORT_AFTER.lock() = Some((c.id.to_string(), Phase::Step));
+    let stopped = lifecycle_unit(&c.instances[i], &c.id, false).await;
+    *TEST_ABORT_AFTER.lock() = None;
+    assert!(stopped.is_err());
+    assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (1, true));
+    let (out, log) = rebuild_attempt(&c, i).await;
+    let out = out.with_context(|| log.join("\n"))?;
+    assert!(
+        matches!(
+            out,
+            CompactOutcome::Published {
+                rebuild_base: true,
+                tier: 2,
+                superseded: 2,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    let manifest = c.truth_manifest().await?;
+    assert!(manifest.packs.iter().all(|p| p.tier == 2));
+    assert!(history_pack(&manifest).has_commit_graph);
+    assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (0, false));
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
+/// A unit that lost its lease still works and holds the lock of its attempt. A normal unit
+/// stops there. A base rebuild does not need this attempt: it works beside it, and the unit
+/// without a lease then publishes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_rebuild_works_beside_a_unit_that_lost_its_lease() -> Result<()> {
+    use walgit_server::ops::{CompactOutcome, CompactRequest, compact_repo};
+    let _slot = ABORT_SLOT.lock().await;
+    let mut c = Cluster::new(1415, 1).await?;
+    let i = c.add_instance("ssd", &disk_cache_with_graph);
+    let mut p = Pusher::new(0);
+    for _ in 0..4 {
+        push_file(&mut p, &c.instances[i], &c.id, false).await?;
+    }
+    lifecycle_unit(&c.instances[i], &c.id, false).await?;
+
+    // The fold waits before its first family, with its attempt and its journal on the disk.
+    let (reached, at_family) = tokio::sync::oneshot::channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let pause = std::sync::Mutex::new(Some((reached, wait)));
+    let h = c.instances[i].open(&c.id).await?;
+    let fold = tokio::spawn(async move {
+        let log = |line: String| {
+            if line.starts_with("packing family")
+                && let Some((reached, wait)) = pause.lock().unwrap().take()
+            {
+                let _ = reached.send(());
+                let _ = wait.recv();
+            }
+        };
+        compact_repo(&h, CompactRequest::default(), &log).await
+    });
+    at_family.await?;
+    let lease = format!(
+        "{}{}",
+        c.repo_prefix(),
+        walgit_proto::keys::lease_key("compact")
+    );
+    c.truth.delete(&lease, None).await?;
+
+    let normal = lifecycle_unit(&c.instances[i], &c.id, false).await;
+    let error = format!("{:#}", normal.expect_err("the attempt is busy"));
+    assert!(error.contains("maintenance attempt is busy"), "{error}");
+    assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (1, true));
+
+    let (out, log) = rebuild_attempt(&c, i).await;
+    let out = out.with_context(|| log.join("\n"))?;
+    assert!(
+        matches!(
+            out,
+            CompactOutcome::Published {
+                rebuild_base: true,
+                tier: 2,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    // The attempt of the fold stays, because its lock protects it from the sweep.
+    assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (1, false));
+    let rebuilt = c.truth_manifest().await?;
+    assert!(rebuilt.packs.iter().all(|p| p.tier == 2));
+
+    go_on.send(())?;
+    let error = format!("{:#}", fold.await?.expect_err("the fold has no lease"));
+    assert!(error.contains("lease lost"), "{error}");
+    assert_eq!(c.truth_manifest().await?, rebuilt);
+
+    // The next unit removes what the fold left.
+    push_file(&mut p, &c.instances[i], &c.id, false).await?;
+    lifecycle_unit(&c.instances[i], &c.id, false).await?;
+    assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (0, false));
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
+/// The planner selects the first whole cut without a request, and the outcome names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_outcome_names_a_planned_whole_cut() -> Result<()> {
+    use walgit_server::ops::CompactOutcome;
+    let mut c = Cluster::new(1414, 1).await?;
+    let i = c.add_instance("ssd", &|cfg| {
+        disk_cache_with_graph(cfg);
+        cfg.packfile_uri.uri_min_bytes = bytesize::ByteSize::b(1);
+    });
+    let mut p = Pusher::new(0);
+    for _ in 0..4 {
+        push_file(&mut p, &c.instances[i], &c.id, false).await?;
+    }
+    let mut units = Vec::new();
+    for _ in 0..3 {
+        let out = lifecycle_unit(&c.instances[i], &c.id, false).await?;
+        let CompactOutcome::Published {
+            rebuild_base, tier, ..
+        } = out
+        else {
+            bail!("{units:?}: {out:?}")
+        };
+        units.push((rebuild_base, tier));
+    }
+    assert_eq!(units, [(false, 0), (false, 1), (true, 2)]);
+    check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
+/// A restart stops a forced fold and lowers the limit for the first whole cut. The journal of
+/// the fold stays valid, but the planned whole cut replaces it without a request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_planned_whole_cut_replaces_a_stopped_fold() -> Result<()> {
+    use walgit_server::ops::CompactOutcome;
+    use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER, Work, plan};
+    let _slot = ABORT_SLOT.lock().await;
+    let (mut c, i, mut p) = folded_repository(1417).await?;
+    // Two more pushes give a second history pack and a second blob pack at tier 1.
+    for _ in 0..2 {
+        push_file(&mut p, &c.instances[i], &c.id, false).await?;
+    }
+    for _ in 0..2 {
+        lifecycle_unit(&c.instances[i], &c.id, true).await?;
+    }
+    // Only a forced unit folds these packs, and only when no other work is due.
+    let h = c.instances[i].open(&c.id).await?;
+    let cfg = h.validated_effective_config()?;
+    let work = plan(
+        &c.truth_manifest().await?,
+        &cfg,
+        std::time::SystemTime::now(),
+    );
+    assert_eq!(work, Some(Work::RepairCoverage));
+    lifecycle_unit(&c.instances[i], &c.id, false).await?;
+    let folded = c.truth_manifest().await?;
+    assert_eq!(folded.packs.len(), 4);
+    assert!(folded.packs.iter().all(|p| p.tier == 1));
+    assert_eq!(plan(&folded, &cfg, std::time::SystemTime::now()), None);
+    drop(h);
+
+    *TEST_ABORT_AFTER.lock() = Some((c.id.to_string(), Phase::Step));
+    let stopped = lifecycle_unit(&c.instances[i], &c.id, true).await;
+    *TEST_ABORT_AFTER.lock() = None;
+    assert!(stopped.is_err());
+    assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (1, true));
+    c.restart_keep_disk(i, &|cfg| {
+        disk_cache_with_graph(cfg);
+        cfg.packfile_uri.uri_min_bytes = bytesize::ByteSize::b(1);
+    });
+
+    let h = c.instances[i].open(&c.id).await?;
+    let cfg = h.validated_effective_config()?;
+    let work = plan(&folded, &cfg, std::time::SystemTime::now());
+    assert_eq!(work, Some(Work::FirstFreeze));
+    let out = lifecycle_unit(&c.instances[i], &c.id, false).await?;
+    assert!(
+        matches!(
+            out,
+            CompactOutcome::Published {
+                rebuild_base: true,
+                tier: 2,
+                superseded: 4,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    let manifest = c.truth_manifest().await?;
+    assert!(manifest.packs.iter().all(|p| p.tier == 2));
+    assert!(history_pack(&manifest).has_commit_graph);
+    assert_eq!(lifecycle_scratch(&c.instances[i], &c.id), (0, false));
     check_truth(&c, std::slice::from_ref(&p)).await?;
     Ok(())
 }

@@ -159,9 +159,11 @@ conservation, then seals. All chunks finish before sealing. Earlier COMPACT publ
 the final publication retires inputs and establishes the complete replacement proof. Intermediate manifests
 may contain old and new packs. Per-attempt closure checks reject new holes; pre-existing holes remain visible
 for repair. Scratch markers are disposable progress, not durable jobs or cross-host resume authority. A unit
-removes its scratch at its end. A sweep removes the scratch of a stopped unit at the start of each maintenance
-pass and before each new copy: it needs the kernel lock of the attempt, and a journal that is younger than 24
-hours protects the attempt that it names.
+resumes the progress of a stopped unit, also if its own work is different. A whole cut resumes only a whole
+cut: it replaces all packs, so it discards the progress of a smaller unit. The outcome names the work that the
+unit did. A unit removes its scratch at its end. A sweep removes the scratch of a stopped unit at the start of
+each maintenance pass and before each new copy: it needs the kernel lock of the attempt, and a journal that is
+younger than 24 hours protects the attempt that it names.
 
 Maintain a real MIDX bitmap for segmented native Git reuse and verify that a bitmap was produced; a successful
 MIDX command is insufficient evidence. Git uses each index and each bitmap that it finds, so a failed check

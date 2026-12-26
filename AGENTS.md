@@ -223,8 +223,10 @@ watermark in disk mode (D25). The limit is soft, and refs and handles stay (D59)
   input/output headroom are required, so large jobs need sufficient disk placement.
 - A unit that stops leaves its attempt. A sweep at the start of each maintenance pass and before each new copy
   removes an attempt that no process locks and that no journal of the last 24 hours names (D56).
-- Plan/step receipts are disposable progress. Outputs publish additively; only the final seal retires
-  exact captured inputs, rechecking live descriptors and policy on each CAS attempt. An overlapping
+- Plan/step receipts are disposable progress. A unit resumes the progress of a stopped unit, also if its own
+  work is different. A whole cut resumes only a whole cut: it replaces all packs, so it discards the progress
+  of a smaller unit. The outcome names the work that the unit did. Outputs publish additively; only the final
+  seal retires exact captured inputs, rechecking live descriptors and policy on each CAS attempt. An overlapping
   output checksum stays live. A unit does not publish an output that is already live. After the seal, it
   attaches the side files that the manifest entry of this output lacks. A failure there does not stop the unit.
   Readers retain local files until their guards release. MIDX bitmaps over

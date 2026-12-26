@@ -718,7 +718,7 @@ pub async fn compact_repo(
                 log("resumed validated pack lifecycle progress".into());
             }
             Ok(CompactOutcome::Published {
-                rebuild_base: req.rebuild_base,
+                rebuild_base: out.whole_cut,
                 tier: out.tier,
                 packs: out.packs,
                 superseded: out.superseded,
