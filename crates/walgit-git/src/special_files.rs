@@ -13,8 +13,8 @@ use gix::bstr::{BString, ByteSlice};
 use gix_hash::ObjectId;
 
 use crate::content_fetch::{IndexPackOptions, blocking, filter, index_pack_with_absent, output};
-use crate::remote_access::base_command;
-use crate::{GitError, LocalRepo};
+use crate::remote_access::{base_command, base_command_in};
+use crate::{GitError, LocalRepo, check_configuration};
 
 /// Blobs, each with a name that `git` can read as a special name.
 pub type SpecialFiles = BTreeSet<(ObjectId, BString)>;
@@ -61,6 +61,7 @@ pub(crate) async fn check<T: Send + Sync + 'static>(
         }
     })
     .await?;
+    check_configuration(dir)?;
     let mut init = base_command(git, home);
     init.args(["init", "--quiet", "--bare", "--template="])
         .arg(format!("--object-format={}", repo.inner.format.as_str()))
@@ -81,10 +82,9 @@ pub(crate) async fn check<T: Send + Sync + 'static>(
     .await?;
 
     let command = |args: &[&str]| {
-        let mut command = base_command(git, home);
-        command.arg("--git-dir").arg(dir).args(args);
-        command.current_dir(home).kill_on_drop(true);
-        command
+        let mut command = base_command_in(git, home, dir)?;
+        command.args(args).current_dir(home).kill_on_drop(true);
+        Ok::<_, GitError>(command)
     };
     // One tree for each file. An empty record ends a tree.
     let mut entries = Vec::new();
@@ -93,13 +93,13 @@ pub(crate) async fn check<T: Send + Sync + 'static>(
         entries.extend_from_slice(name);
         entries.extend_from_slice(b"\0\0");
     }
-    let mktree = command(&["mktree", "-z", "--batch"]);
+    let mktree = command(&["mktree", "-z", "--batch"])?;
     let trees = filter(mktree, "mktree", entries, Stdio::piped()).await?;
 
     // Without `--local`: it leaves out a made tree that is also live, and gives no error.
     let pack = dir.join("trees.pack");
     let out = tokio::fs::File::create(&pack).await?.into_std().await;
-    let objects = command(&["pack-objects", "--quiet", "--stdout"]);
+    let objects = command(&["pack-objects", "--quiet", "--stdout"])?;
     filter(objects, "pack-objects", trees, out.into()).await?;
 
     let opts = IndexPackOptions {

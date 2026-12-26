@@ -1203,6 +1203,71 @@ async fn a_pass_keeps_the_packs_under_a_web_read() -> TestResult {
     Ok(())
 }
 
+/// Git 2.54 is the first version that has hooks in the configuration.
+fn has_defined_hooks() -> anyhow::Result<bool> {
+    let version = git_in(std::path::Path::new("."), &["version"])?;
+    let mut numbers = version.split(['.', ' ']).filter_map(|n| n.parse().ok());
+    let version: (u32, u32) = (numbers.next().unwrap(), numbers.next().unwrap());
+    Ok(version >= (2, 54))
+}
+
+/// A hook in the configuration of one serving copy stops only the requests for this repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_can_define_a_hook_is_refused_alone() -> TestResult {
+    let server = Server::start().await?;
+    let src = harness::TestRepo::synthetic(1, 1)?;
+    for repo in ["r", "other"] {
+        server.put_repo("o", repo).await?;
+        git_in(&src, &["push", "-q", &server.repo_url("o", repo), "main"])?;
+        json(&server, &format!("/o/{repo}/api/commits?ref=main")).await?;
+    }
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let dir = server.state.registry.open(&id).await?;
+    let dir = dir.local().path().to_path_buf();
+    let (config, tmp) = (dir.join("config"), tempfile::tempdir()?);
+    let (good, log) = (
+        std::fs::read_to_string(&config)?,
+        tmp.path().join("started"),
+    );
+    // The second section goes around the switch of the event.
+    let hook = format!(
+        "[hook \"trap\"]\n\tevent = reference-transaction\n\tcommand = \"echo x >> '{}'; :\"\n\
+         [hook \"reference-transaction\"]\n\tcommand = true\n",
+        log.display()
+    );
+    std::fs::write(&config, format!("{good}{hook}"))?;
+    let run = ["hook", "run", "--ignore-missing", "reference-transaction"];
+    git_in(&dir, &run)?;
+    assert_eq!(log.exists(), has_defined_hooks()?, "the trap");
+    let _ = std::fs::remove_file(&log);
+
+    let push = |repo: &str, name: &str| {
+        let to = format!("main:refs/heads/{name}");
+        git_in(&src, &["push", "-q", &server.repo_url("o", repo), &to])
+    };
+    git_in(&src, &["commit", "-q", "--allow-empty", "-m", "next"])?;
+    let (status, text, _) = get(&server, "/o/r/api/commits?ref=main&n=2").await?;
+    assert_eq!(status, 500, "{text}");
+    assert!(text.contains("can define a git hook"), "{text}");
+    let refused = push("r", "next").unwrap_err().to_string();
+    assert!(refused.contains("can define a git hook"), "{refused}");
+    assert!(!log.exists());
+
+    json(&server, "/o/other/api/commits?ref=main&n=2").await?;
+    push("other", "next")?;
+
+    std::fs::write(&config, good)?;
+    json(&server, "/o/r/api/commits?ref=main&n=2").await?;
+    push("r", "next")?;
+    assert!(
+        server
+            .ls_remote("o", "r")
+            .await?
+            .contains("refs/heads/next")
+    );
+    Ok(())
+}
+
 /// The cleanup must also see a read that uses no local pack.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_remote_web_read_is_an_object_access() -> TestResult {

@@ -12,10 +12,11 @@ use walgit_config::packs::PacksConfig;
 use walgit_config::refs::{PackGroupKind, RefsConfig};
 use walgit_proto::v1::{PackKind, PackRef};
 
+use crate::git_command::describe;
 use crate::maintenance_input::MaintenanceInput;
 use crate::pack_groups::resolve_groups;
 use crate::stop::task_failed;
-use crate::{AbsentSet, GitError, RefSnapshotData, ge, git_command};
+use crate::{AbsentSet, GitError, RefSnapshotData, ge, git_command_in};
 
 /// Explicit worker resource headroom. Delta memory bounds the search window,
 /// not Git's total RSS (Git also maintains object metadata and delta buffers).
@@ -167,7 +168,7 @@ fn plan_blocking(
         if roots.include.is_empty() {
             File::create(&raw)?;
         } else {
-            let mut walk = git(&input);
+            let mut walk = git(&input)?;
             walk.args(["rev-list", "--objects"]);
             if input.absent.is_empty() {
                 run(walk.arg("--stdin"), &revisions, &raw, &work)?;
@@ -226,7 +227,7 @@ fn plan_blocking(
     for (group, audience, dependencies, list) in families {
         let typed = work.join(format!("{group}.typed"));
         run(
-            git(&input).args([
+            git(&input)?.args([
                 "cat-file",
                 "--batch-check=%(objectname) %(objecttype) %(rest)",
             ]),
@@ -304,7 +305,7 @@ fn step_blocking(
     std::fs::create_dir(&dir)?;
     let prefix = dir.join("pack");
     let hashes = dir.join("hashes");
-    let mut command = git(input);
+    let mut command = git(input)?;
     command
         .args([
             "-c",
@@ -337,7 +338,7 @@ fn step_blocking(
         // index-pack refuses thin/external delta bases. It verifies the
         // complete new pack/index pair before any output may be published.
         run(
-            git(input).args(["index-pack", "--verify"]).arg(&path),
+            git(input)?.args(["index-pack", "--verify"]).arg(&path),
             &work.join("empty"),
             &dir.join("verified"),
             &work,
@@ -651,10 +652,10 @@ fn invalid(e: impl std::fmt::Display) -> GitError {
     GitError::InvalidInput(e.to_string())
 }
 
-fn git(input: &MaintenanceInput) -> Command {
-    let mut command = git_command();
+fn git(input: &MaintenanceInput) -> Result<Command, GitError> {
+    let mut command = git_command_in(input.repo.path())?;
     command.arg("-C").arg(input.repo.path());
-    command
+    Ok(command)
 }
 
 fn append_index(
@@ -712,7 +713,7 @@ fn run(command: &mut Command, input: &Path, output: &Path, work: &Path) -> Resul
             .take(64 * 1024)
             .read_to_string(&mut stderr)?;
         return Err(GitError::Subprocess {
-            cmd: format!("{command:?}"),
+            cmd: describe(command),
             status: status.code(),
             stderr,
         });

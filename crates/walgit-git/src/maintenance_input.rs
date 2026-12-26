@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use walgit_proto::v1::{PackRef, RefSnapshot};
 
 use crate::stop::task_failed;
-use crate::{AbsentSet, GitError, LocalRepo, ObjectFormat, RepoId, ge, git_command};
+use crate::{AbsentSet, GitError, LocalRepo, ObjectFormat, RepoId, ge, git_command_in};
 
 pub struct MaintenanceInput {
     pub repo: LocalRepo,
@@ -357,7 +357,7 @@ pub(crate) fn verify(
     }
     // Git verifies every index entry against the decoded object, including CRCs
     // and delta dependencies. No verbose object inventory is collected in RAM.
-    let output = git_command()
+    let output = git_command_in(repo.path())?
         .arg("-C")
         .arg(repo.path())
         .args(["verify-pack"])

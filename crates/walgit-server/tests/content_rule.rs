@@ -3313,7 +3313,10 @@ async fn each_step_of_a_fetch_starts_the_configured_git() {
     let (_remote, url) = remote_with(&src, |_| {}).await;
     let dir = tempfile::tempdir().unwrap();
     let (binary, calls) = (dir.path().join("git"), dir.path().join("calls"));
-    let text = format!("echo \"$* \" >> '{}'\nexec git \"$@\"", calls.display());
+    let text = format!(
+        "echo \"$GIT_DIR $* \" >> '{}'\nexec git \"$@\"",
+        calls.display()
+    );
     script(&binary, &text);
     let (server, _handle) = empty_front(|c| c.git.binary = binary).await;
     fetch_c3(&server, &src, &url).await;

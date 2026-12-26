@@ -26,6 +26,8 @@
 //! two sides are separate git processes: neither token ever reaches the other host.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -33,7 +35,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
-use walgit_git::git_command;
+use walgit_git::{check_configuration, file_with_section, git_command, git_command_in};
 
 pub struct MirrorArgs {
     pub from: String,
@@ -230,7 +232,7 @@ impl Mirror {
 
     /// `refs/heads/main` → sha for every mirrored ref that exists locally.
     async fn local_tips(&self) -> Result<HashMap<String, String>> {
-        let mut cmd = git(Some(&self.dir));
+        let mut cmd = git(&self.dir)?;
         cmd.arg("show-ref").arg("--").args(&self.refs);
         let out = cmd.output().await.context("running git show-ref")?;
         // Exit 1 = none of the refs exist (fresh buffer); anything else is an error.
@@ -252,7 +254,7 @@ impl Mirror {
     /// One fetch of every mirrored ref; negotiation starts from the refs we already have
     /// (a missing one is fatal to `--negotiation-tip`, so only existing tips are passed).
     async fn fetch(&self, local: &HashMap<String, String>) -> Result<()> {
-        let mut cmd = git(Some(&self.dir));
+        let mut cmd = git(&self.dir)?;
         cmd.args([
             "fetch",
             "--no-tags",
@@ -283,9 +285,10 @@ impl Mirror {
     }
 
     async fn ls_remote(&mut self, refs: &[&str]) -> Result<HashMap<String, String>> {
-        let mut cmd = git(None);
+        let mut cmd = git(&self.dir)?;
+        let to = self.target(&mut cmd)?;
         self.auth(&mut cmd).await?;
-        cmd.args(["ls-remote", "--", &self.to]).args(refs);
+        cmd.args(["ls-remote", "--"]).arg(to).args(refs);
         let out = cmd.output().await.context("running git ls-remote")?;
         if !out.status.success() {
             self.token.invalidate();
@@ -309,13 +312,14 @@ impl Mirror {
         &mut self,
         updates: &[(String, String, Option<String>)],
     ) -> Result<HashMap<String, Result<(), String>>> {
-        let mut cmd = git(Some(&self.dir));
+        let mut cmd = git(&self.dir)?;
+        let to = self.target(&mut cmd)?;
         self.auth(&mut cmd).await?;
         cmd.args(["push", "--porcelain", "--no-verify"]);
         if self.force {
             cmd.arg("--force");
         }
-        cmd.arg(&self.to);
+        cmd.arg(to);
         for (name, sha, _) in updates {
             cmd.arg(format!("{sha}:{name}"));
         }
@@ -357,7 +361,7 @@ impl Mirror {
     }
 
     async fn rev_list_count(&self, old: &str, new: &str) -> Result<u64> {
-        let out = git(Some(&self.dir))
+        let out = git(&self.dir)?
             .args(["rev-list", "--count", &format!("{old}..{new}")])
             .output()
             .await?;
@@ -369,7 +373,7 @@ impl Mirror {
     /// the big base pack is left alone as long as the progression holds.
     async fn repack(&self) -> Result<()> {
         let t0 = Instant::now();
-        let out = git(Some(&self.dir))
+        let out = git(&self.dir)?
             .args(["repack", "-q", "-d", "-l", "--geometric=2", "--write-midx"])
             .output()
             .await
@@ -384,6 +388,27 @@ impl Mirror {
             "mirror: repacked"
         );
         Ok(())
+    }
+
+    /// The destination for `cmd`, after its check. A push to a local path starts `receive-pack` in
+    /// that repository, and Git does not give it the options of [`git_command`]. So a hook of its
+    /// configuration would start.
+    fn target(&self, cmd: &mut Command) -> Result<OsString> {
+        let Some(path) = local_path(&self.to)? else {
+            // `url.<base>.insteadOf` can lead to a local repository.
+            cmd.env("GIT_ALLOW_PROTOCOL", REMOTE_PROTOCOLS);
+            return Ok(self.to.clone().into());
+        };
+        if let Some(file) = file_with_section(&self.dir, &[b"[url"])? {
+            bail!(
+                "{} can move a push to another repository: remove each `url` section, or give a URL as --to",
+                file.display()
+            );
+        }
+        // Git runs in `--dir`.
+        let path = std::path::absolute(self.dir.join(path))?;
+        check_target(&path)?;
+        Ok(path.into())
     }
 
     /// Destination auth: a bearer token for HTTP(S) destinations, through environment
@@ -415,6 +440,9 @@ struct Token {
     audience: String,
     value: Option<(String, Instant)>,
 }
+
+/// The protocols of a destination that is not a local path.
+const REMOTE_PROTOCOLS: &str = "http:https:ssh:git";
 
 const TOKEN_MAX_AGE: Duration = Duration::from_mins(50);
 const METADATA_IDENTITY_URL: &str =
@@ -516,15 +544,52 @@ fn origin_of(url: &str) -> String {
     }
 }
 
-fn git(dir: Option<&Path>) -> Command {
-    let mut cmd = Command::from(git_command());
-    if let Some(d) = dir {
-        cmd.arg("-C").arg(d);
+/// The path of a local destination. Git reads a text as a path if it has no `:` before its first
+/// `/`. It decodes a `file` URL and permits a host in it, so only the plain form is good.
+fn local_path(to: &str) -> Result<Option<&str>> {
+    ensure!(!to.is_empty(), "--to is empty");
+    if let Some(path) = to.strip_prefix("file://") {
+        ensure!(
+            path.starts_with('/') && !path.contains('%'),
+            "{to}: give the path of a local destination without `file://`"
+        );
+        return Ok(Some(path));
     }
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
+    let before_slash = to.split('/').next().unwrap_or(to);
+    Ok((!before_slash.contains(':')).then_some(to))
+}
+
+/// Checks each repository that Git can find for the local destination `path` (`enter_repo` in
+/// Git). A directory without `HEAD` is no repository.
+fn check_target(path: &Path) -> Result<()> {
+    let text = path.as_os_str().as_bytes();
+    let end = text.iter().rposition(|byte| *byte != b'/');
+    let base = OsStr::from_bytes(text.get(..=end.unwrap_or(0)).unwrap_or(text));
+    for suffix in ["/.git", "", ".git/.git", ".git"] {
+        let mut dir = base.to_os_string();
+        dir.push(suffix);
+        let dir = PathBuf::from(dir);
+        ensure!(
+            !dir.is_file(),
+            "{} leads to another repository: give that repository as --to",
+            dir.display()
+        );
+        if dir.join("HEAD").symlink_metadata().is_ok() {
+            check_configuration(&dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// `git` in the buffer `dir`, after the check of its configuration.
+fn git(dir: &Path) -> Result<Command> {
+    let mut cmd = Command::from(git_command_in(dir)?);
+    cmd.arg("-C")
+        .arg(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    cmd
+    Ok(cmd)
 }
 
 /// Pass config to git (and the helpers it spawns) through `GIT_CONFIG_{COUNT,KEY_n,VALUE_n}`.
@@ -548,7 +613,8 @@ fn full_ref_name(r: &str) -> String {
 /// `--dir` is a bare repository: create it when missing, refuse anything else.
 async fn ensure_bare_repo(dir: &Path) -> Result<()> {
     if dir.join("HEAD").exists() {
-        let out = git(Some(dir))
+        crate::import::check_repository(dir)?;
+        let out = git(dir)?
             .args(["rev-parse", "--is-bare-repository"])
             .output()
             .await?;
@@ -559,6 +625,8 @@ async fn ensure_bare_repo(dir: &Path) -> Result<()> {
         );
         return Ok(());
     }
+    // `git init` reads a `config` that is there already.
+    check_configuration(dir)?;
     let out = Command::from(git_command())
         .args(["init", "-q", "--bare", "--template="])
         .arg(dir)
@@ -573,10 +641,7 @@ async fn ensure_bare_repo(dir: &Path) -> Result<()> {
     );
     // Never let a stray git command in this directory start a full gc of a big repository;
     // `repack()` keeps the pack count down instead.
-    let out = git(Some(dir))
-        .args(["config", "gc.auto", "0"])
-        .output()
-        .await?;
+    let out = git(dir)?.args(["config", "gc.auto", "0"]).output().await?;
     ensure!(out.status.success(), "git config gc.auto failed");
     info!(dir = %dir.display(), "mirror: created bare buffer repository");
     Ok(())
@@ -705,6 +770,140 @@ mod tests {
 
         m.repack().await.unwrap();
         assert_eq!(sh_git(&dir, &["rev-parse", "refs/heads/main"]), c3);
+    }
+
+    /// A source with one commit, a destination without a ref, and a buffer that has the commit.
+    async fn fetched(root: &Path) -> (Mirror, String) {
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        sh_git(&work, &["init", "-q", "-b", "main"]);
+        sh_git(&work, &["config", "user.email", "t@t"]);
+        sh_git(&work, &["config", "user.name", "t"]);
+        let tip = commit(&work, "a");
+        sh_git(root, &["init", "-q", "--bare", "-b", "main", "dst.git"]);
+        let dir = root.join("buffer.git");
+        ensure_bare_repo(&dir).await.unwrap();
+        let m = mirror(&work, &root.join("dst.git"), &dir, false);
+        m.fetch(&HashMap::new()).await.unwrap();
+        (m, tip)
+    }
+
+    /// Both commands for the destination fail with `text`, and the destination gets no ref.
+    async fn assert_refused(m: &mut Mirror, tip: &str, text: &str) {
+        let main = "refs/heads/main";
+        let listed = m.ls_remote(&[main]).await.unwrap_err();
+        assert!(format!("{listed:#}").contains(text), "{listed:#}");
+        let update = (main.to_string(), tip.to_string(), None);
+        let pushed = m.push(&[update]).await.unwrap_err();
+        assert!(format!("{pushed:#}").contains(text), "{pushed:#}");
+    }
+
+    fn append(file: &Path, text: &str) {
+        let old = std::fs::read_to_string(file).unwrap_or_default();
+        std::fs::write(file, format!("{old}{text}")).unwrap();
+    }
+
+    const REFUSED: &str = "can define a git hook";
+
+    #[tokio::test]
+    async fn a_local_destination_that_can_define_a_hook_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut m, tip) = fetched(tmp.path()).await;
+        let (dst, log) = (tmp.path().join("dst.git"), tmp.path().join("started"));
+        let hook = format!(
+            "[hook \"trap\"]\n\tevent = reference-transaction\n\tcommand = \"echo x >> '{}'; :\"\n",
+            log.display()
+        );
+        append(&dst.join("config"), &hook);
+        // The control: a push of a plain `git` starts the hook from Git 2.54.
+        let version = sh_git(&dst, &["version"]);
+        let mut numbers = version.split(['.', ' ']).filter_map(|n| n.parse().ok());
+        let version: (u32, u32) = (numbers.next().unwrap(), numbers.next().unwrap());
+        let to = dst.to_str().unwrap();
+        sh_git(
+            &m.dir,
+            &["push", "-q", to, &format!("{tip}:refs/x/control")],
+        );
+        assert_eq!(log.exists(), version >= (2, 54));
+        let _ = std::fs::remove_file(&log);
+
+        let stem = to.strip_suffix(".git").unwrap();
+        for form in [
+            to,
+            stem,
+            &format!("{to}/"),
+            &format!("file://{to}"),
+            "../dst.git",
+        ] {
+            m.to = form.to_string();
+            assert_refused(&mut m, &tip, REFUSED).await;
+        }
+        assert_eq!(sh_git(&dst, &["for-each-ref", "refs/heads"]), "");
+        assert!(!log.exists());
+
+        // A linked worktree leads to the same repository.
+        let link = tmp.path().join("link");
+        std::fs::create_dir(&link).unwrap();
+        std::fs::write(link.join(".git"), format!("gitdir: {to}\n")).unwrap();
+        m.to = link.display().to_string();
+        assert_refused(&mut m, &tip, "leads to another repository").await;
+        assert_eq!(sh_git(&dst, &["for-each-ref", "refs/heads"]), "");
+        assert!(!log.exists());
+    }
+
+    #[tokio::test]
+    async fn a_buffer_that_can_define_a_hook_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut m, tip) = fetched(tmp.path()).await;
+        append(&m.dir.join("config"), "[hook \"a\"]\n\tcommand = true\n");
+        let error = ensure_bare_repo(&m.dir).await.unwrap_err();
+        assert!(format!("{error:#}").contains(REFUSED), "{error:#}");
+        assert_refused(&mut m, &tip, REFUSED).await;
+        let dst = tmp.path().join("dst.git");
+        assert_eq!(sh_git(&dst, &["for-each-ref"]), "");
+
+        // `init` also reads a configuration that is there already.
+        let new = tmp.path().join("new.git");
+        std::fs::create_dir(&new).unwrap();
+        append(&new.join("config"), "[include]\n\tpath = other\n");
+        let error = ensure_bare_repo(&new).await.unwrap_err();
+        assert!(format!("{error:#}").contains(REFUSED), "{error:#}");
+        assert!(!new.join("HEAD").exists());
+    }
+
+    /// `url.<base>.insteadOf` of the buffer can move a push to a repository that has no check.
+    #[tokio::test]
+    async fn a_buffer_does_not_move_a_push_to_another_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut m, tip) = fetched(tmp.path()).await;
+        let dst = tmp.path().join("dst.git");
+        let moved = format!(
+            "[url \"{}\"]\n\tinsteadOf = git://host.invalid/r\n",
+            dst.display()
+        );
+        append(&m.dir.join("config"), &moved);
+        assert_refused(&mut m, &tip, "can move a push").await;
+        // For a remote destination, the protocol list stops it.
+        m.to = "git://host.invalid/r".into();
+        let main = "refs/heads/main".to_string();
+        let listed = m.ls_remote(&[&main]).await.unwrap_err().to_string();
+        assert!(listed.contains("transport 'file' not allowed"), "{listed}");
+        m.push(&[(main, tip, None)]).await.unwrap_err();
+        assert_eq!(sh_git(&dst, &["for-each-ref"]), "");
+    }
+
+    #[test]
+    fn local_destinations() {
+        for to in ["/a/b", "a/b:c", "../b", "file:///a/b"] {
+            let path = to.strip_prefix("file://").unwrap_or(to);
+            assert_eq!(local_path(to).unwrap(), Some(path));
+        }
+        for to in ["https://h/r", "git@host:r.git", "ssh://h/r", "ext::sh -c x"] {
+            assert_eq!(local_path(to).unwrap(), None, "{to}");
+        }
+        for to in ["", "file://host/a", "file:///a%2fb"] {
+            assert!(local_path(to).is_err(), "{to}");
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use crate::{GitError, git_command};
+use crate::{GitError, git_command_in};
 
 pub struct RepairPack {
     /// Scratch directory holding the repo and the pack; the caller removes it after publishing.
@@ -35,14 +35,12 @@ pub async fn fetch_objects_as_pack(
         .await
         .map_err(GitError::Io)?;
     let git = |args: &[&str]| {
-        let mut c = tokio::process::Command::from(git_command());
-        c.arg("--git-dir")
-            .arg(&scratch)
-            .args(args)
+        let mut c = tokio::process::Command::from(git_command_in(&scratch)?);
+        c.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        c
+        Ok::<_, GitError>(c)
     };
     let ok = |out: std::process::Output, what: &str| -> Result<std::process::Output, GitError> {
         if out.status.success() {
@@ -56,7 +54,7 @@ pub async fn fetch_objects_as_pack(
         }
     };
     ok(
-        git(&["init", "-q", "--bare", "--template="])
+        git(&["init", "-q", "--bare", "--template="])?
             .output()
             .await
             .map_err(GitError::Io)?,
@@ -94,7 +92,7 @@ pub async fn fetch_objects_as_pack(
         ]);
         args.extend(chunk.iter().map(String::as_str));
         ok(
-            git(&args).output().await.map_err(GitError::Io)?,
+            git(&args)?.output().await.map_err(GitError::Io)?,
             "git fetch <upstream> <oids>",
         )?;
     }
@@ -106,7 +104,7 @@ pub async fn fetch_objects_as_pack(
         "--no-reuse-delta",
         "--compression=6",
         pack_base.to_str().unwrap_or("pack"),
-    ])
+    ])?
     .stdin(Stdio::piped())
     .spawn()
     .map_err(GitError::Io)?;

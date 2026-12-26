@@ -489,6 +489,8 @@ async fn a_failed_child_process_is_one_lost_attempt() {
     let error = compact_repo(&f.handle, CompactRequest::default(), &log).await;
     let error = format!("{:#}", error.unwrap_err());
     assert!(error.contains("pack-objects"), "{error}");
+    // The options of each `git` would hide the subcommand in a cut text.
+    assert!(!error.contains("core.hooksPath"), "{error}");
     assert_eq!(state(&f.handle, request).await, BaseRequestState::Open);
     assert_eq!(lost(&f.handle).await, 1);
 

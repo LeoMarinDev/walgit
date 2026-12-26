@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use crate::{GitError, git_command};
+use crate::{GitError, git_command_in};
 
 pub struct FetchedDelta {
     /// The scratch repository (persistent; see module docs).
@@ -51,10 +51,8 @@ pub async fn fetch_refs<S: std::hash::BuildHasher + Sync>(
     scratch: &Path,
 ) -> Result<FetchedDelta, GitError> {
     let git = |args: &[&str]| {
-        let mut c = tokio::process::Command::from(git_command());
-        c.arg("--git-dir")
-            .arg(scratch)
-            .args(args)
+        let mut c = tokio::process::Command::from(git_command_in(scratch)?);
+        c.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -70,7 +68,7 @@ pub async fn fetch_refs<S: std::hash::BuildHasher + Sync>(
                     "!f() { echo username=x-access-token; echo \"password=$WALGIT_UPSTREAM_TOKEN\"; }; f",
                 );
         }
-        c
+        Ok::<_, GitError>(c)
     };
     let ok = |out: std::process::Output, what: &str| -> Result<std::process::Output, GitError> {
         if out.status.success() {
@@ -90,7 +88,7 @@ pub async fn fetch_refs<S: std::hash::BuildHasher + Sync>(
             .await
             .map_err(GitError::Io)?;
         ok(
-            git(&["init", "-q", "--bare", "--template="])
+            git(&["init", "-q", "--bare", "--template="])?
                 .output()
                 .await
                 .map_err(GitError::Io)?,
@@ -135,7 +133,7 @@ pub async fn fetch_refs<S: std::hash::BuildHasher + Sync>(
                 }
             }
         }
-        let mut child = git(&["update-ref", "--stdin"])
+        let mut child = git(&["update-ref", "--stdin"])?
             .stdin(Stdio::piped())
             .spawn()
             .map_err(GitError::Io)?;
@@ -181,7 +179,7 @@ pub async fn fetch_refs<S: std::hash::BuildHasher + Sync>(
     ];
     args.extend(refspecs.iter().map(String::as_str));
     ok(
-        git(&args).output().await.map_err(GitError::Io)?,
+        git(&args)?.output().await.map_err(GitError::Io)?,
         "git fetch <upstream> <refs>",
     )?;
     read_scratch(scratch).await
@@ -190,9 +188,7 @@ pub async fn fetch_refs<S: std::hash::BuildHasher + Sync>(
 /// What a previous [`fetch_refs`] left in the scratch: upstream's tips
 /// (`refs/follow/*`) and the pack it wrote, if any.
 pub async fn read_scratch(scratch: &Path) -> Result<FetchedDelta, GitError> {
-    let out = tokio::process::Command::from(git_command())
-        .arg("--git-dir")
-        .arg(scratch)
+    let out = tokio::process::Command::from(git_command_in(scratch)?)
         .args([
             "for-each-ref",
             "--format=%(objectname) %(refname)",

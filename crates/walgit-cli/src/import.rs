@@ -4,6 +4,8 @@
 //! `git pack-objects --all --stdout` output into `LocalRepo::ingest_pack`,
 //! and publishes a ref snapshot from the source repo's refs.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -13,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use tracing::info;
 
 use walgit_config::Config;
-use walgit_git::{IngestOptions, ObjectFormat, git_command};
+use walgit_git::{IngestOptions, ObjectFormat, check_configuration, git_command, git_command_in};
 use walgit_store::{DynStore, open_store};
 use walgit_wal::Registry;
 
@@ -83,6 +85,7 @@ pub async fn run(
 
     // Resolve the git dir (support both working trees and bare repos).
     let git_dir = resolve_git_dir(&from)?;
+    check_repository(&git_dir)?;
     info!(git_dir = %git_dir.display(), "importing from");
 
     // Detect object format.
@@ -117,7 +120,7 @@ async fn import_into(
         bail!("{id} has an absent-blob record; an import cannot keep it");
     }
     // Collect refs from the source repo.
-    let refs_output = git_command()
+    let refs_output = git_command_in(&git_dir)?
         .args(["for-each-ref", "--format=%(objectname) %(refname)"])
         .current_dir(&git_dir)
         .output()
@@ -131,7 +134,7 @@ async fn import_into(
     let refs_text = String::from_utf8_lossy(&refs_output.stdout);
 
     // HEAD target first: the filter always keeps it.
-    let head_probe = git_command()
+    let head_probe = git_command_in(&git_dir)?
         .args(["symbolic-ref", "HEAD"])
         .current_dir(&git_dir)
         .output()?;
@@ -173,7 +176,7 @@ async fn import_into(
         updates.len()
     );
     // Also capture HEAD target.
-    let head_output = git_command()
+    let head_output = git_command_in(&git_dir)?
         .args(["symbolic-ref", "HEAD"])
         .current_dir(&git_dir)
         .output()?;
@@ -204,7 +207,7 @@ async fn import_into(
     // Do not pass `--revs`: that mode reads an explicit revision list from
     // stdin, while `--all` already enumerates every ref in the source repo.
     let pack_started = Instant::now();
-    let mut pack_child = tokio::process::Command::from(git_command())
+    let mut pack_child = tokio::process::Command::from(git_command_in(&git_dir)?)
         .args(["pack-objects", "--all", "--stdout"])
         .current_dir(&git_dir)
         .stdin(Stdio::null())
@@ -353,6 +356,38 @@ pub(crate) fn resolve_git_dir(path: &std::path::Path) -> Result<PathBuf> {
     }
 }
 
+/// Checks a repository of the operator before the first start of `git` in it.
+///
+/// `git_command_in` gives `GIT_DIR`, and Git then does not check the owner of the directory
+/// (`safe.directory`). So Git finds this repository one time without it.
+pub(crate) fn check_repository(git_dir: &std::path::Path) -> Result<()> {
+    check_configuration(git_dir)?;
+    let out = git_command()
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .arg("-C")
+        .arg(git_dir)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .context("running git rev-parse")?;
+    if !out.status.success() {
+        bail!(
+            "git refuses the repository {}: {}",
+            git_dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let found = PathBuf::from(OsStr::from_bytes(out.stdout.trim_ascii_end()));
+    if found.canonicalize()? != git_dir.canonicalize()? {
+        bail!(
+            "{} is not a git repository: git finds {}",
+            git_dir.display(),
+            found.display()
+        );
+    }
+    Ok(())
+}
+
 /// Detect the object format (sha1/sha256) from a git directory.
 pub(crate) fn detect_object_format(git_dir: &std::path::Path) -> Result<ObjectFormat> {
     let config_path = git_dir.join("config");
@@ -417,7 +452,7 @@ async fn import_reusing_packs(
 ) -> Result<()> {
     let started = Instant::now();
     // Loose objects (if any) -> one pack inside the source repo.
-    let loose = git_command()
+    let loose = git_command_in(git_dir)?
         .args(["count-objects"])
         .current_dir(git_dir)
         .output()
@@ -429,7 +464,7 @@ async fn import_reusing_packs(
         .unwrap_or(0);
     if loose_count > 0 {
         info!(loose_count, "packing loose objects in source");
-        let st = git_command()
+        let st = git_command_in(git_dir)?
             .args(["repack", "-d"])
             .current_dir(git_dir)
             .status()
@@ -634,5 +669,45 @@ mod absent_record_tests {
         let after = scoped.get_bytes(keys::MANIFEST).await.unwrap().unwrap().1;
         assert_eq!(after.to_vec(), bytes);
         assert_eq!(stored_keys(&store).await, before);
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let run = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output();
+        assert!(run.unwrap().status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn only_a_repository_without_hooks_in_its_configuration_is_a_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q", "work"]);
+        let work = tmp.path().join("work");
+        let git_dir = resolve_git_dir(&work).unwrap();
+        check_repository(&git_dir).unwrap();
+
+        // Git finds the repository above this directory.
+        let below = work.join("below");
+        std::fs::create_dir(&below).unwrap();
+        let error = check_repository(&below).unwrap_err().to_string();
+        assert!(error.contains("is not a git repository"), "{error}");
+
+        for (key, value) in [("hook.a.command", "true"), ("include.path", "other")] {
+            git(&work, &["config", key, value]);
+            let error = check_repository(&git_dir).unwrap_err().to_string();
+            assert!(error.contains("can define a git hook"), "{key}: {error}");
+            git(&work, &["config", "--unset", key]);
+            let section = key.split_once('.').unwrap().0;
+            let text = std::fs::read_to_string(git_dir.join("config")).unwrap();
+            assert!(!text.contains(&format!("[{section}")), "{text}");
+        }
+        check_repository(&git_dir).unwrap();
     }
 }

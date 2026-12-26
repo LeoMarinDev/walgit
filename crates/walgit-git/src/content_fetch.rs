@@ -16,11 +16,11 @@ use tokio::time::Instant;
 
 use crate::live_packs::{LivePack, link_live_packs};
 use crate::remote_access::{
-    Limit, PrivateDir, RemoteAccess, RemoteCommand, RemoteError, base_command,
+    Limit, PrivateDir, RemoteAccess, RemoteCommand, RemoteError, base_command, base_command_in,
 };
 use crate::special_files::{self, SpecialFiles};
 use crate::stop::task_failed;
-use crate::{AbsentSet, GitError, IngestedPack, LocalRepo, ObjectId, RepoId};
+use crate::{AbsentSet, GitError, IngestedPack, LocalRepo, ObjectId, RepoId, check_configuration};
 
 /// Name prefix of the directories of [`Scratch`], for
 /// [`clear_leftovers`](crate::remote_access::clear_leftovers).
@@ -98,7 +98,7 @@ impl Scratch {
             ("remote.origin.promisor", "true"),
             ("remote.origin.partialCloneFilter", "blob:none"),
         ] {
-            let mut command = scratch.command(&scratch.fetch_dir());
+            let mut command = scratch.command(&scratch.fetch_dir())?;
             command.args(["config", key, value]);
             output(command, "config").await?;
         }
@@ -115,18 +115,15 @@ impl Scratch {
     }
 
     /// A local command. It cannot contact a remote and has no credential.
-    fn command(&self, git_dir: &Path) -> Command {
-        let mut command = base_command(&self.git, &self.root);
-        command
-            .arg("--git-dir")
-            .arg(git_dir)
-            .current_dir(&self.root)
-            .kill_on_drop(true);
-        command
+    fn command(&self, git_dir: &Path) -> Result<Command, GitError> {
+        let mut command = base_command_in(&self.git, &self.root, git_dir)?;
+        command.current_dir(&self.root).kill_on_drop(true);
+        Ok(command)
     }
 
     /// An empty bare repository with the live packs as its only alternate.
     async fn init(self: &Arc<Self>, git_dir: &Path) -> Result<(), GitError> {
+        check_configuration(git_dir)?;
         let mut command = base_command(&self.git, &self.root);
         command
             .args(["init", "--quiet", "--bare", "--template="])
@@ -408,6 +405,7 @@ impl Scratch {
         deadline: Instant,
     ) -> Result<(), FetchError> {
         let dir = self.fetch_dir();
+        check_configuration(&dir)?;
         let dir = dir
             .to_str()
             .ok_or_else(|| GitError::InvalidInput("the cache path is not UTF-8".into()))?;
@@ -463,7 +461,7 @@ impl Scratch {
 
     async fn pack_ids(&self, pack: &Path) -> Result<Vec<ObjectId>, GitError> {
         let idx = tokio::fs::File::open(pack.with_extension("idx")).await?;
-        let mut command = self.command(&self.fetch_dir());
+        let mut command = self.command(&self.fetch_dir())?;
         command
             .arg("show-index")
             .arg(format!("--object-format={}", self.format));
@@ -488,7 +486,7 @@ impl Scratch {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut command = self.command(git_dir);
+        let mut command = self.command(git_dir)?;
         command.args(["cat-file", "--batch-check", "--buffer"]);
         let out = filter(command, "cat-file", lines(ids), Stdio::piped()).await?;
         let unexpected = || GitError::Protocol("unexpected cat-file line".into());
@@ -518,7 +516,7 @@ impl Scratch {
         prefix: &str,
         ids: &[ObjectId],
     ) -> Result<(), GitError> {
-        let mut command = self.command(git_dir);
+        let mut command = self.command(git_dir)?;
         command.args(["for-each-ref", "--format=%(refname)", prefix]);
         let old = output(command, "for-each-ref").await?;
         let new: Vec<String> = (0..ids.len()).map(|n| format!("{prefix}{n}")).collect();
@@ -535,7 +533,7 @@ impl Scratch {
         if input.is_empty() {
             return Ok(());
         }
-        let mut command = self.command(git_dir);
+        let mut command = self.command(git_dir)?;
         command.args(["update-ref", "--stdin"]);
         filter(command, "update-ref", input, Stdio::piped()).await?;
         Ok(())
@@ -647,7 +645,7 @@ impl Scratch {
         ids.sort_unstable();
         ids.dedup();
 
-        let mut command = self.command(&self.fetch_dir());
+        let mut command = self.command(&self.fetch_dir())?;
         command.args([
             "pack-objects",
             "--quiet",
@@ -683,10 +681,9 @@ pub async fn index_pack_with_absent(
     opts: IndexPackOptions,
 ) -> Result<IngestedPack, GitError> {
     let input = tokio::fs::File::open(pack).await?.into_std().await;
-    let mut command = base_command(git, git_dir.parent().unwrap_or(git_dir));
+    let home = git_dir.parent().unwrap_or(git_dir);
+    let mut command = base_command_in(git, home, git_dir)?;
     command
-        .arg("--git-dir")
-        .arg(git_dir)
         .args(["index-pack", "--stdin", "--rev-index", "--threads=0"])
         .kill_on_drop(true);
     if opts.thin {

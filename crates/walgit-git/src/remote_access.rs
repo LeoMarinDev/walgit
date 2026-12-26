@@ -19,7 +19,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::time::{Instant, timeout_at};
 
-use crate::git_command::git_program;
+use crate::GitError;
+use crate::git_command::{enter, git_program};
 use crate::stop::task_failed;
 
 /// Name prefix of the directories of [`RemoteAccess`], for [`clear_leftovers`].
@@ -501,7 +502,8 @@ const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get && printf "username=%s
 
 /// `git` with a clean environment and no configuration of the host. It has no
 /// credential, so it is also for local commands. `home` is a private directory.
-pub fn base_command(git: &Path, home: &Path) -> Command {
+/// A start in a repository uses [`base_command_in`].
+pub(crate) fn base_command(git: &Path, home: &Path) -> Command {
     let mut command = Command::from(git_program(git));
     command.env_clear();
     for name in KEPT_VARIABLES {
@@ -521,6 +523,13 @@ pub fn base_command(git: &Path, home: &Path) -> Command {
         command.env("GIT_CEILING_DIRECTORIES", above);
     }
     command
+}
+
+/// [`base_command`] in the repository `git_dir`, after the check of its configuration.
+pub fn base_command_in(git: &Path, home: &Path, git_dir: &Path) -> Result<Command, GitError> {
+    let mut command = base_command(git, home);
+    enter(command.as_std_mut(), git_dir)?;
+    Ok(command)
 }
 
 pub struct OpenRemote<'a> {

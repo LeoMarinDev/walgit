@@ -24,7 +24,7 @@ pub mod special_files;
 pub mod stop;
 pub mod upload_gix;
 pub use absent_set::{AbsentMode, AbsentSet};
-pub use git_command::git_command;
+pub use git_command::{check_configuration, file_with_section, git_command, git_command_in};
 pub use upload_gix::ObjectFaulter;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -81,6 +81,12 @@ pub enum GitError {
     /// A [`stop::StopSignal`] ended the work.
     #[error("the walk reached its time limit")]
     TimeLimit,
+    /// This file can define a hook. walgit writes no such file.
+    #[error(
+        "{} can define a git hook: remove each `hook` and `include` section, or this file",
+        path.display()
+    )]
+    RefusedConfiguration { path: PathBuf },
 }
 
 fn ge<E: std::error::Error + Send + Sync + 'static>(e: E) -> GitError {
@@ -640,6 +646,8 @@ impl LocalRepo {
     pub fn init(root: &Path, id: &RepoId, format: ObjectFormat) -> Result<Self, GitError> {
         let path = id.local_dir(root);
         std::fs::create_dir_all(path.parent().unwrap_or(root)).map_err(GitError::Io)?;
+        // `git init` reads a `config` that is there already.
+        check_configuration(&path)?;
         // `git init --bare --template= [--object-format=...] <path>`.
         let mut cmd = git_command();
         cmd.args(["init", "--bare", "--template="]);
@@ -670,11 +678,7 @@ impl LocalRepo {
             ("uploadpack.allowSidebandAll", "true"),
             ("pack.writeReverseIndex", "true"),
         ] {
-            let _ = git_command()
-                .arg("-C")
-                .arg(&path)
-                .args(["config", k, v])
-                .output();
+            let _ = git_command_in(&path)?.args(["config", k, v]).output();
         }
         let tsr = gix::ThreadSafeRepository::open(&path).map_err(ge)?;
         Ok(LocalRepo {
@@ -1339,9 +1343,8 @@ impl LocalRepo {
 
         if has_oid_cmds {
             input.push_str("prepare\ncommit\n");
-            let out = git_command()
+            let out = git_command_in(&self.inner.path)?
                 .current_dir(&self.inner.path)
-                .env("GIT_DIR", &self.inner.path)
                 .args(["update-ref", "--stdin"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -2126,9 +2129,8 @@ impl LocalRepo {
 
     /// Run `git` with cwd=repo, `GIT_DIR` set, capturing output.
     pub async fn git(&self, args: &[&str]) -> Result<std::process::Output, GitError> {
-        let mut cmd = Command::from(git_command());
+        let mut cmd = Command::from(git_command_in(&self.inner.path)?);
         cmd.current_dir(&self.inner.path)
-            .env("GIT_DIR", &self.inner.path)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2252,9 +2254,8 @@ impl LocalRepo {
         // the pack into `index-pack --stdin`, which writes pack + idx (+ rev)
         // under the pack dir and prints the checksum.
         let hash = {
-            let mut po = tokio::process::Command::from(git_command())
+            let mut po = tokio::process::Command::from(git_command_in(&self.inner.path)?)
                 .current_dir(&self.inner.path)
-                .env("GIT_DIR", &self.inner.path)
                 .args([
                     "pack-objects",
                     "--filter=blob:none",
@@ -2274,9 +2275,8 @@ impl LocalRepo {
                 .ok_or_else(|| std::io::Error::other("git stdout unavailable"))?
                 .try_into()
                 .map_err(GitError::Io)?;
-            let ip = tokio::process::Command::from(git_command())
+            let ip = tokio::process::Command::from(git_command_in(&self.inner.path)?)
                 .current_dir(&self.inner.path)
-                .env("GIT_DIR", &self.inner.path)
                 .args([
                     "index-pack",
                     "--stdin",
@@ -2443,9 +2443,8 @@ impl LocalRepo {
             .clone();
         let input = format!("{}\n", names.join("\n"));
         midx::clear_stale_midx_lock(self);
-        let out = git_command()
+        let out = git_command_in(&self.inner.path)?
             .current_dir(&self.inner.path)
-            .env("GIT_DIR", &self.inner.path)
             .args([
                 "multi-pack-index",
                 "write",
@@ -2674,9 +2673,8 @@ impl LocalRepo {
         on_line: &mut (impl FnMut(String) + Send),
     ) -> Result<FsckReport, GitError> {
         use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut child = tokio::process::Command::from(git_command())
+        let mut child = tokio::process::Command::from(git_command_in(&self.inner.path)?)
             .current_dir(&self.inner.path)
-            .env("GIT_DIR", &self.inner.path)
             .args(["fsck", "--no-progress", "--no-dangling"])
             .args(mode)
             .stdin(Stdio::null())
@@ -2749,9 +2747,8 @@ impl LocalRepo {
     }
 
     fn git_cmd_sync(&self, args: &[&str]) -> Result<std::process::Output, GitError> {
-        let mut cmd = git_command();
+        let mut cmd = git_command_in(&self.inner.path)?;
         cmd.current_dir(&self.inner.path)
-            .env("GIT_DIR", &self.inner.path)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2772,9 +2769,8 @@ impl LocalRepo {
             let mut full_args: Vec<String> = Vec::with_capacity(args.len() + 1);
             full_args.push(cmd_name.clone());
             full_args.extend(args.iter().cloned());
-            let mut cmd = git_command();
+            let mut cmd = git_command_in(&path)?;
             cmd.current_dir(&path)
-                .env("GIT_DIR", &path)
                 .args(&full_args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -2806,9 +2802,8 @@ impl LocalRepo {
     {
         let mut body = body;
         let git_protocol = protocol.git_protocol_env();
-        let mut cmd = Command::from(git_command());
+        let mut cmd = Command::from(git_command_in(&self.inner.path)?);
         cmd.current_dir(&self.inner.path)
-            .env("GIT_DIR", &self.inner.path)
             .env("GIT_PROTOCOL", git_protocol)
             // sideband-all: the server advertises it so it can narrate before
             // the packfile section; upload-pack only honours the client's
@@ -2961,6 +2956,8 @@ fn git_index_pack(
     std::fs::create_dir_all(scratch.join("objects").join("info")).map_err(GitError::Io)?;
     std::fs::create_dir_all(scratch.join("refs")).map_err(GitError::Io)?;
     std::fs::write(scratch.join("HEAD"), "ref: refs/heads/main\n").map_err(GitError::Io)?;
+    // An error must name the file of the repository, not its copy.
+    check_configuration(repo_path)?;
     // The repository's config: object format (sha256 repos), repositoryformatversion, pack knobs.
     std::fs::copy(repo_path.join("config"), scratch.join("config")).map_err(GitError::Io)?;
     std::fs::write(
@@ -2968,9 +2965,8 @@ fn git_index_pack(
         format!("{}\n", repo_path.join("objects").display()),
     )
     .map_err(GitError::Io)?;
-    let mut child = git_command()
+    let mut child = git_command_in(&scratch)?
         .current_dir(repo_path)
-        .env("GIT_DIR", &scratch)
         .env("GIT_TRACE2_EVENT", &trace_path)
         .args(&args)
         .stdin(Stdio::piped())

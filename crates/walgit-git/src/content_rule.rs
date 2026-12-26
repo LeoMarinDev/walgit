@@ -14,7 +14,7 @@ use gix_hash::ObjectId;
 
 use crate::special_files::{self, SpecialFiles};
 use crate::stop::StopSignal;
-use crate::{AbsentSet, GitError, git_command};
+use crate::{AbsentSet, GitError, git_command_in};
 
 /// Time between two looks at the stop signal while `git` writes nothing.
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -436,9 +436,8 @@ fn git_records(
     stop: &StopSignal,
     each: impl FnMut(&[u8]) -> Result<(), GitError>,
 ) -> Result<(), GitError> {
-    let mut child = git_command()
+    let mut child = git_command_in(git_dir)?
         .current_dir(git_dir)
-        .env("GIT_DIR", git_dir)
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args(args)

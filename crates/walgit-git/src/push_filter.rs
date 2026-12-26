@@ -17,12 +17,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use crate::content_fetch::{IndexPackOptions, index_pack_with_absent};
 use crate::content_rule::PathList;
 use crate::live_packs::{LivePack, empty_dir, link_live_packs};
-use crate::remote_access::{PrivateDir, base_command};
+use crate::remote_access::{PrivateDir, base_command, base_command_in};
 use crate::special_files::{self, SpecialFiles};
 use crate::stop::{StopSignal, stoppable, task_failed};
 use crate::{
     AbsentSet, GitError, IngestOptions, IngestedPack, Inner, LocalRepo, RefSnapshotData,
-    RefsCached, ge, idx_object_count, peel_tip, refs_key,
+    RefsCached, check_configuration, ge, idx_object_count, peel_tip, refs_key,
 };
 
 /// Prefix of the directory of one push.
@@ -115,6 +115,7 @@ impl PushScratch {
 
     async fn init(self: &Arc<Self>, git_dir: PathBuf) -> Result<(), GitError> {
         let format = self.serving.inner.format.as_str();
+        check_configuration(&git_dir)?;
         let mut command = base_command(&self.git, &self.root);
         command
             .args(["init", "--quiet", "--bare", "--template="])
@@ -555,10 +556,9 @@ impl PushScratch {
             .collect();
         tokio::fs::write(&list, ids).await?;
         let stdin = tokio::fs::File::open(&list).await?.into_std().await;
-        let mut command = base_command(&self.git, &self.root);
+        let mut command = base_command_in(&self.git, &self.root, &self.received_dir())?;
         command
-            .args(["-c", "pack.writeReverseIndex=true", "--git-dir"])
-            .arg(self.received_dir())
+            .args(["-c", "pack.writeReverseIndex=true"])
             // The window memory applies to each thread.
             .args(["pack-objects", "-q", "--threads=4", "--window-memory=64m"])
             .arg("--delta-base-offset")

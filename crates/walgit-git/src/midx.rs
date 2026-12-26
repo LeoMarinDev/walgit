@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use tracing::warn;
 
+use crate::git_command::describe;
 use crate::stop::task_failed;
-use crate::{GitError, LocalRepo, ObjectId, ge, git_command};
+use crate::{GitError, LocalRepo, ObjectId, ge, git_command_in};
 
 #[derive(Debug)]
 pub struct VerifiedMidx {
@@ -16,7 +17,7 @@ pub struct VerifiedMidx {
 }
 
 fn checked(command: &mut Command, input: Option<&[u8]>) -> Result<(), GitError> {
-    let description = format!("{command:?}");
+    let description = describe(command);
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -70,7 +71,7 @@ pub(crate) fn clear_stale_midx_lock(repo: &LocalRepo) {
 /// graph, which would give a client an incomplete pack.
 fn test_bitmap(repo: &LocalRepo, commit: &ObjectId) -> Result<(), GitError> {
     let walk = checked(
-        git_command()
+        git_command_in(repo.path())?
             .env("LC_ALL", "C") // the text of the error is compared below
             .arg("-C")
             .arg(repo.path())
@@ -228,18 +229,16 @@ impl LocalRepo {
             clear_stale_midx_lock(&repo);
             let input = format!("{}\n", names.join("\n"));
             checked(
-                git_command().arg("-C").arg(repo.path()).args([
-                    "multi-pack-index",
-                    "write",
-                    "--bitmap",
-                    "--stdin-packs",
-                ]),
+                git_command_in(repo.path())?
+                    .arg("-C")
+                    .arg(repo.path())
+                    .args(["multi-pack-index", "write", "--bitmap", "--stdin-packs"]),
                 Some(input.as_bytes()),
             )?;
             let verified = verify_files(&repo)
                 .and_then(|verified| {
                     checked(
-                        git_command()
+                        git_command_in(repo.path())?
                             .arg("-C")
                             .arg(repo.path())
                             .args(["multi-pack-index", "verify"]),
@@ -263,11 +262,10 @@ impl LocalRepo {
                 return Err(refused);
             }
             checked(
-                git_command().arg("-C").arg(repo.path()).args([
-                    "config",
-                    "pack.allowPackReuse",
-                    "single",
-                ]),
+                git_command_in(repo.path())?
+                    .arg("-C")
+                    .arg(repo.path())
+                    .args(["config", "pack.allowPackReuse", "single"]),
                 None,
             )?;
             repo.refresh()?;

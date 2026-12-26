@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use walgit_git::git_command;
+use walgit_git::git_command_in;
 
 use crate::SynthSize;
 
@@ -49,8 +49,8 @@ pub async fn run(
     std::fs::create_dir_all(&out)?;
 
     // git init
-    let _git_dir = out.join(".git");
-    let status = git_command()
+    let git_dir = out.join(".git");
+    let status = git_command_in(&git_dir)?
         .args(["init", "--quiet", "--template="])
         .current_dir(&out)
         .stdin(Stdio::null())
@@ -69,7 +69,7 @@ pub async fn run(
         ("committer.date", "2020-01-01T00:00:00Z"),
         ("author.date", "2020-01-01T00:00:00Z"),
     ] {
-        git_command()
+        git_command_in(&git_dir)?
             .args(["config", key, val])
             .current_dir(&out)
             .stdout(Stdio::null())
@@ -89,7 +89,7 @@ pub async fn run(
     let stream = generate_stream(seed, n_commits, n_files, n_branches, n_tags, binary);
 
     // Pipe the stream to `git fast-import`.
-    let mut child = git_command()
+    let mut child = git_command_in(&git_dir)?
         .args(["fast-import", "--quiet", "--done"])
         .current_dir(&out)
         .stdin(Stdio::piped())
@@ -110,7 +110,7 @@ pub async fn run(
     }
 
     // Checkout the main branch so it's a working tree.
-    git_command()
+    git_command_in(&git_dir)?
         .args(["checkout", "-f", "main"])
         .current_dir(&out)
         .stdout(Stdio::null())
@@ -118,7 +118,7 @@ pub async fn run(
         .status()?;
 
     // Verify with git fsck.
-    let fsck = git_command()
+    let fsck = git_command_in(&git_dir)?
         .args(["fsck", "--full", "--strict"])
         .current_dir(&out)
         .output()
@@ -131,7 +131,7 @@ pub async fn run(
     }
 
     // Print the HEAD commit for verification.
-    let head = git_command()
+    let head = git_command_in(&git_dir)?
         .args(["rev-parse", "HEAD"])
         .current_dir(&out)
         .output()?;

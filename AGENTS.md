@@ -662,14 +662,21 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     host needs a guessed limit. A separate object: each plan needs one more GET, and one CAS cannot change two
     objects. A log entry: one more PUT, and one more GET for each reader. The log thus has no history of requests.
 
-- **D61 (2026-12-26): Each hook event is off by its name.** From Git 2.54, the configuration can define a hook
+- **D61 (2026-12-26): No hook of a configuration starts.** From Git 2.54, the configuration can define a hook
   (`hook.<name>.event`, `hook.<name>.command`), and `core.hooksPath` does not stop it. Git has no setting that
   stops all of them. So `git_command` also gives `-c hook.<event>.enabled=false` for each event of `githooks(5)`.
   Git before 2.98 does not stop hook files with this setting, so both settings stay. Git 2.54 has the new hooks
-  and not the switch for an event, so do not use 2.54. A limit stays: a configuration that also has
-  `hook.<event>.command` makes Git ignore the switch. A person who can write the configuration of a repository
-  can start a program in other ways too, so this is not a new right. For a new version of Git, compare
-  `Documentation/githooks.adoc` with `HOOK_EVENTS`.
+  and not the switch for an event, so do not use 2.54. A repository that also has `hook.<event>.command` makes
+  Git ignore the switch. So `git_command_in` reads `config` and `config.worktree` before each start in a
+  repository, and refuses a `hook` section, an include and a `commondir` file. It sets `GIT_DIR`, so Git reads
+  the directory that the check read. `git_command` is only for a start without a repository. A race stays: a
+  process that can write the file can change it between the check and the start. The check does not read the
+  global file, the system file and the `GIT_CONFIG_*` variables of the host. They belong to the operator, and
+  `hook.<event>.command` in them still starts a hook. An error names a command without the options that
+  `git_command` gives to each start: they are longer than the kept start and would hide the subcommand. For a
+  new version of Git, compare `Documentation/githooks.adoc` with `HOOK_EVENTS`.
+  - **Rejected.** `git config` for the check: it doubles the time of a start and has the same race. A list of
+    permitted keys: it refuses older copies.
 
 ## 5. Working rules
 

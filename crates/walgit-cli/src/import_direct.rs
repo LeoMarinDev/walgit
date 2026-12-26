@@ -21,7 +21,7 @@ use tracing::info;
 use walgit_proto::prost::Message;
 
 use walgit_config::Config;
-use walgit_git::git_command;
+use walgit_git::git_command_in;
 use walgit_proto::keys;
 use walgit_proto::v1::{Checkpoint, CheckpointRef, Manifest, PackRef, Ref, RefSnapshot};
 use walgit_proto::{WAL_FORMAT_VERSION, time};
@@ -272,6 +272,7 @@ pub async fn run_with_store(
     let id = walgit_git::RepoId::new(owner, name)?;
     let repo_key = id.to_string();
     let git_dir = crate::import::resolve_git_dir(&opts.from)?;
+    crate::import::check_repository(&git_dir)?;
     let format = crate::import::detect_object_format(&git_dir)?;
     info!(git_dir = %git_dir.display(), format = ?format, "direct import");
 
@@ -320,7 +321,7 @@ pub async fn run_with_store(
         pack_dir.display()
     );
     if opts.packs.is_none() {
-        let loose: u64 = count_loose(&git_dir);
+        let loose: u64 = count_loose(&git_dir)?;
         anyhow::ensure!(
             loose == 0,
             "{loose} loose objects in source; run `git repack -d` (or pass --packs)"
@@ -866,11 +867,12 @@ fn hostname() -> String {
         .map_or_else(|_| "local".into(), |s| s.trim().to_string())
 }
 
-fn count_loose(git_dir: &Path) -> u64 {
-    git_command()
+fn count_loose(git_dir: &Path) -> Result<u64> {
+    let out = git_command_in(git_dir)?
         .args(["count-objects"])
         .current_dir(git_dir)
-        .output()
+        .output();
+    Ok(out
         .ok()
         .and_then(|o| {
             String::from_utf8_lossy(&o.stdout)
@@ -878,12 +880,12 @@ fn count_loose(git_dir: &Path) -> u64 {
                 .next()
                 .and_then(|n| n.parse().ok())
         })
-        .unwrap_or(0)
+        .unwrap_or(0))
 }
 
 /// `for-each-ref` with peeled tags + HEAD target.
 fn read_ref_snapshot(git_dir: &Path) -> Result<RefSnapshot> {
-    let out = git_command()
+    let out = git_command_in(git_dir)?
         .args([
             "for-each-ref",
             "--format=%(objectname)%00%(*objectname)%00%(refname)",
@@ -913,7 +915,7 @@ fn read_ref_snapshot(git_dir: &Path) -> Result<RefSnapshot> {
     }
     refs.sort_by(|a, b| a.name.cmp(&b.name));
     refs.dedup_by(|a, b| a.name == b.name);
-    let head = git_command()
+    let head = git_command_in(git_dir)?
         .args(["symbolic-ref", "-q", "HEAD"])
         .current_dir(git_dir)
         .output()?;
@@ -960,9 +962,7 @@ pub fn verify_refs_in_packs(
     input.push('\n');
     let run = |args: &[&str], stdin: &str| -> Result<std::process::Output> {
         use std::io::Write;
-        let mut child = git_command()
-            .arg("--git-dir")
-            .arg(scratch.path())
+        let mut child = git_command_in(scratch.path())?
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1043,16 +1043,12 @@ fn scan_packs(dir: &Path) -> Result<Vec<LocalPack>> {
 /// --revs --all` into `dir/pack-<hash>.pack` + `.history` marker.
 fn build_history_pack(git_dir: &Path, dir: &Path, base: &str) -> Result<LocalPack> {
     use std::io::Write;
-    let tips = git_command()
-        .arg("--git-dir")
-        .arg(git_dir)
+    let tips = git_command_in(git_dir)?
         .args(["for-each-ref", "--format=%(objectname)"])
         .output()
         .context("git for-each-ref")?;
     anyhow::ensure!(tips.status.success(), "git for-each-ref failed");
-    let mut child = git_command()
-        .arg("--git-dir")
-        .arg(git_dir)
+    let mut child = git_command_in(git_dir)?
         .args([
             "pack-objects",
             "--filter=blob:none",
@@ -1095,9 +1091,7 @@ fn build_history_pack(git_dir: &Path, dir: &Path, base: &str) -> Result<LocalPac
 /// `git commit-graph write --reachable --split=replace --changed-paths` in the
 /// source, then copy the single chain layer to `dest`.
 fn build_commit_graph_layer(git_dir: &Path, dest: &Path) -> Result<()> {
-    let st = git_command()
-        .arg("--git-dir")
-        .arg(git_dir)
+    let st = git_command_in(git_dir)?
         .args([
             "commit-graph",
             "write",

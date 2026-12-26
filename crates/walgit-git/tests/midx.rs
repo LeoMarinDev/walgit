@@ -231,6 +231,38 @@ async fn an_audit_of_the_connectivity_finds_damage_beside_the_packs() {
     assert!(repo.fsck_streaming(true, |_| {}).await.unwrap().ok);
 }
 
+/// `--no-full` does not read the parent commit, so only the first command finds this damage. Git
+/// 2.47 prints the error and gives code 0, so the test takes the expected code from Git.
+#[tokio::test]
+async fn an_audit_of_the_connectivity_keeps_the_exit_code_of_its_first_command() {
+    let root = tempfile::tempdir().unwrap();
+    let (repo, [first, _], packs) = one_pack(root.path(), 2).await;
+    let pack = repo.pack_path(packs.first().unwrap());
+    let index = pack.with_extension("idx");
+    let list = common::run_git(repo.path(), &["verify-pack", "-v", index.to_str().unwrap()]);
+    let line = list.lines().find(|line| line.starts_with(&first)).unwrap();
+    let offset: usize = line.split_whitespace().nth(4).unwrap().parse().unwrap();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    // The compressed data starts after a header of 2 bytes.
+    *bytes.get_mut(offset + 8).unwrap() ^= 1;
+    // Git makes this file read-only.
+    std::fs::remove_file(&pack).unwrap();
+    std::fs::write(&pack, bytes).unwrap();
+
+    let code = |mode: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        git.current_dir(repo.path()).arg("fsck").args(mode);
+        git.output().unwrap().status.code()
+    };
+    let expected = code(&["--full", "--strict", "--connectivity-only"]);
+    assert_eq!(code(&["--no-full"]), Some(0));
+    let mut log = Vec::new();
+    let report = repo.fsck_streaming(true, |line| log.push(line)).await;
+    let report = report.unwrap();
+    assert!(!report.ok && report.problems > 0, "{report:?} {log:#?}");
+    assert_eq!(report.exit_code, expected, "{log:#?}");
+}
+
 /// A `git` first in `PATH`. A file beside it selects each fault:
 /// - `answer`: `rev-list --test-bitmap` fails with this text. Like Git, it gives a translated
 ///   text in another locale.

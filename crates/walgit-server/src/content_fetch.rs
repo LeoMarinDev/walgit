@@ -26,7 +26,7 @@ use walgit_git::content_fetch::{FetchError, Scratch, Watch};
 use walgit_git::content_rule::{PathList, missing_contents, select_contents};
 use walgit_git::live_packs::live_packs;
 use walgit_git::remote_access::{
-    Credential, Limit, OpenRemote, RemoteAccess, RemoteError, RemoteUrl, base_command,
+    Credential, Limit, OpenRemote, RemoteAccess, RemoteError, RemoteUrl, base_command_in,
 };
 use walgit_git::special_files::SpecialFiles;
 use walgit_git::stop::{StopSignal, stoppable};
@@ -736,9 +736,7 @@ impl Fetch<'_> {
     async fn git(&self, args: &[&str], input: String) -> Result<Output, Stop> {
         let dir = self.scratch.fetch_dir();
         let home = dir.parent().unwrap_or(&dir);
-        let mut child = base_command(&self.st.cfg.git.binary, home)
-            .arg("--git-dir")
-            .arg(&dir)
+        let mut child = base_command_in(&self.st.cfg.git.binary, home, &dir)?
             .args(args)
             .current_dir(home)
             .stdin(Stdio::piped())

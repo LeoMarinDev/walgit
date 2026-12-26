@@ -6,12 +6,12 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use common::{SourceRepo, cursor, run_git};
-use walgit_git::{IngestOptions, LocalRepo, ObjectFormat, RepoId, follow};
+use walgit_git::{GitError, IngestOptions, LocalRepo, ObjectFormat, RepoId, follow};
 use walgit_proto::v1::{RefTransaction, RefUpdate};
 
 const HOOKS: [&str; 10] = [
@@ -128,6 +128,12 @@ async fn serving_copy(root: &Path, src: &SourceRepo) -> LocalRepo {
     repo
 }
 
+fn assert_refused<T>(result: Result<T, GitError>, file: &Path) {
+    let error = result.err();
+    let refused = matches!(&error, Some(GitError::RefusedConfiguration { path }) if path == file);
+    assert!(refused, "{error:?}");
+}
+
 #[tokio::test]
 async fn a_serving_copy_starts_no_hook() {
     let (root, src) = (tempfile::tempdir().unwrap(), SourceRepo::new());
@@ -154,11 +160,19 @@ async fn a_serving_copy_starts_no_hook() {
         }
 
         let name = format!("refs/heads/{step}");
-        repo.apply_ref_txn(&set(&name, &head), true).unwrap();
+        let applied = repo.apply_ref_txn(&set(&name, &head), true);
         let other = format!("refs/heads/{step}-git");
-        let out = repo.git(&["update-ref", &other, &head]).await.unwrap();
-        assert!(out.status.success());
-        repo.pack_refs().unwrap();
+        let out = repo.git(&["update-ref", &other, &head]).await;
+        if step == "defined" {
+            let file = repo.path().join("config");
+            assert_refused(applied, &file);
+            assert_refused(out, &file);
+            assert_refused(repo.pack_refs(), &file);
+        } else {
+            applied.unwrap();
+            assert!(out.unwrap().status.success());
+            repo.pack_refs().unwrap();
+        }
         assert_eq!(traps.started(), "", "{step}");
     }
 }
@@ -192,12 +206,69 @@ async fn a_follow_starts_no_hook() {
         }
         for token in [None, Some("t")] {
             src.commit_file("file2.txt", &format!("{defined} {token:?}\n"), "next");
-            follow::fetch_refs(upstream, token, &objects, &have, &refs, &scratch)
-                .await
-                .unwrap();
+            let done = follow::fetch_refs(upstream, token, &objects, &have, &refs, &scratch).await;
+            if defined {
+                assert_refused(done, &scratch.join("config"));
+            } else {
+                done.unwrap();
+            }
             assert_eq!(traps.started(), "", "{defined} {token:?}");
         }
     }
+}
+
+/// The switch of each event also works without the check.
+#[tokio::test]
+async fn a_defined_hook_does_not_start_without_the_check() {
+    let (root, src) = (tempfile::tempdir().unwrap(), SourceRepo::new());
+    let repo = serving_copy(root.path(), &src).await;
+    let (head, traps) = (src.head(), Traps::new());
+    if traps.define(repo.path()) {
+        traps.assert_active(repo.path(), &head);
+    }
+    let mut update = walgit_git::git_command();
+    update.current_dir(repo.path());
+    update.args(["update-ref", "refs/heads/next", &head]);
+    let out = update.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(traps.started(), "");
+}
+
+/// `git init` reads a `config` that is there already. `hook.<event>.command` goes around the
+/// switch of the event.
+#[test]
+fn a_new_repository_with_an_old_configuration_is_refused() {
+    let (root, traps) = (tempfile::tempdir().unwrap(), Traps::new());
+    let id = RepoId::new("o", "r").unwrap();
+    let dir = id.local_dir(root.path());
+    let trap = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        let active = traps.define(dir);
+        let config = dir.join("config");
+        let text = std::fs::read_to_string(&config).unwrap();
+        let switch = "[hook \"reference-transaction\"]\n\tcommand = true\n";
+        std::fs::write(config, format!("{text}{switch}")).unwrap();
+        active
+    };
+    // The control: `init` without the check starts the hook.
+    let control = root.path().join("control.git");
+    std::fs::create_dir(&control).unwrap();
+    std::fs::write(control.join("config"), "").unwrap();
+    let active = trap(&control);
+    let mut init = walgit_git::git_command();
+    init.args(["init", "-q", "--bare", "--template="])
+        .arg(&control);
+    assert!(init.output().unwrap().status.success());
+    assert_eq!(!traps.started().is_empty(), active);
+    let _ = std::fs::remove_file(traps.log());
+
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config"), "").unwrap();
+    trap(&dir);
+    let made = LocalRepo::init(root.path(), &id, ObjectFormat::Sha1).map(|_| ());
+    assert_refused(made, &dir.join("config"));
+    assert_eq!(traps.started(), "");
+    assert!(!dir.join("HEAD").exists());
 }
 
 #[tokio::test]
@@ -227,9 +298,8 @@ fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// `git_command` is the only place that names the program, so each call has the block.
-#[test]
-fn production_code_starts_git_only_with_the_block() {
+/// Each line of the production code outside `git_command.rs`, with its file and its number.
+fn production_lines() -> Vec<(String, usize, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
     for entry in std::fs::read_dir(crates).unwrap() {
@@ -239,7 +309,7 @@ fn production_code_starts_git_only_with_the_block() {
         }
     }
     assert!(files.len() > 50, "{}", files.len());
-    let mut direct = Vec::new();
+    let mut lines = Vec::new();
     for file in files {
         let name = file.strip_prefix(crates).unwrap().display().to_string();
         if name == "walgit-git/src/git_command.rs" || name.ends_with("_tests.rs") {
@@ -255,10 +325,46 @@ fn production_code_starts_git_only_with_the_block() {
             after_cfg = line == "#[cfg(test)]" || (after_cfg && line.starts_with("#["));
             if in_tests {
                 in_tests = line != "}";
-            } else if line.contains("Command::new(\"git\")") || line.contains("Command::new(git)") {
-                direct.push(format!("{name}:{}", number + 1));
+            } else {
+                lines.push((name.clone(), number + 1, line.to_string()));
             }
         }
     }
+    lines
+}
+
+/// `git_command` is the only place that names the program, so each call has the block.
+#[test]
+fn production_code_starts_git_only_with_the_block() {
+    let names = ["Command::new(\"git\")", "Command::new(git)"];
+    let mut direct = production_lines();
+    direct.retain(|(_, _, line)| names.iter().any(|name| line.contains(name)));
     assert!(direct.is_empty(), "{direct:#?}");
+}
+
+/// Each start in a repository uses `git_command_in` or `base_command_in`, which check its
+/// configuration. A new line in this list needs a reason why no repository has a part in it.
+#[test]
+fn production_code_starts_git_in_a_repository_only_after_the_check() {
+    let expected = [
+        // `rev-parse` for the owner check, after `check_configuration`.
+        ("walgit-cli/src/import.rs", 1),
+        // `init`, after `check_configuration`.
+        ("walgit-cli/src/mirror.rs", 1),
+        ("walgit-git/src/content_fetch.rs", 1),
+        ("walgit-git/src/lib.rs", 1),
+        ("walgit-git/src/push_filter.rs", 1),
+        // `base_command` with its `git_program`, `base_command_in` and `RemoteAccess::run`.
+        ("walgit-git/src/remote_access.rs", 4),
+        // `init`, after `check_configuration`.
+        ("walgit-git/src/special_files.rs", 1),
+    ];
+    let starts = ["git_command()", "base_command(", "git_program("];
+    let mut lines = production_lines();
+    lines.retain(|(_, _, line)| starts.iter().any(|start| line.contains(start)));
+    let mut found = BTreeMap::new();
+    for (file, _, _) in &lines {
+        *found.entry(file.as_str()).or_insert(0) += 1;
+    }
+    assert_eq!(found, BTreeMap::from(expected), "{lines:#?}");
 }
