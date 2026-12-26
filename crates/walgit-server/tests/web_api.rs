@@ -1024,6 +1024,215 @@ async fn an_old_tree_answer_in_the_store_is_not_used() -> TestResult {
     Ok(())
 }
 
+/// `object-info` takes the size from the object header. The answer stays the same
+/// when the content of the large blob is damaged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_info_does_not_read_the_content() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    git_in(dir, &["init", "-q", "-b", "main"])?;
+    git_in(dir, &["config", "user.email", "t@t"])?;
+    git_in(dir, &["config", "user.name", "Tester"])?;
+    let lines: Vec<String> = (0..4000).map(|n| format!("line {n}\n")).collect();
+    let text = lines.concat();
+    std::fs::write(dir.join("empty.txt"), "")?;
+    std::fs::write(dir.join("small.txt"), "small\n")?;
+    std::fs::write(dir.join("big.txt"), vec![b'b'; 2 * 1024 * 1024 + 1])?;
+    std::fs::write(dir.join("one.txt"), &text)?;
+    std::fs::write(dir.join("two.txt"), text + "one more line\n")?;
+    git_in(dir, &["add", "."])?;
+    git_in(dir, &["commit", "-q", "-m", "objects"])?;
+    git_in(dir, &["tag", "-a", "v1", "-m", "release"])?;
+    let url = server.repo_url("o", "r");
+    // No delta for the large file, so its content is at one place in the pack.
+    let config = "core.bigFileThreshold=1m";
+    git_in(dir, &["-c", config, "push", "-q", &url, "main", "v1"])?;
+
+    let names = [
+        "rev-parse",
+        "main:big.txt",
+        "main:one.txt",
+        "main:two.txt",
+        "main:empty.txt",
+        "main:small.txt",
+        "main^{tree}",
+        "main",
+        "v1",
+    ];
+    let found = git_in(dir, &names)?;
+    let mut ids: Vec<&str> = found.lines().collect();
+    let mut sizes = Vec::new();
+    for id in &ids {
+        let size = git_in(dir, &["cat-file", "-s", id])?;
+        sizes.push(size.trim().parse::<i64>()?);
+    }
+    // An absent object and an invalid ID.
+    let absent = "1".repeat(40);
+    ids.extend([absent.as_str(), "zz"]);
+    sizes.extend([-1, -1]);
+    // A repeated ID gets its own line.
+    ids.push(ids[0]);
+    sizes.push(sizes[0]);
+    let expected = harness::object_info_answer(&sizes);
+
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = server.state.registry.open(&id).await?;
+    let format = "--batch-check=%(objectname) %(deltabase)";
+    let list = ["cat-file", "--batch-all-objects", format];
+    let bases = git_in(handle.local().path(), &list)?;
+    let none = "0".repeat(40);
+    let is_delta = |id: &str| {
+        let line = bases.lines().find(|line| line.starts_with(id));
+        !line.unwrap().ends_with(&none)
+    };
+    assert!(!is_delta(ids[0]), "the large blob must not be a delta");
+    assert!(is_delta(ids[1]) || is_delta(ids[2]), "one must be a delta");
+    assert_eq!(server.object_info("o", "r", &ids).await?, expected);
+
+    damage_content(&server, &[ids[0].to_string()]).await?;
+    // The server can have a map of the pack from before the damage.
+    handle.local().refresh()?;
+    let big = gix_hash::ObjectId::from_hex(ids[0].as_bytes()).unwrap();
+    let repo = handle.local().gix();
+    // The control: a read of damaged content fails.
+    assert!(repo.find_object(big).is_err(), "the content is readable");
+    assert_eq!(server.object_info("o", "r", &ids).await?, expected);
+    Ok(())
+}
+
+/// A damaged pack index makes the task panic. The text of the panic goes only to
+/// the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_info_hides_the_text_of_a_panic() -> TestResult {
+    use std::io::{Seek as _, Write as _};
+    // An index of version 2: header, fanout table, IDs, checksums, offsets.
+    const TABLES: usize = 8 + 256 * 4;
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let src = harness::TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["push", "-q", &server.repo_url("o", "r"), "main"])?;
+    let commit = git_in(&src, &["rev-parse", "main"])?;
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = server.state.registry.open(&id).await?;
+    let local = handle.local();
+    let mut indexes = Vec::new();
+    for pack in local.packs()? {
+        let name = format!("objects/pack/pack-{}.idx", pack.checksum);
+        let idx = local.path().join(name);
+        // Git writes a read-only file, and this test needs to change it.
+        let copy = idx.with_extension("copy");
+        std::fs::write(&copy, std::fs::read(&idx)?)?;
+        std::fs::rename(&copy, &idx)?;
+        indexes.push(idx);
+    }
+    assert!(!indexes.is_empty(), "the host must have a local pack");
+    // This loads and examines each index. The server sees a later change in its map.
+    local.refresh()?;
+    for idx in indexes {
+        let bytes = std::fs::read(&idx)?;
+        let count = u32::from_be_bytes(bytes[TABLES - 4..TABLES].try_into()?) as usize;
+        // Each offset names an entry of a table that this index does not have.
+        let offsets = TABLES + count * (20 + 4);
+        let mut file = std::fs::OpenOptions::new().write(true).open(&idx)?;
+        file.seek(std::io::SeekFrom::Start(offsets as u64))?;
+        file.write_all(&vec![0xff; count * 4])?;
+    }
+    let answer = server.object_info("o", "r", &[commit.trim()]).await;
+    assert_eq!(
+        answer.unwrap_err().to_string(),
+        "object-info -> 500 Internal Server Error: internal error: object-info task failed"
+    );
+    Ok(())
+}
+
+/// The write side of a FIFO, or None if no thread reads it.
+fn fifo_writer(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).custom_flags(libc::O_NONBLOCK);
+    match options.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A stopped request drops its read guard, but its blocking task can still read.
+/// The task has its own pin, so the cache does not remove the packs until the task
+/// ends. The task ends before the next object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_object_info_request_keeps_the_packs() -> TestResult {
+    use std::time::Duration;
+    let server = Server::start_with_tweak(|cfg| {
+        cfg.cache.max_bytes = bytesize::ByteSize::b(0);
+        cfg.cache.evict_idle_after = Duration::ZERO;
+    })
+    .await?;
+    server.put_repo("o", "r").await?;
+    let src = harness::TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["push", "-q", &server.repo_url("o", "r"), "main"])?;
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let registry = &server.state.registry;
+    let handle = registry.open(&id).await?;
+    drop(handle.sync().await?);
+
+    // The lookup of an absent object reads this file, and a FIFO stops the task there.
+    let info = handle.local().path().join("objects/info");
+    std::fs::create_dir_all(&info)?;
+    let (fifo, next) = (info.join("alternates"), info.join("next"));
+    for path in [&fifo, &next] {
+        let made = std::process::Command::new("mkfifo").arg(path).status()?;
+        assert!(made.success(), "mkfifo {}", path.display());
+    }
+    let route = walgit_server::repo::RepoRoute {
+        id,
+        subpath: "git-upload-pack".into(),
+        had_git_suffix: true,
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    let version = axum::http::HeaderValue::from_static("version=2");
+    headers.insert("git-protocol", version);
+    let absent = ["1".repeat(40), "2".repeat(40)];
+    let body = harness::object_info_request(&[&absent[0], &absent[1]]).into();
+    let state = server.state.clone();
+    let request = tokio::spawn(async move {
+        walgit_server::smart::upload_pack(&state, &route, &headers, body).await
+    });
+    let writer = loop {
+        assert!(!request.is_finished(), "the request must wait for its task");
+        if let Some(writer) = fifo_writer(&fifo)? {
+            break writer;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    // The task reads the first object now. Only a read of the second one opens `next`.
+    std::fs::rename(&next, &fifo)?;
+    request.abort();
+    // The guard of the request ends here, so only the pin can keep the packs.
+    let Ok(end) = tokio::time::timeout(Duration::from_secs(10), request).await else {
+        // Without the file, the read can end, and then this test can end.
+        std::fs::remove_file(&fifo)?;
+        anyhow::bail!("the read blocks the thread of the request");
+    };
+    assert!(end.is_err_and(|e| e.is_cancelled()));
+    let report = registry.evict_idle().await?;
+    assert_eq!(report.evicted, 0, "the cache removed packs under a read");
+
+    drop(writer);
+    let end = async {
+        while registry.evict_idle().await?.evicted == 0 {
+            let reads = fifo_writer(&fifo)?.is_some();
+            assert!(!reads, "the task of a stopped request read the next object");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(30), end).await??;
+    Ok(())
+}
+
 /// D15/D27: the repo-scoped API is `/{owner}/{repo}/api/…` (and `…/api-browser/…`);
 /// the pre-D15 `/services/api/{owner}/{repo}/…` shape is gone (no aliases —
 /// AGENTS banner).

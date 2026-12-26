@@ -204,6 +204,22 @@ impl Server {
         }
     }
 
+    /// The answer to the protocol v2 command `object-info` for `ids`.
+    pub async fn object_info(&self, owner: &str, repo: &str, ids: &[&str]) -> Result<String> {
+        let url = format!("{}/git-upload-pack", self.repo_url(owner, repo));
+        let resp = reqwest::Client::new()
+            .post(&url)
+            .header("Git-Protocol", "version=2")
+            .header("Content-Type", "application/x-git-upload-pack-request")
+            .body(object_info_request(ids))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        ensure!(status.is_success(), "object-info -> {status}: {text}");
+        Ok(text)
+    }
+
     pub async fn ls_remote(&self, owner: &str, repo: &str) -> Result<String> {
         let out = tokio::process::Command::new("git")
             .args(["ls-remote", &self.repo_url(owner, repo)])
@@ -329,6 +345,26 @@ pub fn git(args: &[&str], cwd: &Path) -> Result<()> {
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(())
+}
+
+/// One packet for each line, and then a flush packet.
+fn pkt_lines(lines: impl IntoIterator<Item = String>) -> String {
+    let packet = |line: String| format!("{:04x}{line}\n", line.len() + 5);
+    let mut packets: Vec<String> = lines.into_iter().map(packet).collect();
+    packets.push("0000".into());
+    packets.concat()
+}
+
+/// The server reads the arguments of `object-info` only before a delimiter packet.
+pub fn object_info_request(ids: &[&str]) -> String {
+    let command = "command=object-info".to_string();
+    let ids = ids.iter().map(|id| format!("oid {id}"));
+    pkt_lines(std::iter::once(command).chain(ids))
+}
+
+/// The complete answer to `object-info` for objects with these sizes.
+pub fn object_info_answer(sizes: &[i64]) -> String {
+    pkt_lines(sizes.iter().map(|size| format!("size {size}")))
 }
 
 /// Run `git` in `dir`, returning stdout.

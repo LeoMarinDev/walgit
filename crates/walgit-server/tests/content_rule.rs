@@ -723,6 +723,30 @@ async fn the_tree_api_gives_no_readme_for_an_absent_blob() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_info_gives_no_size_for_an_absent_blob() {
+    let mut src = source();
+    let big = vec![b'a'; 2 * 1024 * 1024 + 1];
+    std::fs::write(src.dir.path().join("gone-big.txt"), big).unwrap();
+    src.c3 = commit_on(&src, &src.c3, "gone-small.txt", "small");
+    let ids = ["gone-small.txt", "gone-big.txt"].map(|name| blob(&src, &src.c3, name));
+    let absent = ids.each_ref().map(String::as_str);
+
+    let server = start().await;
+    let handle = store_with(&server, &src, "r", &absent).await;
+    let paths = ["*", "!gone-small.txt", "!gone-big.txt"];
+    permit(&handle, MAIN, &src.c3, &absent, &paths).await;
+    for id in absent {
+        assert!(!handle.local().has_object(&oid(id)), "{id} is present");
+    }
+
+    // The present blob between the two has the content `b3` and a line feed.
+    let present = blob(&src, &src.c3, "b.txt");
+    let asked = [absent[0], present.as_str(), absent[1]];
+    let answer = step("object-info", server.object_info("o", "r", &asked)).await;
+    assert_eq!(answer.unwrap(), harness::object_info_answer(&[-1, 3, -1]));
+}
+
 async fn next(server: &Server, handle: &RepoHandle) -> Unit {
     let unit = next_unit(&server.state, handle.id());
     step("next unit", unit).await.unwrap()

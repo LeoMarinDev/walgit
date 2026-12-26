@@ -338,24 +338,52 @@ async fn upload_pack_v2(
         "object-info" => {
             let _guard = handle.sync().await.map_err(wal_err)?;
             let req = walgit_git::pkt::parse_object_info(&cmd);
-            let mut sizes_buf = Vec::with_capacity(256);
-            let repo = handle.local().gix();
-            for hex in &req.oids {
-                let size = gix_hash::ObjectId::from_hex(hex.as_bytes())
-                    .ok()
-                    .and_then(|oid| repo.find_object(oid).ok())
-                    .map_or(-1, |o| o.data.len() as i64);
-                pktline::encode_text(&mut sizes_buf, &format!("size {size}\n"));
-            }
-            pktline::encode_flush(&mut sizes_buf);
+            let local = handle.local().clone();
+            // A stopped request drops `_guard`, but the blocking task can still read.
+            // The task has its own pin, so the cache does not remove the packs until
+            // the task ends.
+            let pin = handle.pin_local_objects().await;
+            let sizes = walgit_git::stop::stoppable(None, move |stop| {
+                let _pin = pin;
+                object_sizes(&local, &req.oids, stop)
+            })
+            .await
+            .map_err(|e| {
+                // The text can come from a panic, so only the log gets it.
+                tracing::error!(error = %e, "object-info task failed");
+                ApiError::Internal("object-info task failed".into())
+            })?;
             Ok(text_response(
                 "application/x-git-upload-pack-result",
                 no_cache_headers(),
-                sizes_buf,
+                sizes,
             ))
         }
         other => Err(ApiError::BadRequest(format!("unknown v2 command: {other}"))),
     }
+}
+
+/// The answer to `object-info`: one `size` line for each ID, in the sequence of
+/// the request. An absent object and an invalid ID give -1. The function reads
+/// only the header of each object, and for a delta also its first bytes. It fails
+/// when `stop` ends the work.
+fn object_sizes(
+    local: &walgit_git::LocalRepo,
+    oids: &[String],
+    stop: &walgit_git::stop::StopSignal,
+) -> Result<Vec<u8>, walgit_git::GitError> {
+    let repo = local.gix();
+    let mut buf = Vec::with_capacity(256);
+    for hex in oids {
+        stop.check()?;
+        let size = gix_hash::ObjectId::from_hex(hex.as_bytes())
+            .ok()
+            .and_then(|oid| repo.find_header(oid).ok())
+            .map_or(-1, |header| header.size() as i64);
+        pktline::encode_text(&mut buf, &format!("size {size}\n"));
+    }
+    pktline::encode_flush(&mut buf);
+    Ok(buf)
 }
 
 /// One sideband packet (`band` 1 = data, 2 = progress, 3 = error).
