@@ -266,7 +266,11 @@ async fn run_op(
 ) -> Option<serde_json::Value> {
     let task = match crate::ops::start(state.clone(), id.clone(), "follow", params).await {
         Ok(t) | Err(crate::ops::StartError::AlreadyRunning(t)) => t,
-        Err(crate::ops::StartError::UnknownOp) => return None,
+        Err(
+            crate::ops::StartError::UnknownOp
+            | crate::ops::StartError::Refused(_)
+            | crate::ops::StartError::Failed(_),
+        ) => return None,
     };
     if !task.wait_done(std::time::Duration::from_hours(1)).await {
         warn!(repo = %id, "follow: op still running after 1h; moving on");

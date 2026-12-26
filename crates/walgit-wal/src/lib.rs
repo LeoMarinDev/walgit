@@ -2,6 +2,7 @@
 //! catch-up/materialize of local repos, ref snapshots. See AGENTS.md §2 and AGENTS.md §2.
 
 mod absent;
+mod base_rebuild;
 mod checkpoint;
 mod classification;
 mod closure;
@@ -21,6 +22,9 @@ mod sync;
 pub mod tasks;
 
 pub use absent::{AbsentRecord, AbsentUpdate};
+pub use base_rebuild::{
+    BaseRequestState, MAX_LOST_ATTEMPTS, base_request_state, open_base_request,
+};
 pub use checkpoint::{CheckpointTrigger, checkpoint_due};
 pub use classification::{MAX_REPLACEMENT_PACKS, PackClassification};
 pub use error::{CoordError, RefError, WalError};

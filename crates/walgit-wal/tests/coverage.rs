@@ -764,7 +764,7 @@ async fn assert_sealed(contended: &Contended) {
 async fn a_contended_seal_refuses_a_changed_input_or_output() {
     type Change = fn(&mut Vec<PackRef>);
     // The live packs are the input and then the output.
-    let cases: [(&str, Change); 4] = [
+    let cases: [(&str, Change); 5] = [
         ("replacement output is not committed", |packs| {
             packs.remove(1);
         }),
@@ -773,6 +773,9 @@ async fn a_contended_seal_refuses_a_changed_input_or_output() {
         }),
         ("replacement input scope changed during work", |packs| {
             packs[0].pack_size += 1;
+        }),
+        ("replacement input scope changed during work", |packs| {
+            packs[0].group_coverages.push(PackGroupCoverage::default());
         }),
         ("replacement input retired during work", |packs| {
             packs.remove(0);

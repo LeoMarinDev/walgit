@@ -188,6 +188,19 @@ Anything long-running is a **task** with a unique id, discoverable per repo:
 * `POST …/ops/{op}?params` (write permission) → starts a maintenance task and
   returns the same attach stream; if the same `(repo, kind)` is already
   running, the response attaches to it instead of starting a second one.
+* `POST …/ops/compact?base=1` → stores a request for a full rebuild of the packs
+  in the repository, then starts a `base-rebuild` task that waits until a
+  maintainer serves it. The first `notice` has the number of the request. The
+  request stays stored if the stream, the task or the server ends. An equal
+  request, with no push between the two, joins the open one. The `value` of the
+  result is `{"outcome": "served", "request": n}`. An `error` tells if the
+  request is still stored. Before the start of the task, the answer is plain
+  text: `409` = nothing is stored, because pack maintenance is disabled or the
+  repository has no pack; `500` = a store error, the request can be stored all
+  the same, and it is safe to send it again.
+* `POST …/ops/cancel-base` → ends the open request without a rebuild. A unit that
+  already runs continues. The `value` is `{"cancelled": n}`, or
+  `{"cancelled": null}` if no request is open.
 * `POST …/content-fetch` (write permission) → starts a fetch and returns the
   same attach stream. An equal request attaches to the running fetch, also with
   another credential. A different request gets `409 fetch_running`.
@@ -195,9 +208,10 @@ Anything long-running is a **task** with a unique id, discoverable per repo:
 `TaskRecord`: `{id, kind, repo, hostname, started, finished?, elapsed_ms,
 ok?: bool, summary, progress?: {label,done,total?,unit,percent?},
 log_tail: [string], params?: {…}}`; `ok` absent = running. Kinds today:
-`materialize`, `remote-index`, `fsck`, `compact`, `checkpoint`,
-`sync`, `rematerialize`, `content-fetch`. The `params` of a `content-fetch` are
-only `request` (a digest without the credential), `remote` and `refs` (a number).
+`materialize`, `remote-index`, `fsck`, `compact`, `base-rebuild`,
+`cancel-base`, `checkpoint`, `sync`, `rematerialize`, `content-fetch`. The
+`params` of a `content-fetch` are only `request` (a digest without the
+credential), `remote` and `refs` (a number).
 
 ## 3. Ref + path resolution (`{rest...}` routes)
 
@@ -535,7 +549,9 @@ maintainer loop performs a suggestion by itself (absent = a human must) — `man
 next_seq, min_seq, segments[], tail_entries, entries,
 packset?, last_push?}`, `local{version, next_seq,
 bootstrap, reconciled, size_bytes}`, `packs{live, live_bytes, pushes}`,
-`maintenance{maintainers[{host, disk, max_pack_bytes, last_pass_age_secs, alive, passes, last_unit}], orphaned}`,
+`maintenance{maintainers[{host, disk, max_pack_bytes, last_pass_age_secs, alive, passes, last_unit}], orphaned,
+base_request?{request, state: open|served|failed, error?, age_secs?, lost_attempts, max_lost_attempts}}` —
+`base_request` is the last request for a base rebuild, absent if there was none —
 `compactions[]`, `node{…counters}`. Arrays `[]` when empty.
 
 ### `POST /{owner}/{repo}/api/content-fetch`

@@ -58,6 +58,25 @@ fn invalid(message: impl Into<String>) -> WalError {
     WalError::Invalid(message.into())
 }
 
+/// The error is not `Invalid`, because a new capture with the current policy can succeed.
+fn check_policy(captured: &str, current: &str) -> Result<(), WalError> {
+    if captured != current {
+        let error = anyhow::anyhow!("packing policy changed during replacement");
+        return Err(crate::error::CoordError::Other(error).into());
+    }
+    Ok(())
+}
+
+/// After a change of the policy, the publication of the first output revokes the certificates of
+/// the inputs. An input without its certificates is still the captured pack.
+fn same_scope(captured: &PackRef, live: &PackRef) -> bool {
+    let mut expected = PackClassification::from_pack(captured);
+    expected
+        .group_coverages
+        .retain(|proof| live.group_coverages.contains(proof));
+    expected == PackClassification::from_pack(live)
+}
+
 fn audience_matches(
     pack: &PackRef,
     kind: walgit_config::PackGroupKind,
@@ -177,15 +196,15 @@ pub(crate) async fn validate_certificates(
                 }
                 continue;
             }
+            // Before the lookup, because the current policy can be without this group.
+            check_policy(&pack.ref_policy, &policy)?;
             let definition = cfg
                 .refs
                 .packfiles
                 .get(group)
                 .ok_or_else(|| invalid(format!("unknown pack group {group}")))?;
-            if pack.ref_policy != policy || !audience_matches(pack, definition.kind, &cfg) {
-                return Err(invalid(
-                    "pack classification has stale policy or wrong audience",
-                ));
+            if !audience_matches(pack, definition.kind, &cfg) {
+                return Err(invalid("pack classification has the wrong audience"));
             }
         }
         for coverage in &pack.group_coverages {
@@ -421,8 +440,7 @@ impl RepoHandle {
                 .lock()
                 .await
                 .heartbeat(captured.config.packs.lease_ttl)
-                .await
-                .map_err(|e| invalid(format!("replacement lease: {e}")))?;
+                .await?;
             // From here to the claim, one push of this host is sufficient to
             // lose the attempt. The guard goes away at the end of each attempt.
             let gate = if attempt + 1 >= FIRST_GATED_ATTEMPT {
@@ -434,9 +452,10 @@ impl RepoHandle {
             let current = view.manifest;
             let version = view.version;
             let cfg = self.validated_config_for_manifest(&current)?;
-            if cfg.refs.policy_identity() != captured.config.refs.policy_identity() {
-                return Err(invalid("packing policy changed during replacement"));
-            }
+            check_policy(
+                &captured.config.refs.policy_identity(),
+                &cfg.refs.policy_identity(),
+            )?;
             // Recovery after a lost successful final response. Exact outputs
             // and retirement, not a local ledger, witness the already-sealed job.
             if !retire.is_empty()
@@ -467,7 +486,7 @@ impl RepoHandle {
                     .iter()
                     .find(|p| p.checksum == *id)
                     .ok_or_else(|| invalid("replacement input retired during work"))?;
-                if PackClassification::from_pack(original) != PackClassification::from_pack(live)
+                if !same_scope(original, live)
                     || original.derived_from != live.derived_from
                     || original.tier != live.tier
                     || !same_pack_bytes(original, live)
@@ -541,6 +560,13 @@ impl RepoHandle {
                 size: slot.bytes.len() as u64,
                 sealed: true,
             });
+            // Only a whole cut makes frozen packs that derive from no other pack.
+            if outputs
+                .iter()
+                .all(|p| p.tier == 2 && p.derived_from.is_empty())
+            {
+                crate::base_rebuild::serve_base_requests(&mut updated, captured.manifest.revision);
+            }
             let mode = version.map_or(PutMode::Create, PutMode::Update);
             let result = self
                 .store

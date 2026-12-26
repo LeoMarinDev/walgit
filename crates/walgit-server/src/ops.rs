@@ -53,7 +53,7 @@ const REVEALED_LOG_MAX: usize = 100;
 /// Whether a task kind is a maintenance op (the units the D31 maintenance drain
 /// waits for; request-driven tasks — sync, prewarm, history-pack install — are not).
 pub fn is_op(kind: &str) -> bool {
-    OPS.iter().any(|o| o.id == kind)
+    kind == crate::base_request::KIND || OPS.iter().any(|o| o.id == kind)
 }
 
 pub const OPS: &[OpSpec] = &[
@@ -96,8 +96,16 @@ pub const OPS: &[OpSpec] = &[
         id: "compact",
         label: "Compact",
         description: "Run one conserving pack lifecycle unit under the per-repository lease. \
-                      force=1 ignores fold thresholds; base=1 requests a whole-cut re-segmentation.",
+                      force=1 ignores fold thresholds. base=1 stores a request for a whole-cut \
+                      re-segmentation in the manifest and waits until a unit serves it.",
         params: &["force", "base"],
+        mutating: true,
+    },
+    OpSpec {
+        id: "cancel-base",
+        label: "Cancel base rebuild",
+        description: "End the open base rebuild request without a rebuild. A unit that already runs continues.",
+        params: &[],
         mutating: true,
     },
     OpSpec {
@@ -136,12 +144,31 @@ pub enum StartError {
     UnknownOp,
     /// The same op is already running here; attach to this task instead.
     AlreadyRunning(Arc<walgit_wal::tasks::TaskState>),
+    /// Nothing started, because the state of the repository does not permit it.
+    Refused(String),
+    /// Nothing started, because of an error of this host or of the store.
+    Failed(String),
 }
 
 /// Start `op` for `id` on this instance as a background task and return its
 /// state (stream it with [`crate::sse::task_stream`]). The op keeps running if
 /// every client goes away.
 pub async fn start(
+    state: Arc<AppState>,
+    id: RepoId,
+    op: &str,
+    params: HashMap<String, String>,
+) -> Result<Arc<walgit_wal::tasks::TaskState>, StartError> {
+    if op == "compact" && flag(&params, "base") {
+        let handle = state.registry.open(&id).await;
+        let handle = handle.map_err(|e| StartError::Failed(e.to_string()))?;
+        return crate::base_request::start(state, id, &handle, params).await;
+    }
+    start_unit(state, id, op, params).await
+}
+
+/// [`start`] without the observer of a base rebuild request, which uses this function.
+pub(crate) async fn start_unit(
     state: Arc<AppState>,
     id: RepoId,
     op: &str,
@@ -157,31 +184,42 @@ pub async fn start(
         walgit_wal::Begin::Started(t) => t,
         walgit_wal::Begin::AlreadyRunning(s) => return Err(StartError::AlreadyRunning(s)),
     };
-    let task_state = task.state.clone();
     let op_id = spec.id;
+    Ok(start_task(task, op_id, id.clone(), move |log| async move {
+        let result = run(&state, &id, op_id, &params, &*log).await;
+        result.map_err(|e| (500, e))
+    }))
+}
+
+/// Run `work` as `task`. `work` gets the log of the task.
+pub(crate) fn start_task<F, W>(
+    task: walgit_wal::tasks::TaskHandle,
+    op: &'static str,
+    id: RepoId,
+    work: F,
+) -> Arc<walgit_wal::tasks::TaskState>
+where
+    F: FnOnce(Box<dyn Fn(String) + Send + Sync>) -> W + Send + 'static,
+    W: Future<Output = Result<(String, serde_json::Value), (u16, String)>> + Send,
+{
+    let task_state = task.state.clone();
     let span = task.span();
     let join = tokio::spawn(
         async move {
             let reporter = task.reporter();
-            let repo = id.to_string();
             let log = move |line: String| {
-                tracing::info!(repo = %repo, op = op_id, "{line}");
+                tracing::info!(repo = %id, op, "{line}");
                 reporter.notice(line);
             };
-            let res = run(&state, &id, op_id, &params, &log).await;
-            match res {
-                Ok((summary, value)) => {
-                    task.finish_ok(summary, Some(value));
-                }
-                Err(e) => {
-                    task.finish_err(500, e);
-                }
-            }
+            match work(Box::new(log)).await {
+                Ok((summary, value)) => task.finish_ok(summary, Some(value)),
+                Err((status, error)) => task.finish_err(status, error),
+            };
         }
         .instrument(span),
     );
     task_state.set_abort_handle(join.abort_handle());
-    Ok(task_state)
+    task_state
 }
 
 /// The last connectivity audit of `handle`'s repository, if any.
@@ -535,14 +573,29 @@ async fn run(
                 serde_json::json!({"pack": checksum, "bytes": bytes}),
             ))
         }
+        "cancel-base" => {
+            drop(handle.sync_refs().await.map_err(|e| e.to_string())?);
+            let manifest = handle.manifest();
+            let request = walgit_wal::open_base_request(&manifest).map(|r| r.requested);
+            let Some(request) = request else {
+                let value = serde_json::json!({ "cancelled": null });
+                return Ok(("no base rebuild request is open".into(), value));
+            };
+            let ended = handle.end_base_request(request, "cancelled").await;
+            ended.map_err(|e| e.to_string())?;
+            Ok((
+                format!("base rebuild request {request} is cancelled"),
+                serde_json::json!({ "cancelled": request }),
+            ))
+        }
         "compact" => {
             let force = flag(params, "force");
-            let base = flag(params, "base");
             let out = compact_repo(
                 &handle,
                 CompactRequest {
                     force,
-                    rebuild_base: base,
+                    // `start` gives a request to its observer.
+                    rebuild_base: false,
                 },
                 log,
             )
@@ -603,7 +656,8 @@ async fn run(
 pub struct CompactRequest {
     /// Ignore the trigger thresholds.
     pub force: bool,
-    /// Force a conserving re-segmentation of the committed object set.
+    /// First store a request for a conserving re-segmentation of the committed object set.
+    /// The unit can be a different one: the request then stays stored.
     pub rebuild_base: bool,
 }
 
@@ -677,8 +731,9 @@ pub async fn compact_repo(
         tier0_packs: fresh.len(),
         tier0_bytes: fresh.iter().map(|p| p.pack_size).sum(),
     };
-    if !req.force
-        && !req.rebuild_base
+    if req.rebuild_base && !manifest.packs.is_empty() {
+        handle.request_base_rebuild().await?;
+    } else if !req.force
         && crate::pack_lifecycle::plan(&manifest, &cfg, std::time::SystemTime::now()).is_none()
     {
         return Ok(not_triggered());
@@ -702,8 +757,7 @@ pub async fn compact_repo(
         cfg.packs.lease_ttl,
     ));
     log("lease acquired; running one isolated pack lifecycle unit".into());
-    let result =
-        crate::pack_lifecycle::run(handle, &cfg, req.force, req.rebuild_base, log, &lease).await;
+    let result = crate::pack_lifecycle::run(handle, &cfg, req.force, log, &lease).await;
     heartbeat.0.abort();
     let _ = (&mut heartbeat.0).await;
     if let Ok(lease) = Arc::try_unwrap(lease)

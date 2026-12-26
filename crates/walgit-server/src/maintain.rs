@@ -179,14 +179,44 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
             }
         }
     }
-    if cfg.packs.enabled
+    let compact = cfg.packs.enabled
         && state.cfg.has_role(walgit_config::Role::Compact)
         && handle.packs_fit()
         && crate::pack_lifecycle::plan(&handle.manifest(), &cfg, std::time::SystemTime::now())
-            .is_some()
-    {
+            .is_some();
+    // After an attempt without a result, also these units go before the open request.
+    let yields = compact && crate::pack_lifecycle::rebuild_yields(&handle, &cfg).await;
+    if compact && !yields {
         return Ok(Unit::Compact);
     }
+    let unit = low_priority_unit(state, &handle, &cfg, fsck.as_ref());
+    Ok(if yields && unit == Unit::Idle {
+        Unit::Compact
+    } else {
+        unit
+    })
+}
+
+/// A rev-index or an audit uses the turn that the open base rebuild request gave away.
+async fn use_turn(state: &AppState, id: &RepoId, unit: &Unit) -> anyhow::Result<()> {
+    if !matches!(unit, Unit::RevIndex(_) | Unit::Fsck(_)) {
+        return Ok(());
+    }
+    let handle = state.registry.open(id).await?;
+    let manifest = handle.manifest();
+    if walgit_wal::open_base_request(&manifest).is_some_and(|r| r.yields) {
+        handle.end_base_yield().await?;
+    }
+    Ok(())
+}
+
+/// The units after the compaction.
+fn low_priority_unit(
+    state: &AppState,
+    handle: &walgit_wal::RepoHandle,
+    cfg: &walgit_config::Config,
+    fsck: Option<&walgit_proto::v1::FsckReport>,
+) -> Unit {
     // A big pack without its `.rev` side-file, where the pack is local (tmpfs
     // hosts link tier-2 bases from the mount: the maintainer with the disk does
     // it). Push packs (gix ingest, no .rev) stay as they are: git's in-memory
@@ -202,14 +232,14 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
             && let Ok(oid) = gix_hash::ObjectId::from_hex(p.checksum.as_bytes())
             && handle.local().pack_path(&oid).exists()
         {
-            return Ok(Unit::RevIndex(p.checksum.clone()));
+            return Unit::RevIndex(p.checksum.clone());
         }
     }
     // Lowest priority: the audit itself. Only where the whole pack set is local
     // (fsck over a linked/remote base would read 32 GB through the mount).
     let interval = cfg.maintenance.fsck_interval;
     if !interval.is_zero() && handle.packs_fit() {
-        let due = match &fsck {
+        let due = match fsck {
             None => Some("never audited".to_string()),
             Some(f) if f.repaired_seq > 0 && handle.manifest().head_seq >= f.repaired_seq => {
                 Some(format!("re-verify after repair at seq {}", f.repaired_seq))
@@ -223,10 +253,10 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
             }
         };
         if let Some(why) = due {
-            return Ok(Unit::Fsck(why));
+            return Unit::Fsck(why);
         }
     }
-    Ok(Unit::Idle)
+    Unit::Idle
 }
 
 /// One pass: one unit per assigned repository.
@@ -262,6 +292,10 @@ pub async fn run_pass(state: &Arc<AppState>) -> anyhow::Result<PassReport> {
         };
         if matches!(unit, Unit::Idle | Unit::NotAssigned) {
             continue;
+        }
+        // Before the unit, so that a unit that always fails also uses the turn.
+        if let Err(error) = use_turn(state, &id, &unit).await {
+            warn!(repo = %id, %error, "maintenance: the turn of the unit is not stored");
         }
         let kind = match &unit {
             Unit::Checkpoint(_) => "checkpoint",
@@ -424,6 +458,10 @@ async fn run_op_value(
         Ok(t) | Err(crate::ops::StartError::AlreadyRunning(t)) => t,
         Err(crate::ops::StartError::UnknownOp) => {
             warn!(repo = %id, op, "maintenance: cannot start op");
+            return None;
+        }
+        Err(crate::ops::StartError::Refused(why) | crate::ops::StartError::Failed(why)) => {
+            warn!(repo = %id, op, %why, "maintenance: cannot start op");
             return None;
         }
     };

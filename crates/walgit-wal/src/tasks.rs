@@ -80,6 +80,8 @@ pub struct TaskOutcome {
 
 pub struct TaskState {
     pub record: Mutex<TaskRecord>,
+    /// The key in `running`: the kind, or a narrower key of `begin_keyed`.
+    key: String,
     started_at: Instant,
     tx: ProgressTx,
     replay: Mutex<VecDeque<Progress>>,
@@ -316,7 +318,20 @@ impl Tasks {
         params: HashMap<String, String>,
         repo_tx: Option<ProgressTx>,
     ) -> Begin {
-        let key = (repo.to_string(), kind.to_string());
+        self.begin_keyed(repo, kind, kind, params, repo_tx)
+    }
+
+    /// Like [`Tasks::begin`], for a kind that can run more than once for one repo: only a task
+    /// with the same `key` is joined.
+    pub fn begin_keyed(
+        self: &Arc<Self>,
+        repo: &str,
+        kind: &str,
+        key: &str,
+        params: HashMap<String, String>,
+        repo_tx: Option<ProgressTx>,
+    ) -> Begin {
+        let key = (repo.to_string(), key.to_string());
         let mut running = self.running.lock();
         if let Some(existing) = running.get(&key) {
             return Begin::AlreadyRunning(existing.clone());
@@ -339,6 +354,7 @@ impl Tasks {
         let (done, _) = tokio::sync::watch::channel(false);
         let state = Arc::new(TaskState {
             record: Mutex::new(record.clone()),
+            key: key.1.clone(),
             started_at: Instant::now(),
             tx,
             replay: Mutex::new(VecDeque::new()),
@@ -407,7 +423,7 @@ impl Tasks {
         };
         self.running
             .lock()
-            .remove(&(record.repo.clone(), record.kind.clone()));
+            .remove(&(record.repo.clone(), state.key.clone()));
         let pick_from = outcome.as_ref().ok().and_then(|(_, v)| v.clone());
         let out = match outcome {
             Ok((_, value)) => Ok(TaskOutcome {

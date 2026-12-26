@@ -231,7 +231,12 @@ watermark in disk mode (D25). The limit is soft, and refs and handles stay (D59)
   attaches the side files that the manifest entry of this output lacks. A failure there does not stop the unit.
   Readers retain local files until their guards release. MIDX bitmaps over
   the readable inventory are verified before use, but a failed MIDX write does not stop a unit.
-  `walgit compact --base` forces the same conserving cut.
+- `walgit compact --base` and `POST …/ops/compact?base=1` store a request for a whole cut in the manifest (D60).
+  While a request is open, a whole cut goes before each other unit, on each host that has the lease. The seal
+  records the request as served in its own CAS, if its capture includes the request. After an attempt without a
+  result, one other due unit goes first, unless the attempt left more progress on this host. A request ends
+  without a rebuild after an error that a repeat cannot change, after 3 lost attempts in sequence without
+  progress, or after `cancel-base`. A drain and a lost lease do not count.
 - Superseded pack records and bucket bytes remain indefinitely for issued downloads; there is no timed GC knob.
 
 ### 2.5b Self-healing by construction (D22)
@@ -255,7 +260,8 @@ and index GET/HEAD require read auth and fresh live/retired membership. Never su
 path that does not emit their URLs. See [migration gates](docs/PACKFILE_MIGRATION.md) before changing durable writers.
 
 ### 2.7 Tasks, progress, narration (`walgit-wal/src/tasks.rs`, `crates/walgit-server/src/sse.rs`, `smart.rs`)
-Any long work = a task: unique id, per-instance log (`GET …/tasks`), `(repo, kind)` lock (a second start joins),
+Any long work = a task: unique id, per-instance log (`GET …/tasks`), `(repo, kind)` lock (a second start joins;
+a `base-rebuild` task observes one stored request, so its lock is `(repo, request)`, D60),
 replayable packet stream (`GET …/tasks/{id}`). Packets: `notice`, `progress {label,done,total?,unit,percent?}`,
 `task`, terminal `result` | `error`. Web: any JSON endpoint that cannot answer immediately streams the SSE
 envelope when the client accepts `text/event-stream`; fast answers stay plain cacheable JSON. Git: v2 `fetch`
@@ -628,6 +634,32 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     no push of this process can use it.
   - **One process for each `cache.dir`.** The locks are in memory, so a CLI command needs its own `cache.dir`
     while the server runs.
+
+- **D60 (2026-12-26): The manifest has the request for a base rebuild.** `compact` with `base=1` joined a normal
+  compaction that ran, and got its result: no rebuild occurred. The request was an argument of one call, so no
+  other task, process or host could find it. It is now the record `Manifest.base_rebuild`. The number of a request
+  is the manifest revision that stored it. A client gets its number after the CAS and then only observes: it holds
+  no `compact` task and no lease while it waits, and its end does not end the request. Without a request, there is
+  no record and no added store request.
+  - **Served.** The seal of a whole cut sets `served` to the newest request that its capture includes. A request
+    after the capture stays open and gets one more rebuild. Requests at the same log head are one request.
+  - **Lost attempts.** An error of the store, of the disk or of a Git child, and a process that ends without a
+    release of its lease, can go away, so the request stays open. Three of them in sequence without more progress
+    end it: a rebuild that always kills its process must not stop the other units without an end. The epoch of the
+    lease shows the dead process, so no clock decides. The limit counts attempts, not time. A Git child gives the
+    same exit code for a full memory and for some permanent errors, so each failure of a child counts as lost.
+  - **Stopped attempts.** A drain, a lost lease and a changed packing policy do not count. After a policy change,
+    the first output of the next rebuild revokes the certificates of its inputs. The seal accepts such an input.
+  - **Stored error.** At most 2048 bytes, the start and the end of the text: each push and each fetch reads the
+    manifest, and a Git child can write 64 KiB of errors.
+  - **Answers.** 409 means that nothing is stored: `packs.enabled` is false, or there is no pack. After a store
+    error, the write can have landed, so the answer is 500, and a repeat joins the stored request.
+  - **Older binary.** It drops the unknown field at its next manifest write. An observer then ends with an error,
+    and the client sends the request again. `format_version` stays, because a new one makes each older binary
+    refuse the repository.
+  - **Rejected.** A waiting place in the task registry: a restart loses it, and a wait for the lease of another
+    host needs a guessed limit. A separate object: each plan needs one more GET, and one CAS cannot change two
+    objects. A log entry: one more PUT, and one more GET for each reader. The log thus has no history of requests.
 
 ## 5. Working rules
 

@@ -24,6 +24,7 @@ pub enum Work {
 #[cfg(test)]
 mod planner_tests {
     use super::*;
+    use walgit_proto::v1::{AbsentBlobsRef, BaseRebuild};
 
     #[test]
     fn count_trigger_does_not_rewrite_a_disproportionately_large_buffer() {
@@ -99,6 +100,73 @@ mod planner_tests {
         assert_eq!(selected.len(), 16);
         assert!(!selected.contains(&format!("{:040x}", 100)));
         assert!(matches!(planned(&[open(), fresh(15)]), Some(Work::Classify(p)) if p.len() == 1));
+    }
+
+    #[test]
+    fn an_open_request_goes_first_and_gives_one_turn_away() {
+        let selected = |number: usize, yields, enabled| {
+            let manifest = Manifest {
+                packs: packs(0..number, 0, PackKind::Objects, "code"),
+                // With a record of absent blobs, no repair of the coverage is due.
+                absent_blobs: Some(AbsentBlobsRef::default()),
+                base_rebuild: Some(BaseRebuild {
+                    requested: 7,
+                    progress: 1,
+                    yields,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut cfg = Config::default();
+            cfg.packs.enabled = enabled;
+            [0, 1, 2].map(|progress| select(&manifest, &cfg, SystemTime::now(), progress))
+        };
+        let whole = || Some(Work::Resegment);
+        assert_eq!(selected(16, false, true), [whole(), whole(), whole()]);
+        let [none, same, more] = selected(16, true, true);
+        assert!(matches!(none, Some(Work::Fold(_))));
+        assert!(matches!(same, Some(Work::Fold(_))));
+        assert_eq!(
+            more,
+            whole(),
+            "a fold would retire the inputs of the scratch"
+        );
+        // No other unit is due, so the turn stays with the request.
+        assert_eq!(selected(1, true, true), [whole(), whole(), whole()]);
+        assert_eq!(selected(16, false, false), [None, None, None]);
+        assert_eq!(selected(0, false, true), [None, None, None]);
+        let [first, ..] = selected(MAX_REPLACEMENT_PACKS + 1, false, true);
+        assert!(
+            matches!(first, Some(Work::Fold(_))),
+            "the seal refuses so many packs"
+        );
+    }
+
+    #[test]
+    fn only_an_error_that_occurs_again_ends_a_request() {
+        let wal = |e: WalError| anyhow::Error::new(e).context("unit");
+        // A signal gives no status. A child of Git that a signal stops gives status 1.
+        let git = |status| GitError::Subprocess {
+            cmd: "git pack-objects".into(),
+            status,
+            stderr: String::new(),
+        };
+        for (error, expected) in [
+            (wal(CoordError::LeaseLost.into()), Verdict::Stopped),
+            (anyhow::Error::new(CoordError::Aborted), Verdict::Stopped),
+            (wal(WalError::Retry { attempts: 1 }), Verdict::Lost),
+            (std::io::Error::other("disk full").into(), Verdict::Lost),
+            (
+                wal(std::io::Error::other("disk full").into()),
+                Verdict::Lost,
+            ),
+            (anyhow::Error::new(git(None)), Verdict::Lost),
+            (anyhow::Error::new(git(Some(1))), Verdict::Lost),
+            (wal(git(None).into()), Verdict::Lost),
+            (anyhow::anyhow!("no headroom"), Verdict::Failed),
+        ] {
+            assert_eq!(verdict(&error), expected, "{error:#}");
+        }
     }
 
     #[test]
@@ -183,10 +251,43 @@ fn redundant_history(pack: &PackRef) -> bool {
         && !pack.derived_from.is_empty()
 }
 
-/// Select one unit, with separate fold families for each group and audience. A fold
-/// writes history and blob packs, so a family has all kinds: a later fold must find them.
-/// Frozen packs never enter a fold, and an idle repository is not recut by age.
+/// Select one unit. An open request for a base rebuild comes first, but after an attempt
+/// without a result one other due unit has the turn.
 pub fn plan(manifest: &Manifest, cfg: &Config, now: SystemTime) -> Option<Work> {
+    select(manifest, cfg, now, 0)
+}
+
+/// `progress` is the progress of the journal on this host. If the last attempt made some, the
+/// rebuild continues, because another unit retires the inputs of the journal.
+fn select(manifest: &Manifest, cfg: &Config, now: SystemTime, progress: u32) -> Option<Work> {
+    let due = || plan_due(manifest, cfg, now);
+    let request = open_base_request(manifest);
+    let Some(request) = request.filter(|_| cfg.packs.enabled && !manifest.packs.is_empty()) else {
+        return due();
+    };
+    // The seal refuses more packs, so the folds come first.
+    let fits = manifest.packs.len() <= MAX_REPLACEMENT_PACKS;
+    if fits && (!request.yields || progress > request.progress) {
+        return Some(Work::Resegment);
+    }
+    due().or(Some(Work::Resegment))
+}
+
+/// Whether a unit that is not a compaction has the turn before the open request.
+pub async fn rebuild_yields(handle: &RepoHandle, cfg: &Config) -> bool {
+    let manifest = handle.manifest();
+    let Some(request) = open_base_request(&manifest).filter(|r| r.yields) else {
+        return false;
+    };
+    let journal = read_journal(&journal_path(handle, cfg)).await;
+    progress_for(journal.as_ref(), request.requested) <= request.progress
+        && plan_due(&manifest, cfg, SystemTime::now()).is_none()
+}
+
+/// Select one unit from the pack layout, with separate fold families for each group and
+/// audience. A fold writes history and blob packs, so a family has all kinds: a later fold must
+/// find them. Frozen packs never enter a fold, and an idle repository is not recut by age.
+fn plan_due(manifest: &Manifest, cfg: &Config, now: SystemTime) -> Option<Work> {
     if !cfg.packs.enabled || manifest.packs.is_empty() {
         return None;
     }
@@ -306,12 +407,14 @@ pub fn plan(manifest: &Manifest, cfg: &Config, now: SystemTime) -> Option<Work> 
 }
 
 use crate::ops::Log;
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use prost::Message;
 use std::path::{Path, PathBuf};
-use walgit_git::{AbsentSet, maintenance_input, pack_segments};
+use walgit_git::{AbsentSet, GitError, maintenance_input, pack_segments};
 use walgit_proto::v1::{PackAudience, PackGroupCoverage};
-use walgit_wal::{PackClassification, PublicationView, RepoHandle};
+use walgit_store::StoreError;
+use walgit_store::coord::CoordError;
+use walgit_wal::{PackClassification, PublicationView, RepoHandle, WalError, open_base_request};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -328,7 +431,10 @@ fn abort_after(handle: &RepoHandle, phase: Phase) -> anyhow::Result<()> {
         .as_ref()
         .is_some_and(|(repo, p)| *repo == handle.id().to_string() && *p == phase)
     {
-        bail!("pack lifecycle aborted by test hook after {phase:?}");
+        // As a stop from outside: it gives no verdict about an open request.
+        return Err(anyhow::Error::new(CoordError::Aborted).context(format!(
+            "pack lifecycle aborted by test hook after {phase:?}"
+        )));
     }
     Ok(())
 }
@@ -367,7 +473,26 @@ struct Journal {
     global: bool,
     metadata: bool,
     receipts: Vec<Receipt>,
+    /// The request that this whole cut serves, 0 without one. An equal number proves that the
+    /// capture includes the request.
+    #[serde(default)]
+    request: u64,
 }
+
+/// 0 without a journal of `request`, else 1 + its completed families.
+fn progress_for(journal: Option<&Journal>, request: u64) -> u32 {
+    journal.filter(|j| j.request == request).map_or(0, |j| {
+        u32::try_from(j.receipts.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+    })
+}
+
+async fn read_journal(path: &Path) -> Option<Journal> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn journal_path(handle: &RepoHandle, cfg: &Config) -> PathBuf {
     cfg.cache
         .dir
@@ -524,23 +649,106 @@ async fn permitted(handle: &RepoHandle, manifest: &Manifest) -> anyhow::Result<A
     Ok(record.map_or_else(Arc::default, |r| r.blobs.clone()))
 }
 
+/// What an error of an attempt says about its request.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Something outside the attempt stopped it. The next attempt can succeed.
+    Stopped,
+    /// The store, the disk or a child process failed, which can go away. The attempts have a
+    /// limit. The exit code of Git cannot tell a stopped child, too little memory or a full disk
+    /// from a damaged pack, so each of them is here.
+    Lost,
+    /// The next attempt gives the same error.
+    Failed,
+}
+
+fn verdict(error: &anyhow::Error) -> Verdict {
+    for cause in error.chain() {
+        let coord = match cause.downcast_ref::<WalError>() {
+            Some(WalError::Coord(coord)) => Some(coord),
+            // These variants are transparent, so the chain does not have the error in them.
+            Some(
+                WalError::Store(_)
+                | WalError::Io(_)
+                | WalError::Retry { .. }
+                | WalError::CommitUnknown(_)
+                | WalError::Git(GitError::Subprocess { .. } | GitError::Io(_)),
+            ) => return Verdict::Lost,
+            _ => cause.downcast_ref::<CoordError>(),
+        };
+        match coord {
+            Some(CoordError::Aborted | CoordError::LeaseLost | CoordError::Other(_)) => {
+                return Verdict::Stopped;
+            }
+            Some(_) => return Verdict::Lost,
+            None if cause.is::<StoreError>()
+                || cause.is::<std::io::Error>()
+                || matches!(cause.downcast_ref(), Some(GitError::Subprocess { .. })) =>
+            {
+                return Verdict::Lost;
+            }
+            None => {}
+        }
+    }
+    Verdict::Failed
+}
+
 /// One isolated, conserving unit. The lease heartbeat is managed by the caller;
 /// every publication also renews synchronously so a lost lease aborts the seal.
+/// An error of an attempt for a base rebuild goes to its request before the lease ends.
 pub async fn run(
     handle: &RepoHandle,
     cfg: &Config,
     force: bool,
-    forced_full: bool,
     log: Log<'_>,
     lease: &tokio::sync::Mutex<walgit_store::coord::LeaseGuard>,
 ) -> anyhow::Result<Option<Outcome>> {
+    let mut request = 0;
+    let result = run_unit(handle, cfg, force, log, lease, &mut request).await;
+    if let Err(error) = &result
+        && request > 0
+    {
+        let reason = format!("{error:#}");
+        let mut verdict = verdict(error);
+        // A drain and the loss of the lease can also show as an error of a child process. After
+        // the loss, the next holder counts this attempt.
+        if verdict != Verdict::Stopped {
+            let renewed = lease.lock().await.heartbeat(cfg.packs.lease_ttl).await;
+            if renewed.is_err() || walgit_wal::tasks::draining() {
+                verdict = Verdict::Stopped;
+            }
+        }
+        let recorded = match verdict {
+            Verdict::Stopped => Ok(()),
+            Verdict::Lost => handle.lose_base_attempt(request, &reason).await,
+            Verdict::Failed => handle.end_base_request(request, &reason).await,
+        };
+        if let Err(error) = recorded {
+            log(format!(
+                "the result of base rebuild request {request} is not stored: {error}"
+            ));
+        }
+    }
+    result
+}
+
+/// `request` gets the number of the request that this unit works for.
+async fn run_unit(
+    handle: &RepoHandle,
+    cfg: &Config,
+    force: bool,
+    log: Log<'_>,
+    lease: &tokio::sync::Mutex<walgit_store::coord::LeaseGuard>,
+    request: &mut u64,
+) -> anyhow::Result<Option<Outcome>> {
     drop(handle.sync_refs().await?);
     let initial = handle.publication_view().await?;
-    let mut work = if forced_full {
-        Some(Work::Resegment)
-    } else {
-        plan(&initial.manifest, &initial.config, SystemTime::now())
-    };
+    let path = journal_path(handle, cfg);
+    let old = read_journal(&path).await;
+    let open = open_base_request(&initial.manifest).map_or(0, |r| r.requested);
+    let progress = progress_for(old.as_ref(), open);
+    let now = SystemTime::now();
+    let mut work = select(&initial.manifest, &initial.config, now, progress);
     if work.is_none() && force {
         // A forced fold needs no fresh pack, and it writes one pack for each kind. The kind
         // is thus a part of this key, or each call folds the same packs again without an end.
@@ -564,6 +772,21 @@ pub async fn run(
     let Some(work) = work else {
         return Ok(None);
     };
+    let whole_cut = matches!(work, Work::FirstFreeze | Work::Resegment);
+    if open > 0 {
+        // Before each check that can fail, so that a unit that always fails also uses its turn,
+        // and before the capture, so that the capture includes the request.
+        let took_over = lease.lock().await.took_over();
+        if whole_cut {
+            *request = handle.start_base_attempt(open, progress, took_over).await?;
+            if *request == 0 {
+                log(format!("base rebuild request {open} is not open any more"));
+                return Ok(None);
+            }
+        } else {
+            handle.start_other_unit(took_over).await?;
+        }
+    }
     let bytes: u64 = initial
         .manifest
         .packs
@@ -615,14 +838,8 @@ pub async fn run(
         resources.delta_memory_bytes,
         resources.threads
     );
-    let path = journal_path(handle, cfg);
     let root = cfg.cache.dir.join("_pack-lifecycle").join("attempts");
     tokio::fs::create_dir_all(&root).await?;
-    let old = tokio::fs::read(&path)
-        .await
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Journal>(&b).ok());
-    let whole_cut = matches!(work, Work::FirstFreeze | Work::Resegment);
     let mut resumed = false;
     let mut restored = None;
     if let Some(journal) = old {
@@ -638,6 +855,10 @@ pub async fn run(
             ensure!(
                 journal.global || !whole_cut,
                 "a whole cut replaces the stopped smaller unit"
+            );
+            ensure!(
+                journal.request == *request,
+                "the stopped unit belongs to a different base rebuild request"
             );
             let captured = compatible(&journal, &current, &tuning)?;
             // The record of the captured packs, which can be older than the current one.
@@ -676,6 +897,8 @@ pub async fn run(
                 resumed = true;
             }
             Err(error) if error.to_string().contains("maintenance attempt is busy") => {
+                // The worker of the stopped attempt still runs, so this is not an attempt.
+                *request = 0;
                 return Err(error);
             }
             Err(error) => log(format!(
@@ -753,6 +976,7 @@ pub async fn run(
             global: whole_cut,
             metadata: matches!(work, Work::Classify(_) | Work::RepairCoverage),
             receipts: Vec::new(),
+            request: *request,
         };
         save_journal(&path, &journal).await?;
         abort_after(handle, Phase::Prepared)?;

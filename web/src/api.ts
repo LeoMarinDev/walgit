@@ -168,6 +168,8 @@ export interface Overview {
   maintenance: {
     maintainers: { host: string; disk: string; max_pack_bytes: number; last_pass_age_secs: number | null; alive: boolean; passes: number; last_unit: string }[];
     orphaned: boolean;
+    /** The last base rebuild request (`ops/compact?base=1`); absent if there was none. */
+    base_request?: { request: number; state: "open" | "served" | "failed"; error?: string; age_secs?: number; lost_attempts: number; max_lost_attempts: number };
   };
   compactions: {
     seq: number;

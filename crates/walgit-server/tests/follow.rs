@@ -207,6 +207,10 @@ async fn start_op(
     {
         Ok(t) | Err(walgit_server::ops::StartError::AlreadyRunning(t)) => Ok(t),
         Err(walgit_server::ops::StartError::UnknownOp) => Err("unknown op".into()),
+        Err(
+            walgit_server::ops::StartError::Refused(why)
+            | walgit_server::ops::StartError::Failed(why),
+        ) => Err(why),
     }
 }
 

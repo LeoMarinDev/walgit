@@ -63,6 +63,36 @@ message Manifest {
   // D50: the blobs that this repository permits to be absent. Present if and
   // only if format_version is 1001.
   AbsentBlobsRef absent_blobs = 1001;
+  // The requests for a base rebuild and their results. Absent before the first
+  // request. An older writer drops this field.
+  BaseRebuild base_rebuild = 1002;
+}
+
+// Each number is a `Manifest.revision` and only increases, so a client finds
+// the result of its own request also after a later one. The request R is
+// served if served >= R, else failed if failed >= R, else open.
+message BaseRebuild {
+  // The revision that committed the newest request.
+  uint64 requested = 1;
+  // The newest request that a whole cut included in its capture.
+  uint64 served = 2;
+  // The newest request that ended without a rebuild, and the reason. The
+  // reason has at most 2048 bytes: its start and its end.
+  uint64 failed = 3;
+  string error = 4;
+  // The log head at the newest request. An equal head gives the same request.
+  uint64 head_seq = 5;
+  google.protobuf.Timestamp requested_at = 6;
+  // Attempts in sequence that gave no result and no more progress.
+  uint32 lost = 7;
+  // The most progress at the start of an attempt: 0 without a journal of
+  // this request, else 1 + its completed families.
+  uint32 progress = 8;
+  // The last attempt gave no result: one other due unit goes first, unless
+  // the journal has more progress now.
+  bool yields = 9;
+  // An attempt started, and no other compaction unit started after it.
+  bool started = 10;
 }
 
 // D50: blobs that the repository permits to be absent. Stored at

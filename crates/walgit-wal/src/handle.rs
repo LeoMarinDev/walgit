@@ -284,6 +284,18 @@ impl RepoHandle {
         )
     }
 
+    /// Like [`Self::begin_task`], but only a task with the same `key` is joined.
+    pub fn begin_keyed_task(
+        &self,
+        kind: &str,
+        key: &str,
+        params: HashMap<String, String>,
+    ) -> Begin {
+        let repo = self.id.to_string();
+        let progress = Some(self.progress.clone());
+        self.tasks.begin_keyed(&repo, kind, key, params, progress)
+    }
+
     /// Whether the live pack set fits this instance's cache as a full local
     /// copy (what the web API's object path needs to go local instead of the
     /// remote reader).

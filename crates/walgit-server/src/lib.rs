@@ -33,6 +33,7 @@
 pub mod admin;
 pub mod audit_view;
 pub mod auth;
+pub mod base_request;
 pub mod bridge;
 pub mod cache;
 pub mod content_fetch;

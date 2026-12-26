@@ -65,6 +65,16 @@ async fn after_sigterm_new_object_work_is_refused_and_no_unit_starts() -> anyhow
     unit_state.set_abort_handle(join.abort_handle());
     assert_eq!(server.state.registry.tasks().running_all().len(), 1);
 
+    // A client that waits for its base rebuild behind the unit.
+    let rebuild = || {
+        let url = format!("{}/o/r/api/ops/compact?base=1", server.base_url);
+        client.post(url).send()
+    };
+    let observer = rebuild().await?;
+    assert_eq!(observer.status(), 200);
+    let request = h0.manifest().base_rebuild.clone().expect("a request");
+    let request = request.requested;
+
     // A content fetch in a second repository, from a remote that accepts the connection
     // and never answers.
     server.put_repo("o", "fetch").await?;
@@ -98,16 +108,46 @@ async fn after_sigterm_new_object_work_is_refused_and_no_unit_starts() -> anyhow
     // (D22 redoes it), the maintenance loop starts nothing new, and SERVING IS
     // UNTOUCHED: readyz 200, a fetch is answered, a push lands.
     walgit_wal::tasks::begin_drain();
-    let interrupted = server
+    let mut interrupted = server
         .state
         .registry
         .tasks()
         .interrupt_where(walgit_server::ops::is_op);
+    interrupted.sort();
     assert_eq!(
         interrupted,
-        vec![("o/r".to_string(), "compact".to_string())]
+        vec![
+            ("o/r".to_string(), "base-rebuild".to_string()),
+            ("o/r".to_string(), "compact".to_string())
+        ]
     );
     let _ = join.await; // aborted
+    // The client learns that its request stays, and so does a client that comes now.
+    for answer in [observer, rebuild().await?] {
+        let stream = tokio::time::timeout(bound, answer.text()).await??;
+        assert!(stream.contains("event: error"), "{stream}");
+        assert!(stream.contains("interrupted"), "{stream}");
+        assert!(stream.contains("it stays stored"), "{stream}");
+    }
+    drop(h0.sync_refs().await?);
+    assert_eq!(
+        walgit_wal::base_request_state(&h0.manifest(), request),
+        walgit_wal::BaseRequestState::Open
+    );
+    // The drain can stop a child process before the unit, and this is no lost attempt.
+    let cache = server.state.cfg.cache.dir.clone();
+    let log = |line: String| {
+        if line.contains("packing family") {
+            harness::break_scratch(&cache);
+        }
+    };
+    let unit = walgit_server::ops::CompactRequest::default();
+    let unit = walgit_server::ops::compact_repo(&h0, unit, &log).await;
+    let error = format!("{:#}", unit.expect_err("the unit fails"));
+    assert!(error.contains("pack-objects"), "{error}");
+    drop(h0.sync_refs().await?);
+    let record = h0.manifest().base_rebuild.clone().expect("a request");
+    assert_eq!((record.failed, record.lost), (0, 0));
     // The drain does not wait for a content fetch, so each fetch ends itself.
     for (name, answer) in [("o/waits", waiting), ("o/fetch", running)] {
         let stream = tokio::time::timeout(bound, answer.text()).await??;

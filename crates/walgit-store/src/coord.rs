@@ -166,6 +166,7 @@ pub struct LeaseGuard {
     version: Version,
     expires_at: SystemTime,
     epoch: u64,
+    took_over: bool,
     /// Heartbeats whose outcome is unknown: any one of them can be the stored lease.
     unresolved: Vec<Lease>,
     /// Set by `release` / `Drop` so the other path is a no-op. Also read by the
@@ -196,6 +197,7 @@ impl LeaseGuard {
             version,
             expires_at: now + ttl,
             epoch,
+            took_over: epoch > 0,
             unresolved: Vec::new(),
             released: AtomicBool::new(false),
         }
@@ -290,6 +292,12 @@ impl LeaseGuard {
 
     pub fn expires_at(&self) -> SystemTime {
         self.expires_at
+    }
+
+    /// The holder before this one did not release its lease, so its process ended or hung.
+    /// An error, a cancelled unit and a shutdown release it.
+    pub fn took_over(&self) -> bool {
+        self.took_over
     }
 }
 

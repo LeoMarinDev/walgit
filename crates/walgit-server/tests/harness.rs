@@ -343,6 +343,21 @@ pub fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// Remove the packs in each scratch of a compaction, so that its next Git child fails.
+pub fn break_scratch(cache: &Path) {
+    let mut dirs = vec![cache.join("_pack-lifecycle/attempts")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "pack") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+}
+
 /// The write side of a FIFO, or None if no thread reads it.
 pub fn fifo_writer(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     use std::os::unix::fs::OpenOptionsExt as _;

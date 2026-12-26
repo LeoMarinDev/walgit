@@ -392,6 +392,46 @@ struct Overview {
 struct MaintenanceInfo {
     maintainers: Vec<MaintainerInfo>,
     orphaned: bool,
+    /// The last base rebuild request, open or ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_request: Option<BaseRequestInfo>,
+}
+
+#[derive(Serialize)]
+struct BaseRequestInfo {
+    request: u64,
+    /// `open`, `served` or `failed`.
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    age_secs: Option<u64>,
+    /// Attempts in sequence without a result, of `max_lost_attempts`.
+    lost_attempts: u32,
+    max_lost_attempts: u32,
+}
+
+impl BaseRequestInfo {
+    fn new(manifest: &walgit_proto::v1::Manifest) -> Option<Self> {
+        let record = manifest.base_rebuild.as_ref()?;
+        let state = walgit_wal::base_request_state(manifest, record.requested);
+        let (state, error) = match state {
+            walgit_wal::BaseRequestState::Open => ("open", None),
+            walgit_wal::BaseRequestState::Served => ("served", None),
+            walgit_wal::BaseRequestState::Failed(why) => ("failed", Some(why)),
+        };
+        let at = record.requested_at.as_ref();
+        let at = at.map(walgit_proto::time::to_system);
+        let age = at.and_then(|t| std::time::SystemTime::now().duration_since(t).ok());
+        Some(Self {
+            request: record.requested,
+            state,
+            error,
+            age_secs: age.map(|a| a.as_secs()),
+            lost_attempts: record.lost,
+            max_lost_attempts: walgit_wal::MAX_LOST_ATTEMPTS,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -809,6 +849,7 @@ async fn overview(
         MaintenanceInfo {
             maintainers,
             orphaned,
+            base_request: BaseRequestInfo::new(&manifest),
         }
     };
     let body = Overview {
@@ -926,6 +967,8 @@ async fn ops_start(
             return Err(ApiError::NotFound(format!("unknown op {op}")));
         }
         Err(crate::ops::StartError::AlreadyRunning(existing)) => existing,
+        Err(crate::ops::StartError::Refused(why)) => return Err(ApiError::Conflict(why)),
+        Err(crate::ops::StartError::Failed(why)) => return Err(ApiError::Internal(why)),
     };
     Ok(crate::sse::task_stream(task))
 }

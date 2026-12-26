@@ -1,0 +1,272 @@
+//! The stored request for a base rebuild. It is in the manifest, so each maintainer finds it.
+//!
+//! A request gets the manifest revision that commits it. A whole cut serves each request that its
+//! capture includes, and its seal records this in the same CAS.
+
+use crate::error::WalError;
+use crate::handle::RepoHandle;
+use prost::Message;
+use std::sync::Arc;
+use std::time::Duration;
+use walgit_proto::v1::{BaseRebuild, Manifest};
+use walgit_proto::{keys, time};
+use walgit_store::coord::get_message;
+use walgit_store::{ObjectStore, PutBody, PutMode, StoreError};
+
+/// A request ends after this number of attempts in sequence that gave no result and made no
+/// progress. A rebuild that always kills its process would otherwise repeat without an end.
+pub const MAX_LOST_ATTEMPTS: u32 = 3;
+
+/// The limit of a stored error. Each push and each fetch reads the manifest, and one Git child
+/// can write 64 KiB of errors.
+const MAX_ERROR_BYTES: usize = 2048;
+
+/// Replaces the middle of an error that is too long.
+const CUT: &str = " [...] ";
+
+/// The result of one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaseRequestState {
+    Open,
+    Served,
+    Failed(String),
+}
+
+/// The record of the open request, if there is one.
+pub fn open_base_request(manifest: &Manifest) -> Option<&BaseRebuild> {
+    manifest
+        .base_rebuild
+        .as_ref()
+        .filter(|r| r.requested > r.served.max(r.failed))
+}
+
+/// The state of the request that revision `request` committed. An older binary drops the record
+/// when it writes the manifest, so an absent request ends its client too.
+pub fn base_request_state(manifest: &Manifest, request: u64) -> BaseRequestState {
+    match &manifest.base_rebuild {
+        Some(r) if r.served >= request => BaseRequestState::Served,
+        Some(r) if r.failed >= request => BaseRequestState::Failed(r.error.clone()),
+        Some(r) if r.requested >= request => BaseRequestState::Open,
+        _ => BaseRequestState::Failed("the manifest does not have the request".into()),
+    }
+}
+
+/// Record a whole cut with a capture at revision `captured`. A later request stays open.
+pub(crate) fn serve_base_requests(manifest: &mut Manifest, captured: u64) {
+    if let Some(r) = manifest.base_rebuild.as_mut() {
+        r.served = r.served.max(captured.min(r.requested));
+        clear_attempts(r);
+    }
+}
+
+/// Count an attempt that gave no result. The last permitted one ends the request.
+fn count_lost(record: &mut BaseRebuild, reason: &str) {
+    record.lost = record.lost.saturating_add(1);
+    record.started = false;
+    if record.lost >= MAX_LOST_ATTEMPTS {
+        let error = format!(
+            "{MAX_LOST_ATTEMPTS} attempts in sequence gave no result and no progress; the last one: {reason}"
+        );
+        end(record, record.requested, &error);
+    }
+}
+
+/// End each open request up to `request` with an error.
+fn end(record: &mut BaseRebuild, request: u64, error: &str) {
+    record.failed = request;
+    record.error = shorten(error);
+    clear_attempts(record);
+}
+
+/// The start of an error names the command, and Git writes the cause last, so keep both.
+fn shorten(error: &str) -> String {
+    if error.len() <= MAX_ERROR_BYTES {
+        return error.to_string();
+    }
+    let half = (MAX_ERROR_BYTES - CUT.len()) / 2;
+    let (start, _) = error.split_at(error.floor_char_boundary(half));
+    let (_, last) = error.split_at(error.ceil_char_boundary(error.len() - half));
+    format!("{start}{CUT}{last}")
+}
+
+fn clear_attempts(record: &mut BaseRebuild) {
+    record.lost = 0;
+    record.progress = 0;
+    record.yields = false;
+    record.started = false;
+}
+
+impl RepoHandle {
+    /// Commit a request for a base rebuild and return its number. An open request with the same
+    /// log head has the same result, so it gets no second number.
+    pub async fn request_base_rebuild(&self) -> Result<u64, WalError> {
+        let mut number = 0;
+        self.change_base_rebuild(|record, revision, head_seq| {
+            let open = record.requested > record.served.max(record.failed);
+            if open && record.head_seq == head_seq {
+                number = record.requested;
+                return false;
+            }
+            number = revision;
+            record.requested = revision;
+            record.head_seq = head_seq;
+            record.requested_at = Some(time::now());
+            clear_attempts(record);
+            true
+        })
+        .await?;
+        Ok(number)
+    }
+
+    /// Record the start of an attempt and return the number of its request, 0 if no request is
+    /// open. `progress` is that of a journal for `request`. `took_over` tells that the holder
+    /// before this one did not release the lease.
+    pub async fn start_base_attempt(
+        &self,
+        request: u64,
+        progress: u32,
+        took_over: bool,
+    ) -> Result<u64, WalError> {
+        let mut number = 0;
+        self.change_base_rebuild(|record, _, _| {
+            number = 0;
+            if record.requested <= record.served.max(record.failed) {
+                return false;
+            }
+            let progress = if record.requested == request {
+                progress
+            } else {
+                0
+            };
+            if progress > record.progress {
+                // The maximum, so that a repeat of the same families cannot clear `lost` again.
+                record.progress = progress;
+                record.lost = 0;
+            } else if record.started && took_over {
+                count_lost(record, "its process ended");
+                if record.failed == record.requested {
+                    return true;
+                }
+            }
+            record.started = true;
+            record.yields = true;
+            number = record.requested;
+            true
+        })
+        .await?;
+        Ok(number)
+    }
+
+    /// Record an attempt that ended with an error that can go away.
+    pub async fn lose_base_attempt(&self, request: u64, reason: &str) -> Result<(), WalError> {
+        self.change_base_rebuild(|record, _, _| {
+            if record.requested != request || record.served.max(record.failed) >= request {
+                return false;
+            }
+            count_lost(record, reason);
+            true
+        })
+        .await
+    }
+
+    /// Record the start of a different compaction unit, so that the open request is next again.
+    pub async fn start_other_unit(&self, took_over: bool) -> Result<(), WalError> {
+        self.change_base_rebuild(|record, _, _| {
+            if !record.started && !record.yields {
+                return false;
+            }
+            if record.started && took_over {
+                count_lost(record, "its process ended");
+            }
+            record.started = false;
+            record.yields = false;
+            true
+        })
+        .await
+    }
+
+    /// Record the start of a unit that does not take the lease of the compaction.
+    pub async fn end_base_yield(&self) -> Result<(), WalError> {
+        self.change_base_rebuild(|record, _, _| std::mem::take(&mut record.yields))
+            .await
+    }
+
+    /// End each open request up to `request` without a rebuild.
+    pub async fn end_base_request(&self, request: u64, reason: &str) -> Result<(), WalError> {
+        self.change_base_rebuild(|record, _, _| {
+            if record.served.max(record.failed) >= request {
+                return false;
+            }
+            end(record, request, reason);
+            true
+        })
+        .await
+    }
+
+    /// Change the record with one manifest CAS and no log entry, as a checkpoint does. `change`
+    /// gets the new revision and the log head, and returns false if there is nothing to write.
+    async fn change_base_rebuild(
+        &self,
+        mut change: impl FnMut(&mut BaseRebuild, u64, u64) -> bool,
+    ) -> Result<(), WalError> {
+        let attempts = self.cfg.wal.cas_max_retries;
+        for attempt in 0..attempts {
+            self.sync_impl_level(crate::sync::SyncLevel::Refs).await?;
+            let (current, version) = self.manifest_pair();
+            let mut updated = (*current).clone();
+            updated.revision += 1;
+            let (revision, head_seq) = (updated.revision, updated.head_seq);
+            let record = updated.base_rebuild.get_or_insert_default();
+            if !change(record, revision, head_seq) {
+                return Ok(());
+            }
+            updated.updated_at = Some(time::now());
+            updated.writer = crate::handle::instance_id();
+            let body = PutBody::Bytes(updated.encode_to_vec().into());
+            let mode = version.map_or(PutMode::Create, PutMode::Update);
+            match self.store.put(keys::MANIFEST, body, mode.into()).await {
+                Ok(meta) => {
+                    return self.adopt_base_rebuild(updated, meta.version).await;
+                }
+                Err(StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. }) => {
+                    // The store can answer a repeat of our own write that landed. A second
+                    // change would then count one lost attempt two times.
+                    let stored = get_message::<Manifest>(&self.store, keys::MANIFEST).await?;
+                    if let Some((meta, stored)) = stored
+                        && stored == updated
+                    {
+                        return self.adopt_base_rebuild(updated, meta.version).await;
+                    }
+                    // As for the class of a pack: the other writers need time to finish.
+                    let pause = Duration::from_millis(5 + u64::from(attempt) * 7);
+                    tokio::time::sleep(pause).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(WalError::Retry { attempts })
+    }
+
+    async fn adopt_base_rebuild(
+        &self,
+        updated: Manifest,
+        version: walgit_store::Version,
+    ) -> Result<(), WalError> {
+        let _sync = self.sync_mutex.lock().await;
+        let (head_seq, revision) = (updated.head_seq, updated.revision);
+        if !self.adopt_manifest(Arc::new(updated), version.clone()) {
+            return Ok(());
+        }
+        let mut state = self.state.lock().clone();
+        let ready = state.packs_ready();
+        state.manifest_version = Some(version.as_str().to_string());
+        state.applied_seq = head_seq;
+        state.revision = revision;
+        if ready {
+            state.packs_revision = revision;
+        }
+        *self.state.lock() = state.clone();
+        crate::state::save_state(self.local.path(), &state)?;
+        Ok(())
+    }
+}

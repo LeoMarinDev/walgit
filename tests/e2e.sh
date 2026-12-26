@@ -323,6 +323,106 @@ EOF
     rg -q '; checkpoint at seq [0-9]+' "$TMP/maintenance.log" || fail "maintenance did not finish"
     pass "conserving maintenance completed"
 
+    # A git that stops before each pack-objects while the file `hold` exists, so that a signal
+    # arrives at a known point of the rebuild.
+    HELD="$TMP/held"
+    mkdir "$HELD"
+    cat > "$HELD/git" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    [[ "\$arg" == pack-objects ]] || continue
+    echo "\$\$" > "$HELD/pid.tmp" && mv "$HELD/pid.tmp" "$HELD/pid"
+    while [[ -e "$HELD/hold" ]]; do sleep 0.1; done
+done
+exec "$(command -v git)" "\$@"
+EOF
+    chmod +x "$HELD/git"
+    held_git() {
+        for ((i=0; i<300; i++)); do
+            if [[ -e "$HELD/pid" ]]; then
+                HELD_PID="$(cat "$HELD/pid")"
+                rm "$HELD/pid"
+                return 0
+            fi
+            sleep 0.1
+        done
+        return 1
+    }
+    # The number and the state of the stored request, from an instance that does not serve it.
+    base_request() {
+        curl_auth -sf "$BASE_A/$REPO2/api/overview" | python3 -c '
+import json, sys
+r = json.load(sys.stdin)["maintenance"]["base_request"]
+print(r["request"], r["state"])'
+    }
+    MAINTAIN=("PATH=$HELD:$PATH" WALGIT__PACKS__ENABLED=true WALGIT__PACKS__LEASE_TTL=2s
+        WALGIT__MAINTENANCE__INTERVAL=1s)
+    PORT_C="$(rand_port)"
+    BASE_C="http://127.0.0.1:${PORT_C}"
+    start_c() {
+        RUST_LOG=info env "${MAINTAIN[@]}" "WALGIT__SERVER__LISTEN=127.0.0.1:${PORT_C}" \
+            "WALGIT__CACHE__DIR=$TMP/cache-s3-c" \
+            "$WALGIT" --config "$TMP/cfg-s3.toml" serve >> "$TMP/server-c.log" 2>&1 &
+        SERVER_C_PID=$!
+        PIDS+=("$SERVER_C_PID")
+        wait_http "$BASE_C/healthz" 15 || fail "instance C not ready"
+    }
+
+    step "S3: a base rebuild request survives SIGKILL of its git and of its server"
+    (cd "$TMP/work-s3" && git commit -q --allow-empty -m "e2e base rebuild")
+    (cd "$TMP/work-s3" && git_auth push -q origin main) || fail "push before the rebuild"
+    touch "$HELD/hold"
+    start_c
+    curl_auth -sN -X POST "$BASE_C/$REPO2/api/ops/compact?base=1" > "$TMP/rebuild.log" 2>&1 &
+    PIDS+=("$!")
+    held_git || { cat "$TMP/server-c.log"; fail "the rebuild did not start"; }
+    OPEN="$(base_request)"
+    [[ "$OPEN" == *" open" ]] || fail "no open request: $OPEN"
+    kill -KILL "$HELD_PID"
+    held_git || { cat "$TMP/server-c.log"; fail "no second attempt after SIGKILL of git"; }
+    [[ "$(base_request)" == "$OPEN" ]] || fail "SIGKILL of git ended the request: $(base_request)"
+    pass "request ${OPEN% *} is open after SIGKILL of git"
+    kill -KILL "$SERVER_C_PID"
+    wait "$SERVER_C_PID" 2>/dev/null || true
+    kill -KILL "$HELD_PID"
+    [[ "$(base_request)" == "$OPEN" ]] || fail "SIGKILL of the server ended the request"
+    rm "$HELD/hold"
+    start_c
+    for ((i=0; i<60; i++)); do
+        [[ "$(base_request)" == "$OPEN" ]] || break
+        sleep 1
+    done
+    [[ "$(base_request)" == "${OPEN% *} served" ]] || {
+        cat "$TMP/server-c.log"
+        fail "the next server did not serve the request: $(base_request)"
+    }
+    pass "the next server served request ${OPEN% *}"
+    kill "$SERVER_C_PID"
+    wait "$SERVER_C_PID" 2>/dev/null || true
+
+    step "S3: a second compact --base --once serves the request of a killed one"
+    rm -f "$HELD/pid"
+    touch "$HELD/hold"
+    compact_base() {
+        exec env "${MAINTAIN[@]}" "WALGIT__CACHE__DIR=$TMP/cache-maintenance" \
+            "$WALGIT" --config "$TMP/cfg-s3.toml" compact "$REPO2" --base --once
+    }
+    compact_base > "$TMP/killed.log" 2>&1 &
+    CLI_PID=$!
+    PIDS+=("$CLI_PID")
+    held_git || { cat "$TMP/killed.log"; fail "the rebuild of the CLI did not start"; }
+    OPEN="$(base_request)"
+    [[ "$OPEN" == *" open" ]] || fail "no open request of the CLI: $OPEN"
+    kill -KILL "$CLI_PID"
+    wait "$CLI_PID" 2>/dev/null || true
+    kill -KILL "$HELD_PID"
+    rm "$HELD/hold"
+    (compact_base) > "$TMP/second.log" 2>&1 || { cat "$TMP/second.log"; fail "second run failed"; }
+    rg -q "request ${OPEN% *} is served; checkpoint at seq [0-9]+" "$TMP/second.log" \
+        || { cat "$TMP/second.log"; fail "the second run did not serve request ${OPEN% *}"; }
+    [[ "$(base_request)" == "${OPEN% *} served" ]] || fail "wrong state: $(base_request)"
+    pass "the second run served request ${OPEN% *}"
+
     step "S3: clone from B (cross-instance consistency)"
     git_auth clone -q "$BASE_B/$REPO2.git" "$TMP/clone-s3" || fail "clone from B"
     HEAD_A=$(cd "$TMP/work-s3" && git rev-parse main)

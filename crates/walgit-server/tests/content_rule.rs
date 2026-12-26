@@ -29,7 +29,7 @@ use walgit_git::remote_access::{Credential, RemoteUrl};
 use walgit_git::stop::stoppable;
 use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, RepoId};
 use walgit_proto::keys;
-use walgit_proto::v1::{ContentRange, FsckReport, RefTransaction, RefUpdate};
+use walgit_proto::v1::{ContentRange, FsckReport, Manifest, RefTransaction, RefUpdate};
 use walgit_server::AppState;
 use walgit_server::content_fetch::{self, FetchRef, FetchRequest, Rewrite};
 use walgit_server::maintain::{Unit, next_unit};
@@ -455,6 +455,15 @@ async fn check_audit(server: &Server, handle: &RepoHandle, case: &Case<'_>, flag
     }
 }
 
+/// The manifest without the end of a base rebuild request, which a refused rebuild stores.
+async fn without_request(handle: &RepoHandle) -> Manifest {
+    let mut manifest = Manifest::decode(&*manifest_bytes(handle).await).unwrap();
+    manifest.base_rebuild = None;
+    manifest.revision = 0;
+    manifest.updated_at = None;
+    manifest
+}
+
 async fn compact(handle: &RepoHandle, request: CompactRequest) -> anyhow::Result<CompactOutcome> {
     step("compact", Box::pin(compact_repo(handle, request, &|_| {}))).await
 }
@@ -462,14 +471,14 @@ async fn compact(handle: &RepoHandle, request: CompactRequest) -> anyhow::Result
 async fn check_compaction(handle: &RepoHandle, case: &Case<'_>) {
     let name = case.name;
     let before = handle.manifest();
-    let bytes = manifest_bytes(handle).await;
+    let stored = without_request(handle).await;
     let listed = objects(handle);
     let outcome = compact(handle, FULL).await;
     if case.refused {
         let error = format!("{:#}", outcome.unwrap_err());
         let expected = format!("references unavailable object {}", case.lost.unwrap());
         assert!(error.contains(&expected), "{name}: {error}");
-        assert_eq!(manifest_bytes(handle).await, bytes, "{name}");
+        assert_eq!(without_request(handle).await, stored, "{name}");
         return;
     }
     assert!(
@@ -540,7 +549,7 @@ async fn a_damaged_record_stops_maintenance() {
         let handle = store_with(&server, &src, kind, &old).await;
         permit(&handle, MAIN, &src.c3, &old, &[]).await;
         step("damage", damage(&handle, kind)).await;
-        let bytes = manifest_bytes(&handle).await;
+        let stored = without_request(&handle).await;
 
         // A warm handle has the decoded record in memory, so use a cold instance.
         let cold = step("sibling", server.start_sibling_with(|_| {})).await;
@@ -552,7 +561,7 @@ async fn a_damaged_record_stops_maintenance() {
             assert!(named, "{kind}, {name}: {error}");
             let audited = log.iter().any(|l| l.contains("running git fsck"));
             assert!(!audited, "{kind}: the record comes before the long check");
-            assert_eq!(manifest_bytes(&handle).await, bytes, "{kind}, {name}");
+            assert_eq!(without_request(&handle).await, stored, "{kind}, {name}");
         }
         let finding = step("read finding", ops::read_fsck(&handle)).await;
         assert_eq!(finding, Ok(None), "{kind}: no audit, so no finding");
