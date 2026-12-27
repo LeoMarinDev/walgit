@@ -597,6 +597,37 @@ mod tests {
         assert_eq!(ended, Ok(Some(true)));
     }
 
+    /// The handler never answers, but its task still has the request body after the 504.
+    #[tokio::test]
+    async fn the_limit_before_the_response_ends_the_reader_of_the_upload() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler = post(move |body: Body| async move {
+            tokio::spawn(async move {
+                let upload = axum::body::to_bytes(body, usize::MAX).await;
+                let _ = tx.send(upload.is_err());
+            });
+            std::future::pending::<&'static str>().await
+        });
+        let response = watched(handler, SHORT, silent_body()).await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let ended = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert_eq!(ended, Ok(Some(true)));
+    }
+
+    /// The watch is the only task in the runtime of this test.
+    #[tokio::test]
+    async fn a_complete_response_ends_its_watch() {
+        let tasks = tokio::runtime::Handle::current().metrics();
+        let response = watched(post(|| async { "ok" }), LIMIT, Body::empty()).await;
+        assert_eq!(tasks.num_alive_tasks(), 1, "the watch runs");
+        assert_eq!(read(response).await.unwrap(), "ok");
+        // The runtime removes a stopped task at its next turn.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tasks.num_alive_tasks(), 0, "the watch is gone");
+    }
+
     #[tokio::test]
     async fn the_time_limit_has_an_off_value_and_no_largest_value() {
         let wait = post(std::future::pending::<&'static str>);
