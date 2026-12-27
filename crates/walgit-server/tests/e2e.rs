@@ -172,6 +172,131 @@ async fn a_v0_request_above_the_limit_is_refused() -> TestResult {
     Ok(())
 }
 
+const MIB: usize = 1024 * 1024;
+
+/// One part of a v2 request with exactly `size` bytes: `line`, lines that the server ignores,
+/// and `end`.
+fn part(line: &str, end: &str, size: usize) -> Vec<u8> {
+    let mut part = format!("{:04x}{line}", line.len() + 4).into_bytes();
+    let filled = size - end.len();
+    while part.len() < filled {
+        let left = filled - part.len();
+        let len = if left < 2048 { left } else { 1024 };
+        part.extend(format!("{len:04x}x={}", "y".repeat(len - 6)).into_bytes());
+    }
+    part.extend(end.as_bytes());
+    part
+}
+
+fn post_upload_pack(
+    url: &str,
+    version: &str,
+    body: impl Into<reqwest::Body>,
+) -> reqwest::RequestBuilder {
+    reqwest::Client::new()
+        .post(format!("{url}/git-upload-pack"))
+        .header("Git-Protocol", version)
+        .header("Content-Type", "application/x-git-upload-pack-request")
+        .timeout(std::time::Duration::from_mins(1))
+        .body(body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_pack_requests_at_the_size_limits_pass() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+    let url = server.repo_url("t", "r");
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["push", &url, "HEAD:refs/heads/main"])?;
+
+    let request = [
+        part("command=ls-refs\n", "0001", MIB),
+        part("ref-prefix refs/heads/\n", "0000", 32 * MIB),
+    ]
+    .concat();
+    let answer = post_upload_pack(&url, "version=2", request).send().await?;
+    let text = answer.text().await?;
+    assert!(text.contains(" refs/heads/main\n"), "{text}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_pack_requests_above_the_size_limits_are_refused() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+    let url = server.repo_url("t", "r");
+
+    let above = 32 * MIB + 1;
+    let cases = [
+        ("command=ls-refs\n", MIB + 1, "done\n", 13, "1 MiB"),
+        (
+            "command=ls-refs\n",
+            24,
+            "ref-prefix refs/heads/\n",
+            above,
+            "32 MiB",
+        ),
+        ("command=fetch\n", 22, "done\n", above, "32 MiB"),
+    ];
+    for (command, command_size, line, size, limit) in cases {
+        let request = [
+            part(command, "0001", command_size),
+            part(line, "0000", size),
+        ]
+        .concat();
+        let answer = post_upload_pack(&url, "version=2", request).send().await?;
+        let text = answer.text().await?;
+        assert!(
+            text.contains("ERR walgit: ") && text.contains(&format!("is larger than {limit}; ")),
+            "{command}{text}"
+        );
+    }
+    Ok(())
+}
+
+/// After an early answer, git sends the rest of its request as new requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_comes_after_the_end_of_the_request() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+    let url = server.repo_url("t", "r");
+
+    let cases = [
+        ("version=2", part("command=fetch\n", "0001", MIB + 1)),
+        ("version=0", vec![b'0'; 10 * MIB + 1]),
+    ];
+    for (version, start) in cases {
+        let (request, parts) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<Vec<u8>>>();
+        let parts = tokio_stream::wrappers::UnboundedReceiverStream::new(parts);
+        request.send(Ok(start))?;
+        let body = reqwest::Body::wrap_stream(parts);
+        let mut answer = tokio::spawn(post_upload_pack(&url, version, body).send());
+        let early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut answer).await;
+        assert!(early.is_err(), "{version}: an answer before the end");
+
+        drop(request);
+        let text = answer.await??.text().await?;
+        assert!(text.contains("ERR walgit: "), "{version}: {text}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_request_without_an_end_gets_its_answer() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+
+    // The limit of the command plus one byte, and the 32 MiB that the server discards.
+    let start = part("command=fetch\n", "0001", 33 * MIB + 1);
+    let start = futures::stream::iter([Ok::<_, std::io::Error>(start)]);
+    let body = futures::StreamExt::chain(start, futures::stream::pending());
+    let body = reqwest::Body::wrap_stream(body);
+    let request = post_upload_pack(&server.repo_url("t", "r"), "version=2", body);
+    let text = request.send().await?.text().await?;
+    assert!(text.contains("ERR walgit: "), "{text}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn second_push_and_fetch() -> TestResult {
     let server = Server::start().await?;

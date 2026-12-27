@@ -10,6 +10,7 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use tokio::io::AsyncReadExt;
 use walgit_git::stop::task_failed;
 
 use crate::AppState;
@@ -193,6 +194,40 @@ pub async fn upload_pack(
     }
 }
 
+/// The largest command of a v2 request after the gzip decoder. Its short lines need up to
+/// 25 times their size in memory.
+const MAX_V2_COMMAND: u64 = 1024 * 1024;
+
+/// The largest list of arguments of a v2 request after the gzip decoder. A mirror clone of
+/// 466 k refs sends 22 MiB.
+const MAX_V2_REQUEST: u64 = 32 * 1024 * 1024;
+
+const V2_REQUEST_TOO_LARGE: &str = "walgit: this request is larger than 32 MiB; \
+    fetch fewer refs at a time, or check out fewer files";
+
+/// The server reads at most this part of a refused request before it answers.
+const MAX_DISCARD: u64 = 32 * 1024 * 1024;
+
+/// The decoded request. Its limit is one byte above the largest permitted size.
+type RequestReader = tokio::io::Take<Box<dyn tokio::io::AsyncRead + Unpin + Send>>;
+
+/// The refusal of a request that used the complete limit of `reader`. Call this before the use
+/// of the parsed lines or of their error, because the limit can cut a line.
+async fn refuse_large_request(
+    route: &RepoRoute,
+    reader: &mut RequestReader,
+    msg: &str,
+) -> Option<Response> {
+    if reader.limit() > 0 {
+        return None;
+    }
+    tracing::warn!(repo = %route.id, "fetch refused: the request is too large");
+    // After an early answer, git sends the rest of its request as new requests.
+    let mut rest = reader.get_mut().take(MAX_DISCARD);
+    let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
+    Some(git_err_response("git-upload-pack", msg))
+}
+
 async fn upload_pack_v2(
     st: &AppState,
     route: &RepoRoute,
@@ -200,16 +235,26 @@ async fn upload_pack_v2(
     handle: &Arc<walgit_wal::RepoHandle>,
     reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
 ) -> Result<Response, ApiError> {
-    let (cmd, reader) = walgit_git::pkt::read_command(reader)
+    let mut reader: RequestReader = reader.take(MAX_V2_COMMAND + 1);
+    let cmd = walgit_git::pkt::read_command(&mut reader)
         .await
-        .map_err(git_err)?;
+        .map(|(cmd, _)| cmd);
+    let msg = "walgit: the command of this request is larger than 1 MiB; send fewer server options";
+    if let Some(r) = refuse_large_request(route, &mut reader, msg).await {
+        return Ok(r);
+    }
+    let cmd = cmd.map_err(git_err)?;
+    reader.set_limit(MAX_V2_REQUEST + 1);
     match cmd.name.as_str() {
         "ls-refs" => {
-            let _guard = handle.sync_refs().await.map_err(wal_err)?;
             let req = walgit_git::pkt::parse_ls_refs(&cmd);
-            let req = walgit_git::pkt::read_ls_refs_args(reader, req)
-                .await
-                .map_err(git_err)?;
+            let req = walgit_git::pkt::read_ls_refs_args(&mut reader, req).await;
+            if let Some(r) = refuse_large_request(route, &mut reader, V2_REQUEST_TOO_LARGE).await {
+                return Ok(r);
+            }
+            let req = req.map_err(git_err)?;
+            // After the read: a slow request must not hold the guard.
+            let _guard = handle.sync_refs().await.map_err(wal_err)?;
             let args = walgit_git::LsRefsArgs {
                 ref_prefixes: req.prefixes,
                 symrefs: req.symrefs,
@@ -270,7 +315,11 @@ async fn upload_pack_v2(
             if let Some(r) = not_served_here(st, &route.id, "git-upload-pack").await {
                 return Ok(r);
             }
-            let req = parse_fetch_request(reader).await?;
+            let req = parse_fetch_request(&mut reader).await;
+            if let Some(r) = refuse_large_request(route, &mut reader, V2_REQUEST_TOO_LARGE).await {
+                return Ok(r);
+            }
+            let req = req?;
             // A want list far beyond any honest request is a blobless clone checking out HEAD without
             // `--sparse`/`--no-checkout` (git lazily asks for every blob of the tree in one fetch, with
             // `no-progress`, so nothing we narrate there is ever seen): refuse it with the fix before
@@ -664,8 +713,6 @@ async fn upload_pack_v0(
     handle: &Arc<walgit_wal::RepoHandle>,
     reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
 ) -> Result<Response, ApiError> {
-    use tokio::io::AsyncReadExt;
-
     if let Some(r) = not_served_here(st, &route.id, "git-upload-pack").await {
         return Ok(r);
     }
@@ -689,16 +736,14 @@ async fn upload_pack_v0(
     // The answer starts after the end of the request: a client that still sends does not
     // always read, so an early answer can block it.
     let mut request = Vec::new();
+    let mut reader: RequestReader = reader.take(MAX_V0_REQUEST + 1);
     reader
-        .take(MAX_V0_REQUEST + 1)
         .read_to_end(&mut request)
         .await
         .map_err(|e| ApiError::BadRequest(format!("body read: {e}")))?;
-    if request.len() as u64 > MAX_V0_REQUEST {
-        return Ok(git_err_response(
-            "git-upload-pack",
-            "walgit: this fetch request is larger than 10 MiB; fetch fewer refs at a time",
-        ));
+    let msg = "walgit: this fetch request is larger than 10 MiB; fetch fewer refs at a time";
+    if let Some(r) = refuse_large_request(route, &mut reader, msg).await {
+        return Ok(r);
     }
     let (writer, body) = write_body_pipe(256 * 1024);
     // Move the Arc<RepoHandle> into the spawned task so the ReadGuard from
@@ -1305,7 +1350,7 @@ fn is_zero_oid(hex: &str) -> bool {
 /// Parse the v2 `fetch` command body (want/have/done/...) into [`UploadPackRequest`].
 /// Reads pkt-lines until a flush (stateless) or `done` + flush.
 async fn parse_fetch_request(
-    mut reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    reader: &mut RequestReader,
 ) -> Result<walgit_git::UploadPackRequest, ApiError> {
     let mut req = walgit_git::UploadPackRequest {
         wants: Vec::new(),
@@ -1327,7 +1372,7 @@ async fn parse_fetch_request(
         packfile_indexes: false,
     };
     loop {
-        let line = walgit_git::pkt::read_pkt_line(&mut reader)
+        let line = walgit_git::pkt::read_pkt_line(reader)
             .await
             .map_err(git_err)?;
         match line {

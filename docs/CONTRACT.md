@@ -383,6 +383,8 @@ pub async fn serve(state: Arc<AppState>, shutdown: impl Future<Output=()> + Send
 // Routes (all under /{owner}/{repo}[.git]):
 //   GET  /info/refs?service=git-upload-pack|git-receive-pack   (v0 advert or v2 capability advert per Git-Protocol)
 //   POST /git-upload-pack   POST /git-receive-pack   (Content-Encoding: gzip supported; streaming both ways)
+//     Limits of an upload-pack request after gzip: v0 10 MiB; v2 1 MiB for the command and 32 MiB for its
+//     arguments. A larger request gets a pkt-line ERR with status 200.
 //   GET  /HEAD  GET /objects/info/packs (404 unless dumb enabled)
 //   POST /info/lfs/objects/batch  PUT/GET /info/lfs/objects/{oid}  POST /info/lfs/verify
 //   PUT  /  (create repo, write permission)   DELETE / (write permission)
