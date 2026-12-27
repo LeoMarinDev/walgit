@@ -2067,14 +2067,17 @@ impl LocalRepo {
         selectors: Option<&[String]>,
         extra: &[&str],
     ) -> Result<(), GitError> {
-        let mut snap = self.refs()?;
-        if service == Service::UploadPack
-            && let Some(selectors) = selectors
-        {
-            snap.refs.retain(|r| {
-                walgit_config::refs::selectors_match(selectors, &r.name, &snap.head_target)
-            });
-        }
+        // References only: a copy of 500 k refs needs about 70 MB for each request.
+        let snap = self.refs_arc()?;
+        let head_target = snap.head_target.as_str();
+        let refs: Vec<&Ref> = match selectors {
+            Some(selectors) if service == Service::UploadPack => snap
+                .refs
+                .iter()
+                .filter(|r| walgit_config::refs::selectors_match(selectors, &r.name, head_target))
+                .collect(),
+            _ => snap.refs.iter().collect(),
+        };
         let mut caps = capabilities_for(service, self.inner.format);
         for capability in extra {
             caps.push(' ');
@@ -2082,16 +2085,15 @@ impl LocalRepo {
         }
         let caps_line = format!("\0{caps}\n");
 
-        if snap.refs.is_empty() {
+        if refs.is_empty() {
             // No refs: emit the capabilities line with a zero id and
             // `capabilities^{}`.
             let zero = zero_hex(self.inner.format);
             let line = format!("{zero} capabilities^{{}}{caps_line}");
             pkt::encode_data(out, line.as_bytes());
         } else {
-            let head_target = snap.head_target;
             let mut first = true;
-            for r in &snap.refs {
+            for r in &refs {
                 let mut line = format!("{} {}", r.oid, r.name);
                 if first {
                     line.push_str(&caps_line);
@@ -2111,8 +2113,7 @@ impl LocalRepo {
             // first advertised ref (upload-pack advertises HEAD).
             if !head_target.is_empty()
                 && service == Service::UploadPack
-                && let Some(oid) = snap
-                    .refs
+                && let Some(oid) = refs
                     .iter()
                     .find(|r| r.name == head_target)
                     .map(|r| r.oid.clone())

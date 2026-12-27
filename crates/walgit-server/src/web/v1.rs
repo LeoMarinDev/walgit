@@ -342,7 +342,7 @@ struct RepoSummary {
 }
 
 /// `GET /{owner}/{repo}/api[-browser]` — one cheap, ref-level summary (SWR +
-/// `ETag` on the head sha). Counts are O(1) from the ref index.
+/// `ETag` on the head sha). Counts are binary searches over the sorted refs.
 async fn repo_summary(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -367,8 +367,8 @@ async fn repo_summary(
                     name: n,
                     full_name: full.clone(),
                     head,
-                    branches: r.index.branches.len(),
-                    tags: r.index.tags.len(),
+                    branches: r.index.branches().len(),
+                    tags: r.index.tags().len(),
                     clone_url: format!("{base_url}/{full}.git"),
                     html_url: format!("{base_url}/{full}"),
                     api_url: format!("{base_url}/{full}/api"),

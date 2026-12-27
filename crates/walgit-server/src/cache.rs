@@ -85,6 +85,10 @@ fn ls_refs_entry_bytes(args: &walgit_git::LsRefsArgs, lines: &[LsRefsLine]) -> u
     prefixes + lines
 }
 
+/// The largest v0 advertisement in the cache. 256 entries thus use at most about 64 MiB.
+/// A larger answer costs no request to the object store, because the refs are in memory.
+const MAX_V0_ENTRY: usize = 256 * 1024;
+
 /// Cache for rendered v0 ref advertisements.
 /// Keyed by (repo, `manifest_version`, service).
 #[derive(Clone)]
@@ -117,15 +121,17 @@ impl RefAdvertCache {
         }
     }
 
-    /// Insert a v0 advertisement into the cache.
+    /// Insert a v0 advertisement into the cache, if it is not too large.
     pub fn insert_v0(
         &self,
         repo: &str,
         version: Option<&Version>,
         service: walgit_git::Service,
-        buf: Vec<u8>,
+        buf: &[u8],
     ) {
-        self.v0.insert(v0_key(repo, version, service), buf);
+        if buf.len() <= MAX_V0_ENTRY {
+            self.v0.insert(v0_key(repo, version, service), buf.to_vec());
+        }
     }
 
     /// Get cached v2 ls-refs lines.
@@ -168,113 +174,73 @@ impl RefAdvertCache {
 // Ref index (web API): exact-name lookups + name-sorted namespaces
 // ---------------------------------------------------------------------------
 
-/// Indexed view of one repo's refs at one manifest version. Built once per
-/// version (O(refs)), then every web API request is O(1)/O(k)/O(page).
+/// The refs of one repository for one web API request. It is a view of the sorted refs that
+/// the repository keeps in memory, and it copies no ref.
 pub struct RefIndex {
-    /// Full ref name -> (oid, peeled). `peeled` empty unless annotated tag.
-    pub by_name: std::collections::HashMap<String, (String, String)>,
-    /// Short branch names, byte-sorted, with commit sha.
-    pub branches: Vec<(String, String)>,
-    /// Short tag names, byte-sorted, with the peeled commit sha.
-    pub tags: Vec<(String, String)>,
-    /// HEAD symref target (full name) or "".
-    pub head_target: String,
+    snap: std::sync::Arc<walgit_git::RefSnapshotData>,
 }
 
 impl RefIndex {
-    pub fn build(snap: &walgit_git::RefSnapshotData) -> Self {
-        let mut by_name = std::collections::HashMap::with_capacity(snap.refs.len());
-        let mut branches = Vec::new();
-        let mut tags = Vec::new();
-        for r in &snap.refs {
-            if let Some(n) = r.name.strip_prefix("refs/heads/") {
-                branches.push((n.to_string(), r.oid.clone()));
-            } else if let Some(n) = r.name.strip_prefix("refs/tags/") {
-                let sha = if r.peeled.is_empty() {
-                    r.oid.clone()
-                } else {
-                    r.peeled.clone()
-                };
-                tags.push((n.to_string(), sha));
-            }
-            by_name.insert(r.name.clone(), (r.oid.clone(), r.peeled.clone()));
-        }
-        branches.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        tags.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        Self {
-            by_name,
-            branches,
-            tags,
-            head_target: snap.head_target.clone(),
-        }
+    pub fn new(snap: std::sync::Arc<walgit_git::RefSnapshotData>) -> Self {
+        Self { snap }
+    }
+
+    fn get(&self, name: &str) -> Option<&walgit_git::Ref> {
+        let refs = &self.snap.refs;
+        let i = refs.binary_search_by(|r| r.name.as_str().cmp(name)).ok()?;
+        refs.get(i)
+    }
+
+    /// All refs below `prefix`, sorted by name.
+    fn below(&self, prefix: &str) -> &[walgit_git::Ref] {
+        let refs = self.snap.refs.as_slice();
+        let (_, tail) = refs.split_at(refs.partition_point(|r| r.name.as_str() < prefix));
+        let (range, _) = tail.split_at(tail.partition_point(|r| r.name.starts_with(prefix)));
+        range
+    }
+
+    /// All branches, sorted by name. [`short_ref`] gives the short name and the commit.
+    pub fn branches(&self) -> &[walgit_git::Ref] {
+        self.below("refs/heads/")
+    }
+
+    /// All tags, sorted by name. [`short_ref`] gives the short name and the commit.
+    pub fn tags(&self) -> &[walgit_git::Ref] {
+        self.below("refs/tags/")
     }
 
     /// Default branch (short name, sha) if HEAD points at an existing branch.
     pub fn head(&self) -> Option<(String, String)> {
-        let short = self.head_target.strip_prefix("refs/heads/")?;
-        let (oid, _) = self.by_name.get(&self.head_target)?;
-        Some((short.to_string(), oid.clone()))
+        let short = self.snap.head_target.strip_prefix("refs/heads/")?;
+        let head = self.get(&self.snap.head_target)?;
+        Some((short.to_string(), head.oid.clone()))
     }
 
     /// Commit sha for a short branch name.
     pub fn branch(&self, short: &str) -> Option<&str> {
-        self.by_name
-            .get(&format!("refs/heads/{short}"))
-            .map(|(oid, _)| oid.as_str())
+        self.get(&format!("refs/heads/{short}"))
+            .map(|r| short_ref(r).1)
     }
 
     /// Peeled commit sha for a short tag name.
     pub fn tag(&self, short: &str) -> Option<&str> {
-        self.by_name
-            .get(&format!("refs/tags/{short}"))
-            .map(|(oid, peeled)| {
-                if peeled.is_empty() {
-                    oid.as_str()
-                } else {
-                    peeled.as_str()
-                }
-            })
+        self.get(&format!("refs/tags/{short}"))
+            .map(|r| short_ref(r).1)
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct RefIndexKey {
-    repo: String,
-    version: String,
-}
-
-/// Keyed by (repo, `manifest_version`).
-#[derive(Clone)]
-pub struct RefIndexCache {
-    inner: Cache<RefIndexKey, std::sync::Arc<RefIndex>>,
-}
-
-impl RefIndexCache {
-    pub fn new(max_entries: usize) -> Self {
-        Self {
-            inner: Cache::builder().max_capacity(max_entries as u64).build(),
-        }
-    }
-
-    pub fn get_or_build(
-        &self,
-        repo: &str,
-        version: &str,
-        build: impl FnOnce() -> Result<walgit_git::RefSnapshotData, walgit_git::GitError>,
-    ) -> Result<std::sync::Arc<RefIndex>, walgit_git::GitError> {
-        let key = RefIndexKey {
-            repo: repo.to_string(),
-            version: version.to_string(),
+/// The short name and the commit of a branch or a tag. An annotated tag gives its peeled ID.
+pub fn short_ref(r: &walgit_git::Ref) -> (&str, &str) {
+    if let Some(name) = r.name.strip_prefix("refs/tags/") {
+        let id = if r.peeled.is_empty() {
+            &r.oid
+        } else {
+            &r.peeled
         };
-        if let Some(v) = self.inner.get(&key) {
-            metrics::counter!("walgit_cache_ref_index_hit").increment(1);
-            return Ok(v);
-        }
-        metrics::counter!("walgit_cache_ref_index_miss").increment(1);
-        let idx = std::sync::Arc::new(RefIndex::build(&build()?));
-        self.inner.insert(key, idx.clone());
-        Ok(idx)
+        return (name, id.as_str());
     }
+    let name = r.name.strip_prefix("refs/heads/").unwrap_or(&r.name);
+    (name, r.oid.as_str())
 }
 
 // ---------------------------------------------------------------------------
@@ -285,7 +251,6 @@ impl RefIndexCache {
 #[derive(Clone)]
 pub struct ServerCaches {
     pub ref_advert: RefAdvertCache,
-    pub ref_index: RefIndexCache,
     /// Rendered sha-addressed web API JSON (immutable): key = repo\0kind\0sha\0path.
     pub api_immutable: Cache<String, bytes::Bytes>,
 }
@@ -294,7 +259,6 @@ impl ServerCaches {
     pub fn new(cfg: &walgit_config::Config) -> Self {
         Self {
             ref_advert: RefAdvertCache::new(cfg.cache.ref_advert_entries),
-            ref_index: RefIndexCache::new(cfg.cache.ref_advert_entries.max(64)),
             api_immutable: Cache::builder()
                 .max_capacity(64 * 1024 * 1024)
                 .weigher(|k: &String, v: &bytes::Bytes| {
@@ -345,7 +309,7 @@ mod tests {
             "acme/monorepo",
             Some(&version),
             walgit_git::Service::UploadPack,
-            b"advert".to_vec(),
+            b"advert",
         );
 
         assert_eq!(
@@ -368,7 +332,7 @@ mod tests {
             "acme/monorepo",
             Some(&v1),
             walgit_git::Service::UploadPack,
-            b"old".to_vec(),
+            b"old",
         );
 
         // Different version → miss (stale ref advert not served).
@@ -383,6 +347,66 @@ mod tests {
             cache.get_v0("acme/monorepo", Some(&v1), walgit_git::Service::UploadPack),
             Some(b"old".to_vec())
         );
+    }
+
+    #[test]
+    fn v0_cache_keeps_an_entry_up_to_the_limit() {
+        let version = Version::new("v1");
+        let service = walgit_git::Service::ReceivePack;
+        for (size, expected) in [(MAX_V0_ENTRY, true), (MAX_V0_ENTRY + 1, false)] {
+            let cache = RefAdvertCache::new(16);
+            let answer = vec![b'x'; size];
+            cache.insert_v0("t/r", Some(&version), service, &answer);
+            cache.v0.run_pending_tasks();
+            assert_eq!(cache.v0.entry_count() == 1, expected, "{size} bytes");
+            let found = cache.get_v0("t/r", Some(&version), service);
+            assert!(found == expected.then_some(answer), "{size} bytes");
+        }
+    }
+
+    #[test]
+    fn ref_index_is_a_view_of_the_sorted_refs() {
+        let refs = [
+            ("refs/heads-old/x", "1", ""),
+            ("refs/heads/a-b", "2", ""),
+            ("refs/heads/a/b", "3", "x"),
+            ("refs/heads/main", "4", ""),
+            ("refs/heads0", "5", ""),
+            ("refs/notes/x", "6", ""),
+            ("refs/tags/v1", "7", "8"),
+            ("refs/tags/v2", "9", ""),
+        ]
+        .map(|(name, oid, peeled)| walgit_git::Ref {
+            name: name.into(),
+            oid: oid.into(),
+            peeled: peeled.into(),
+        });
+        let snap = std::sync::Arc::new(walgit_git::RefSnapshotData {
+            refs: refs.to_vec(),
+            head_target: "refs/heads/main".into(),
+        });
+        let index = RefIndex::new(snap.clone());
+
+        let branches: Vec<_> = index.branches().iter().map(short_ref).collect();
+        assert_eq!(branches, [("a-b", "2"), ("a/b", "3"), ("main", "4")]);
+        let tags: Vec<_> = index.tags().iter().map(short_ref).collect();
+        assert_eq!(tags, [("v1", "8"), ("v2", "9")]);
+        let in_memory = snap.refs[1..4].as_ptr_range();
+        assert_eq!(index.branches().as_ptr_range(), in_memory, "a copy");
+
+        assert_eq!(index.head(), Some(("main".into(), "4".into())));
+        assert_eq!(index.branch("a/b"), Some("3"));
+        assert_eq!(index.branch("a"), None);
+        assert_eq!(index.tag("v1"), Some("8"));
+        assert_eq!(index.tag("main"), None);
+
+        // HEAD has a target that does not exist.
+        let empty = RefIndex::new(std::sync::Arc::new(walgit_git::RefSnapshotData {
+            refs: Vec::new(),
+            head_target: "refs/heads/main".into(),
+        }));
+        assert_eq!(empty.head(), None);
+        assert!(empty.branches().is_empty());
     }
 
     #[test]
@@ -487,24 +511,9 @@ mod tests {
         let v = Version::new("v1");
 
         // Insert 3 entries with capacity 2 — the oldest should be evicted.
-        cache.insert_v0(
-            "repo1",
-            Some(&v),
-            walgit_git::Service::UploadPack,
-            b"1".to_vec(),
-        );
-        cache.insert_v0(
-            "repo2",
-            Some(&v),
-            walgit_git::Service::UploadPack,
-            b"2".to_vec(),
-        );
-        cache.insert_v0(
-            "repo3",
-            Some(&v),
-            walgit_git::Service::UploadPack,
-            b"3".to_vec(),
-        );
+        cache.insert_v0("repo1", Some(&v), walgit_git::Service::UploadPack, b"1");
+        cache.insert_v0("repo2", Some(&v), walgit_git::Service::UploadPack, b"2");
+        cache.insert_v0("repo3", Some(&v), walgit_git::Service::UploadPack, b"3");
 
         // repo1 should have been evicted (LRU).
         // Note: moka may not evict immediately; run all pending tasks.
@@ -518,7 +527,7 @@ mod tests {
         );
     }
 
-    /// Benchmark: measure ref advertisement render time with and without cache
+    /// Benchmark: the time to render an advertisement that is too large for the cache,
     /// for a 50k-ref repo. Run with: cargo test -p walgit-server `bench_ref_advert` -- --nocapture --ignored
     #[test]
     #[ignore = "requires git binary and takes ~10s"]
@@ -590,31 +599,21 @@ mod tests {
         let cache = RefAdvertCache::new(16);
         let version = Version::new("v1");
 
-        // Measure: cache miss (first render).
-        let start = Instant::now();
-        let mut buf = Vec::with_capacity(4 * 1024 * 1024);
-        repo.advertise_refs_v0(Service::UploadPack, &mut buf, None)
-            .unwrap();
-        let render_ms = start.elapsed().as_millis();
-        let advert_bytes = buf.len();
-        cache.insert_v0("bench/big", Some(&version), Service::UploadPack, buf);
-
-        // Measure: cache hit (second call).
-        let start = Instant::now();
-        let cached = cache
-            .get_v0("bench/big", Some(&version), Service::UploadPack)
-            .unwrap();
-        let cache_ms = start.elapsed().as_millis();
-
-        println!(
-            "50k refs: render={render_ms}ms ({advert_bytes} bytes), cache_hit={cache_ms}ms, speedup={:.1}x",
-            if cache_ms > 0 {
-                render_ms as f64 / cache_ms as f64
-            } else {
-                render_ms as f64 * 1000.0 // sub-millisecond cache
-            }
-        );
-        assert!(cache_ms <= render_ms, "cache should be faster");
-        assert_eq!(cached.len(), advert_bytes);
+        // The answer is above the limit, so each request renders it. The first render also
+        // parses the refs.
+        for run in 1..=2 {
+            let start = Instant::now();
+            let mut buf = Vec::new();
+            repo.advertise_refs_v0(Service::UploadPack, &mut buf, None)
+                .unwrap();
+            let elapsed = start.elapsed();
+            println!("50k refs, render {run}: {} bytes in {elapsed:?}", buf.len());
+            cache.insert_v0("bench/big", Some(&version), Service::UploadPack, &buf);
+            assert!(
+                cache
+                    .get_v0("bench/big", Some(&version), Service::UploadPack)
+                    .is_none()
+            );
+        }
     }
 }

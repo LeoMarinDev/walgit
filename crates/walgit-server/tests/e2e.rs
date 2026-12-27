@@ -929,6 +929,33 @@ async fn push_protocol_v0() -> TestResult {
     Ok(())
 }
 
+/// A small v0 advertisement comes from the cache, and a large one has no entry there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_v0_advertisement_stays_the_same() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+    let url = server.repo_url("t", "r");
+    let src = TestRepo::synthetic(1, 1)?;
+    let mut specs = vec!["HEAD:refs/heads/main".to_string()];
+    for large in [false, true] {
+        if large {
+            specs.extend((0..1200).map(|i| format!("HEAD:refs/heads/{i:0200}")));
+        }
+        let mut push = vec!["push", "-q", url.as_str()];
+        push.extend(specs.iter().map(String::as_str));
+        git_in(&src, &push)?;
+        for service in ["git-upload-pack", "git-receive-pack"] {
+            let path = format!("/t/r.git/info/refs?service={service}");
+            let first = server.get_text(&path, &[]).await?;
+            let second = server.get_text(&path, &[]).await?;
+            assert_eq!(first.len() > 256 * 1024, large, "{service}");
+            assert_eq!(first.matches(" refs/heads/").count(), specs.len());
+            assert!(first == second, "{service}: the second answer is different");
+        }
+    }
+    Ok(())
+}
+
 /// Many-ref advertisement: v0 and v2 prefix filtering stay fast. The fast tier
 /// uses 2k refs (~2 s); the ignored bench pushes 20k (dominated by git's own
 /// client-side `send-pack`, ~70 s — see AGENTS.md §7). `WALGIT_TEST_REFS=N`

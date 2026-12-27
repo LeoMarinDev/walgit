@@ -1166,8 +1166,9 @@ async fn a_pass_keeps_the_packs_under_a_web_read() -> TestResult {
     let handle = registry.open(&walgit_git::RepoId::new("o", "r")?).await?;
     drop(handle.sync().await?);
     // The first request reads the refs under its guard, and that read opens the
-    // file below. The later ones use the kept ref index.
+    // file below. The later ones use the refs in memory.
     json(&server, "/o/r/api/refs").await?;
+    let parses = handle.local().refs_parses();
 
     // Git reads this file before it opens a pack, and a FIFO stops it there.
     let info = handle.local().path().join("objects/info");
@@ -1200,6 +1201,11 @@ async fn a_pass_keeps_the_packs_under_a_web_read() -> TestResult {
     assert_eq!(status, 200, "{text}");
     let after = json(&server, path).await?;
     assert_eq!(serde_json::from_str::<Value>(&text)?, after);
+    assert_eq!(
+        handle.local().refs_parses(),
+        parses,
+        "a later read of the refs"
+    );
     Ok(())
 }
 

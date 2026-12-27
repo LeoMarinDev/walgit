@@ -33,7 +33,12 @@ use walgit_wal::{ObjectAccess, RepoHandle, Reporter};
 
 use crate::sse::Rendered;
 use crate::web::objects::{CommitMeta, Remote};
-use crate::{AppState, auth::AuthError, cache::RefIndex, error::ApiError};
+use crate::{
+    AppState,
+    auth::AuthError,
+    cache::{RefIndex, short_ref},
+    error::ApiError,
+};
 
 const MAX_BLOB: usize = 2 * 1024 * 1024;
 const IMMUTABLE: &str = "private, max-age=31536000, immutable";
@@ -238,9 +243,7 @@ fn internal<E: std::fmt::Display>(e: E) -> ApiError {
 pub struct Repo {
     id: String,
     local: walgit_git::LocalRepo,
-    #[allow(dead_code)]
-    version: String,
-    pub(crate) index: Arc<RefIndex>,
+    pub(crate) index: RefIndex,
     handle: Arc<RepoHandle>,
     access: ObjectAccess,
     /// Whether objects are readable (`Need::Objects` satisfied).
@@ -321,26 +324,17 @@ async fn view(
             (g, a, true)
         }
     };
-    // The guard is held until the local handle has been cloned and the ref
-    // index for this manifest version exists. The local repository itself is
+    // The guard is held until the local handle has been cloned and the request
+    // has the refs of this manifest version. The local repository itself is
     // thread-safe and subsequent git commands read its synced state.
     let local = handle.local().clone();
-    let version = handle
-        .manifest_version()
-        .map(|v| v.as_str().to_string())
-        .unwrap_or_default();
     let id = handle.id().to_string();
-    let index = st
-        .caches
-        .ref_index
-        .get_or_build(&id, &version, || local.refs())
-        .map_err(internal)?;
+    let index = RefIndex::new(local.refs_arc().map_err(internal)?);
     drop(guard);
     let shared = shared_cache(st, &handle, &access);
     Ok(Repo {
         id,
         local,
-        version,
         index,
         handle,
         access,
@@ -531,8 +525,8 @@ async fn ref_list(
     let handle = open(&st, &headers, &owner, &repo_name).await?;
     let r = view(&st, handle, Need::Refs, Reporter::none()).await?;
     let list = match kind.as_str() {
-        "branches" => &r.index.branches,
-        "tags" => &r.index.tags,
+        "branches" => r.index.branches(),
+        "tags" => r.index.tags(),
         _ => return Err(not_found("ref namespace")),
     };
     let n = q.n.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
@@ -553,11 +547,12 @@ async fn ref_list(
         _ => after,
     };
     let start = list
-        .partition_point(|(name, _)| name.as_str() <= lower && name.as_str() != lower)
-        .max(list.partition_point(|(name, _)| name.as_str() <= after));
+        .partition_point(|item| short_ref(item).0 < lower)
+        .max(list.partition_point(|item| short_ref(item).0 <= after));
     let mut refs = Vec::with_capacity(n.min(256));
     let mut more = false;
-    for (name, sha) in &list[start..] {
+    for item in &list[start..] {
+        let (name, sha) = short_ref(item);
         if let Some(p) = &prefix
             && !name.starts_with(p.as_str())
         {
@@ -573,8 +568,8 @@ async fn ref_list(
             break;
         }
         refs.push(RefInfo {
-            name: name.clone(),
-            sha: sha.clone(),
+            name: name.to_string(),
+            sha: sha.to_string(),
         });
     }
     if wants_sse {

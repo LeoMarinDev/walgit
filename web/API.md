@@ -331,8 +331,8 @@ or text from the remote.
   "api_url": "https://git.example.com/acme/monorepo/api" }
 ```
 
-Ref-level summary: head (`null` when unborn), O(1) ref counts from the ref
-index, URLs. `404` for an unknown repo. Cache: SWR + `ETag: "<head sha>"`.
+Ref-level summary: head (`null` when unborn), ref counts from binary searches
+over the sorted refs, URLs. `404` for an unknown repo. Cache: SWR + `ETag: "<head sha>"`.
 `PUT` creates the repository (write permission; `201`/`200`), `DELETE`
 removes it (admin permission) — the same handlers as `PUT|DELETE /{owner}/{repo}`.
 `GET|PUT|DELETE …/policy` is the repository's own push policy document (`docs/POLICY.md`; `GET` of none = the

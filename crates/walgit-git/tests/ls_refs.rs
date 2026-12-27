@@ -173,6 +173,43 @@ async fn ls_refs_unborn() {
         .unwrap();
     assert!(lines.iter().all(|l| l.name != "HEAD" && !l.oid.is_empty()));
 }
+
+/// The refs of a v0 advertisement, without the capabilities.
+fn v0_lines(repo: &LocalRepo, service: walgit_git::Service, selector: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    repo.advertise_refs_v0(service, &mut out, Some(&[selector.to_string()]))
+        .unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.get(4..)?.split('\0').next())
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn v0_advertisement_filters_only_upload_pack() {
+    use walgit_git::Service::{ReceivePack, UploadPack};
+
+    let (_r, repo, a, b, tag) = setup().await;
+    let head = format!("{b} HEAD");
+    let tags = [
+        format!("{tag} refs/tags/v1"),
+        format!("{a} refs/tags/v1^{{}}"),
+    ];
+    let mut all = vec![
+        format!("{a} refs/heads/dev"),
+        format!("{b} refs/heads/main"),
+    ];
+    all.extend(tags.clone());
+
+    // The filter hides the target of HEAD, so HEAD is absent also.
+    assert_eq!(v0_lines(&repo, UploadPack, "refs/tags/*"), tags);
+    assert_eq!(v0_lines(&repo, ReceivePack, "refs/tags/*"), all);
+    all.push(head);
+    assert_eq!(v0_lines(&repo, UploadPack, "refs/*"), all);
+}
 #[test]
 #[ignore = "large synthetic benchmark"]
 fn bench_ls_refs_466k() {

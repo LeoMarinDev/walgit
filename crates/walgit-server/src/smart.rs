@@ -114,10 +114,9 @@ pub async fn info_refs(
                 .local()
                 .advertise_refs_v0_with(service, &mut buf, Some(&cfg.refs.advertise), extra)
                 .map_err(git_err)?;
-            let advert_bytes = buf[start..].to_vec();
             st.caches
                 .ref_advert
-                .insert_v0(&repo_key, ver.as_ref(), service, advert_bytes);
+                .insert_v0(&repo_key, ver.as_ref(), service, &buf[start..]);
         }
     }
 
