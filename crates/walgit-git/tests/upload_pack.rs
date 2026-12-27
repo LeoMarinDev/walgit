@@ -3,8 +3,11 @@
 
 mod common;
 
+use std::time::Duration;
+
+use tokio::time::timeout;
 use walgit_git::pkt::Protocol;
-use walgit_git::{LocalRepo, ObjectFormat, RepoId, UploadPackRequest, gix_hash};
+use walgit_git::{GitError, LocalRepo, ObjectFormat, RepoId, UploadPackRequest, gix_hash};
 
 mod cm {
     pub use super::common::*;
@@ -705,6 +708,92 @@ async fn fetch_skips_gitlink_entries() {
             "gitlink oid must not be packed ({filter:?})"
         );
     }
+}
+
+const ABSENT: &str = "1111111111111111111111111111111111111111";
+
+/// A request with `haves` IDs that the repository does not have. Each needs 50 bytes.
+fn request(want: &str, haves: u32) -> UploadPackRequest {
+    UploadPackRequest {
+        wants: vec![oid(want)],
+        haves: (1..=haves).map(|i| oid(&format!("{i:040x}"))).collect(),
+        done: true,
+        no_progress: true,
+        ..UploadPackRequest::default()
+    }
+}
+
+/// `git upload-pack` writes a line to its stderr for each absent path in `alternates`.
+async fn fetch_with_alternates(
+    repo: &LocalRepo,
+    alternates: &[u8],
+    req: &UploadPackRequest,
+) -> (Result<(), GitError>, Vec<u8>) {
+    std::fs::write(repo.path().join("objects/info/alternates"), alternates).unwrap();
+    let body = build_fetch_body(req);
+    let mut out = Vec::new();
+    let fetch = repo.upload_pack_raw(Protocol::V2, &body[..], &mut out);
+    // A fetch that waits without an end fails here.
+    let result = timeout(Duration::from_secs(30), fetch).await.unwrap();
+    (result, out)
+}
+
+/// More than 500 KB of stderr. A pipe holds 64 KiB.
+fn many_absent_paths() -> Vec<u8> {
+    b"absent\n".repeat(4000)
+}
+
+#[tokio::test]
+async fn a_failed_fetch_keeps_a_text_with_a_wrong_byte() {
+    let (_root, repo, _a, _b) = setup().await;
+    let (result, _) = fetch_with_alternates(&repo, b"absent-\xff\n", &request(ABSENT, 0)).await;
+    let cause = format!("git upload-pack: not our ref {ABSENT}");
+    assert!(
+        matches!(&result, Err(GitError::Subprocess { status: Some(128), stderr, .. })
+            if stderr.contains("absent-\u{fffd}") && stderr.contains(&cause)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_fetch_keeps_the_end_of_a_long_text() {
+    let (_root, repo, _a, _b) = setup().await;
+    let (result, _) = fetch_with_alternates(&repo, &many_absent_paths(), &request(ABSENT, 0)).await;
+    let cause = format!("git upload-pack: not our ref {ABSENT}");
+    assert!(
+        matches!(&result, Err(GitError::Subprocess { status: Some(128), stderr, .. })
+            if stderr.len() <= 128 * 1024 && stderr.trim_end().ends_with(&cause))
+    );
+}
+
+#[tokio::test]
+async fn a_long_error_text_does_not_block_a_fetch() {
+    let (_root, repo, _a, b) = setup().await;
+    let (result, out) = fetch_with_alternates(&repo, &many_absent_paths(), &request(&b, 0)).await;
+    assert!(result.is_ok());
+    assert!(cm::extract_packfile(&out).starts_with(b"PACK"));
+}
+
+/// Git writes the text before it reads a request that is larger than the pipe.
+#[tokio::test]
+async fn a_long_error_text_does_not_block_a_large_request() {
+    let (_root, repo, _a, b) = setup().await;
+    let (result, out) =
+        fetch_with_alternates(&repo, &many_absent_paths(), &request(&b, 4000)).await;
+    assert!(result.is_ok());
+    assert!(cm::extract_packfile(&out).starts_with(b"PACK"));
+}
+
+#[tokio::test]
+async fn a_fetch_that_git_refuses_early_keeps_its_error_text() {
+    let (_root, repo, _a, _b) = setup().await;
+    let (result, _) = fetch_with_alternates(&repo, b"", &request(ABSENT, 4000)).await;
+    let cause = format!("git upload-pack: not our ref {ABSENT}");
+    assert!(
+        matches!(&result, Err(GitError::Subprocess { status: Some(128), stderr, .. })
+            if stderr.contains(&cause)),
+        "{result:?}"
+    );
 }
 
 /// Engine comparison on a real repository (`WALGIT_BENCH_REPO=<path to .git

@@ -831,8 +831,20 @@ async fn read_limited(pipe: impl AsyncRead + Unpin, max: usize) -> Result<Vec<u8
     Ok(out)
 }
 
-/// The last lines of `pipe`. It reads to the end, because a full pipe blocks the child.
-async fn read_tail(mut pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>, RemoteError> {
+/// The last lines of `pipe`.
+async fn read_tail(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>, RemoteError> {
+    let (mut tail, cut) = read_end(pipe).await?;
+    if cut {
+        // The start of this line is gone, and with it a possible `remote:` mark.
+        let end = tail.iter().position(|b| *b == b'\n');
+        tail.drain(..end.map_or(tail.len(), |end| end + 1));
+    }
+    Ok(tail)
+}
+
+/// The end of `pipe`, at most `2 * STDERR_KEEP` bytes, and `true` if its start is lost.
+/// It reads to the end, because a full pipe blocks the child.
+pub(crate) async fn read_end(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<(Vec<u8>, bool)> {
     let mut tail = Vec::new();
     let mut cut = false;
     while pipe.read_buf(&mut tail).await? > 0 {
@@ -841,12 +853,7 @@ async fn read_tail(mut pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>, RemoteEr
             cut = true;
         }
     }
-    if cut {
-        // The start of this line is gone, and with it a possible `remote:` mark.
-        let end = tail.iter().position(|b| *b == b'\n');
-        tail.drain(..end.map_or(tail.len(), |end| end + 1));
-    }
-    Ok(tail)
+    Ok((tail, cut))
 }
 
 async fn write_input(pipe: Option<ChildStdin>, input: Option<Vec<u8>>) -> Result<(), RemoteError> {
@@ -1357,6 +1364,16 @@ mod tests {
         assert!(tail.len() <= 2 * STDERR_KEEP && tail.starts_with(b"remote: "));
         assert_eq!(classify(&tail), Failure::Other);
         assert_eq!(read_tail(&b"short"[..]).await.unwrap(), b"short");
+    }
+
+    #[tokio::test]
+    async fn the_end_of_one_long_line_is_not_empty() {
+        let mut text = vec![b'x'; 8 * STDERR_KEEP];
+        text.extend_from_slice(b" the cause");
+        let (end, cut) = read_end(text.as_slice()).await.unwrap();
+        assert!(cut && end.len() <= 2 * STDERR_KEEP && end.ends_with(b"x the cause"));
+        let short = read_end(&b"short"[..]).await.unwrap();
+        assert_eq!(short, (b"short".to_vec(), false));
     }
 
     #[tokio::test]

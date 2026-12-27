@@ -2827,33 +2827,31 @@ impl LocalRepo {
             .stdout
             .take()
             .ok_or_else(|| std::io::Error::other("git stdout unavailable"))?;
-        // Copy the request body into stdin first, then close stdin so the
-        // subprocess sees EOF and can finish + exit. Only then drain stdout:
-        // `copy_out` blocks on stdout EOF (subprocess exit), and the subprocess
-        // won't exit until stdin is closed, so they must NOT be joined
-        // concurrently (that deadlocks).
-        let copy_in = tokio::io::copy(&mut body, &mut stdin);
-        let in_res = copy_in.await;
-        drop(stdin);
-        in_res.map_err(GitError::Io)?;
-        let out_res = tokio::io::copy(&mut stdout, &mut out).await;
-        out_res.map_err(GitError::Io)?;
-        let status = child.wait().await.map_err(GitError::Io)?;
-        if !status.success() {
-            let stderr = child.stderr.take();
-            if let Some(mut e) = stderr {
-                let mut s = String::new();
-                let _ = e.read_to_string(&mut s).await;
-                return Err(GitError::Subprocess {
-                    cmd: "git upload-pack".into(),
-                    status: status.code(),
-                    stderr: s,
-                });
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| std::io::Error::other("git stderr unavailable"))?;
+        // The end of stdin lets the child finish, and only then does stdout end.
+        let copies = async {
+            match tokio::io::copy(&mut body, &mut stdin).await {
+                // `git` ended early. Its exit code tells the reason.
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                copied => {
+                    copied?;
+                }
             }
+            drop(stdin);
+            tokio::io::copy(&mut stdout, &mut out).await
+        };
+        // Beside the copies: a child that waits at a full stderr reads no request and
+        // does not close stdout.
+        let (_, (message, _)) = tokio::try_join!(copies, remote_access::read_end(stderr))?;
+        let status = child.wait().await?;
+        if !status.success() {
             return Err(GitError::Subprocess {
                 cmd: "git upload-pack".into(),
                 status: status.code(),
-                stderr: String::new(),
+                stderr: String::from_utf8_lossy(&message).into_owned(),
             });
         }
         Ok(())
