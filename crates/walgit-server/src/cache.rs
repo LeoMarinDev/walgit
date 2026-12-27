@@ -60,6 +60,31 @@ fn v2_key(repo: &str, version: Option<&Version>, args: &walgit_git::LsRefsArgs) 
     }
 }
 
+/// The largest entry of the ls-refs cache: the prefixes in its key and the lines in its value.
+/// 256 entries thus use at most about 64 MiB. A larger answer costs no request to the object
+/// store, because the refs are in memory.
+const MAX_LS_REFS_ENTRY: usize = 256 * 1024;
+
+/// The memory of the prefixes and the lines of one entry.
+fn ls_refs_entry_bytes(args: &walgit_git::LsRefsArgs, lines: &[LsRefsLine]) -> usize {
+    let prefixes: usize = args
+        .ref_prefixes
+        .iter()
+        .map(|p| size_of::<String>() + p.len())
+        .sum();
+    let lines: usize = lines
+        .iter()
+        .map(|l| {
+            size_of::<LsRefsLine>()
+                + l.name.len()
+                + l.oid.len()
+                + l.peeled.len()
+                + l.symref_target.as_ref().map_or(0, String::len)
+        })
+        .sum();
+    prefixes + lines
+}
+
 /// Cache for rendered v0 ref advertisements.
 /// Keyed by (repo, `manifest_version`, service).
 #[derive(Clone)]
@@ -110,25 +135,32 @@ impl RefAdvertCache {
         version: Option<&Version>,
         args: &walgit_git::LsRefsArgs,
     ) -> Option<Vec<LsRefsLine>> {
-        let key = v2_key(repo, version, args);
-        if let Some(val) = self.v2_ls_refs.get(&key) {
+        let val = if ls_refs_entry_bytes(args, &[]) > MAX_LS_REFS_ENTRY {
+            // The cache has no such entry. The lookup would copy all prefixes.
+            None
+        } else {
+            self.v2_ls_refs.get(&v2_key(repo, version, args))
+        };
+        if val.is_some() {
             metrics::counter!("walgit_cache_ls_refs_hit").increment(1);
-            Some(val)
         } else {
             metrics::counter!("walgit_cache_ls_refs_miss").increment(1);
-            None
         }
+        val
     }
 
-    /// Insert v2 ls-refs lines into the cache.
+    /// Insert v2 ls-refs lines into the cache, if the entry is not too large.
     pub fn insert_v2_ls_refs(
         &self,
         repo: &str,
         version: Option<&Version>,
         args: &walgit_git::LsRefsArgs,
-        lines: Vec<LsRefsLine>,
+        lines: &[LsRefsLine],
     ) {
-        self.v2_ls_refs.insert(v2_key(repo, version, args), lines);
+        if ls_refs_entry_bytes(args, lines) <= MAX_LS_REFS_ENTRY {
+            self.v2_ls_refs
+                .insert(v2_key(repo, version, args), lines.to_vec());
+        }
     }
 }
 
@@ -373,8 +405,8 @@ mod tests {
             symref_target: None,
         }];
 
-        cache.insert_v2_ls_refs("acme/monorepo", Some(&version), &args1, lines1.clone());
-        cache.insert_v2_ls_refs("acme/monorepo", Some(&version), &args2, lines2.clone());
+        cache.insert_v2_ls_refs("acme/monorepo", Some(&version), &args1, &lines1);
+        cache.insert_v2_ls_refs("acme/monorepo", Some(&version), &args2, &lines2);
 
         assert_eq!(
             cache.get_v2_ls_refs("acme/monorepo", Some(&version), &args1),
@@ -384,6 +416,69 @@ mod tests {
             cache.get_v2_ls_refs("acme/monorepo", Some(&version), &args2),
             Some(lines2)
         );
+    }
+
+    /// Stores one entry, and tells if the cache keeps it.
+    fn kept(args: &walgit_git::LsRefsArgs, lines: &[LsRefsLine]) -> bool {
+        let cache = RefAdvertCache::new(16);
+        let version = Version::new("v1");
+        cache.insert_v2_ls_refs("t/r", Some(&version), args, lines);
+        cache.v2_ls_refs.run_pending_tasks();
+        let found = cache.get_v2_ls_refs("t/r", Some(&version), args);
+        // A lookup that finds nothing must not hide a stored entry.
+        let stored = cache.v2_ls_refs.entry_count() == 1;
+        assert_eq!(found.is_some(), stored);
+        if let Some(found) = found {
+            assert_eq!(found, lines);
+        }
+        stored
+    }
+
+    #[test]
+    fn ls_refs_cache_keeps_an_entry_up_to_the_limit() {
+        let fixed = size_of::<String>() + size_of::<LsRefsLine>();
+        // The prefix, the name, the ID, the peeled ID and the symref target.
+        for part in 0..5 {
+            for (size, expected) in [(MAX_LS_REFS_ENTRY, true), (MAX_LS_REFS_ENTRY + 1, false)] {
+                let mut texts = <[String; 5]>::default();
+                texts[part] = "x".repeat(size - fixed);
+                let [prefix, name, oid, peeled, target] = texts;
+                let line = LsRefsLine {
+                    name,
+                    oid,
+                    peeled,
+                    symref_target: Some(target),
+                };
+                let args = make_args(&[prefix.as_str()]);
+                assert_eq!(kept(&args, &[line]), expected, "part {part}, {size} bytes");
+            }
+        }
+
+        // A key that has the complete limit, with an empty answer.
+        let prefix = "x".repeat(MAX_LS_REFS_ENTRY - size_of::<String>());
+        assert!(kept(&make_args(&[prefix.as_str()]), &[]));
+    }
+
+    #[test]
+    fn ls_refs_cache_counts_short_prefixes_and_lines() {
+        let prefixes = MAX_LS_REFS_ENTRY / (size_of::<String>() + 1);
+        let lines = MAX_LS_REFS_ENTRY / size_of::<LsRefsLine>();
+        let line = LsRefsLine {
+            name: String::new(),
+            oid: String::new(),
+            peeled: String::new(),
+            symref_target: None,
+        };
+        for (more, expected) in [(0, true), (1, false)] {
+            let args = make_args(&vec!["r"; prefixes + more]);
+            assert_eq!(kept(&args, &[]), expected, "{more} more prefixes");
+            let answer = vec![line.clone(); lines + more];
+            assert_eq!(
+                kept(&make_args(&[]), &answer),
+                expected,
+                "{more} more lines"
+            );
+        }
     }
 
     #[test]

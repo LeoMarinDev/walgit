@@ -271,12 +271,9 @@ async fn upload_pack_v2(
                 lines
             } else {
                 let lines = handle.local().ls_refs(&args).map_err(git_err)?;
-                st.caches.ref_advert.insert_v2_ls_refs(
-                    &repo_key,
-                    version.as_ref(),
-                    &args,
-                    lines.clone(),
-                );
+                st.caches
+                    .ref_advert
+                    .insert_v2_ls_refs(&repo_key, version.as_ref(), &args, &lines);
                 lines
             };
             let all_refs = cmd.cap("server-option") == Some("ref-view=all")

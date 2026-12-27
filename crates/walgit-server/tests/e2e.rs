@@ -254,6 +254,47 @@ async fn upload_pack_requests_above_the_size_limits_are_refused() -> TestResult 
     Ok(())
 }
 
+/// The limit cuts a line of the arguments, so the reader gives an error and not a list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_the_limit_cuts_in_an_argument_line_is_refused() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+    let url = server.repo_url("t", "r");
+    for (command, size) in [("command=ls-refs\n", 24), ("command=fetch\n", 22)] {
+        for args in [32 * MIB + 3, 32 * MIB + 700, 40 * MIB] {
+            let request = [part(command, "0001", size), part("done\n", "0000", args)].concat();
+            let answer = post_upload_pack(&url, "version=2", request).send().await?;
+            let status = answer.status();
+            let text = answer.text().await?;
+            assert!(
+                status == 200 && text.contains("is larger than 32 MiB; "),
+                "{command}{args}: {status} {text}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_v0_request_is_refused_only_above_the_limit() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+    let url = server.repo_url("t", "r");
+    for (size, refused) in [(10 * MIB, false), (10 * MIB + 1, true)] {
+        let request = vec![b'0'; size];
+        let answer = post_upload_pack(&url, "version=0", request).send().await?;
+        // The content is wrong, so the permitted request can end with an error of git.
+        let bytes = answer.bytes().await.unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(
+            text.contains("is larger than 10 MiB"),
+            refused,
+            "{size}: {text}"
+        );
+    }
+    Ok(())
+}
+
 /// After an early answer, git sends the rest of its request as new requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_comes_after_the_end_of_the_request() -> TestResult {
@@ -294,6 +335,35 @@ async fn a_refused_request_without_an_end_gets_its_answer() -> TestResult {
     let request = post_upload_pack(&server.repo_url("t", "r"), "version=2", body);
     let text = request.send().await?.text().await?;
     assert!(text.contains("ERR walgit: "), "{text}");
+    Ok(())
+}
+
+/// The prefixes of the large request are above the limit for an entry of the ls-refs cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ls_refs_request_without_a_cache_entry_gets_the_same_answer() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+    let url = server.repo_url("t", "r");
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(
+        &src,
+        &["push", &url, "HEAD:refs/heads/main", "HEAD:refs/tags/v1"],
+    )?;
+    let id = git_in(&src, &["rev-parse", "HEAD"])?;
+    let line = format!("{} refs/heads/main\n", id.trim());
+    let expected = format!("{:04x}{line}0000", line.len() + 4);
+
+    let prefix = |p: &str| format!("{:04x}ref-prefix {p}", p.len() + 15);
+    let small = format!("0014command=ls-refs\n0001{}", prefix("refs/heads/"));
+    let mut large = small.clone();
+    for i in 0..12_000 {
+        large.push_str(&prefix(&format!("refs/none/{i}")));
+    }
+    for request in [&small, &small, &large, &large] {
+        let request = format!("{request}0000");
+        let answer = post_upload_pack(&url, "version=2", request).send().await?;
+        assert_eq!(answer.text().await?, expected);
+    }
     Ok(())
 }
 
