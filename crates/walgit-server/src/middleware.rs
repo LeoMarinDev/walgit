@@ -5,14 +5,17 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::http::{HeaderValue, Request};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use dashmap::DashMap;
 use tokio::sync::Semaphore;
 use tracing::Instrument;
 use uuid::Uuid;
+
+use crate::error::ApiError;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
 
@@ -57,14 +60,14 @@ impl Drop for InflightGuard {
     }
 }
 
-/// Response body wrapper that keeps the request counted until the body is finished or
-/// abandoned (dropped on client disconnect too).
-struct CountedBody {
+/// Response body wrapper that holds a value until the body is finished or abandoned
+/// (dropped on client disconnect too): the count of the request, or its place.
+struct CountedBody<T> {
     inner: axum::body::Body,
-    _guard: InflightGuard,
+    _held: T,
 }
 
-impl http_body::Body for CountedBody {
+impl<T: Unpin> http_body::Body for CountedBody<T> {
     type Data = bytes::Bytes;
     type Error = axum::Error;
     fn poll_frame(
@@ -152,7 +155,51 @@ pub async fn request_id(
     resp.map(|body| {
         axum::body::Body::new(CountedBody {
             inner: body,
-            _guard: guard,
+            _held: guard,
+        })
+    })
+}
+
+/// How long a request waits for a free place before the server refuses it.
+const PLACE_WAIT: Duration = Duration::from_secs(5);
+
+/// Paths that need no place: a full server must still answer its probes and its operator.
+const WITHOUT_PLACE: [&str; 3] = ["/healthz", "/readyz", "/metrics"];
+
+/// Places for the requests of one server (`server.max_concurrent_requests`); `None` = no limit.
+#[derive(Clone)]
+pub struct RequestLimit(Option<Arc<Semaphore>>);
+
+impl RequestLimit {
+    pub fn new(max: usize) -> Self {
+        // `Semaphore::new` panics above `MAX_PERMITS`.
+        let places = max.min(Semaphore::MAX_PERMITS);
+        Self((max > 0).then(|| Arc::new(Semaphore::new(places))))
+    }
+}
+
+/// Give each request a place until its response body is dropped. A request that gets no
+/// place in `PLACE_WAIT` is refused with 503 + `Retry-After`. The wait has an end, so two
+/// requests cannot wait for each other forever.
+pub async fn limit_requests(
+    axum::extract::State(limit): axum::extract::State<RequestLimit>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let needs_place = !WITHOUT_PLACE.contains(&req.uri().path());
+    let Some(places) = limit.0.filter(|_| needs_place) else {
+        return next.run(req).await;
+    };
+    let Ok(place) = tokio::time::timeout(PLACE_WAIT, places.acquire_owned()).await else {
+        ::metrics::counter!("walgit_http_refused_total").increment(1);
+        let reason = "the server has too many requests, try again later";
+        return ApiError::ServiceUnavailable(reason.into()).into_response();
+    };
+    let place = place.expect("semaphore never closed");
+    next.run(req).await.map(|body| {
+        axum::body::Body::new(CountedBody {
+            inner: body,
+            _held: place,
         })
     })
 }
@@ -233,5 +280,66 @@ mod tests {
         assert_eq!(inflight.get(), 1, "the body is open");
         drop(response);
         assert_eq!(inflight.get(), 0, "the body is gone");
+    }
+
+    /// Sends one request through `limit_requests`, without a connection.
+    async fn ask(limit: RequestLimit, path: &str) -> Response {
+        let mut app = axum::Router::new()
+            .route("/ok", get(|| async { "ok" }))
+            .route("/healthz", get(|| async { "ok" }))
+            .route("/wait", get(std::future::pending::<&'static str>))
+            .layer(axum::middleware::from_fn_with_state(limit, limit_requests));
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        tower::Service::call(&mut app, request).await.unwrap()
+    }
+
+    fn free_places(limit: &RequestLimit) -> usize {
+        limit.0.as_ref().unwrap().available_permits()
+    }
+
+    #[tokio::test]
+    async fn a_response_keeps_its_place_until_its_body_ends() {
+        let limit = RequestLimit::new(1);
+        let response = ask(limit.clone(), "/ok").await;
+        assert_eq!(free_places(&limit), 0, "the body is open");
+        drop(response);
+        assert_eq!(free_places(&limit), 1, "the body is gone");
+    }
+
+    #[tokio::test]
+    async fn a_request_without_its_client_gives_its_place_back() {
+        let limit = RequestLimit::new(1);
+        let mut request = Box::pin(ask(limit.clone(), "/wait"));
+        assert!(request.as_mut().now_or_never().is_none());
+        assert_eq!(free_places(&limit), 0, "the handler waits");
+        drop(request);
+        assert_eq!(free_places(&limit), 1, "the request is gone");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_gets_the_next_place() {
+        let limit = RequestLimit::new(1);
+        let first = ask(limit.clone(), "/ok").await;
+        let mut second = Box::pin(ask(limit.clone(), "/ok"));
+        assert!(second.as_mut().now_or_never().is_none(), "it waits");
+        // Longer than one tick of the timer, so a wait without a duration ends here.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(second.as_mut().now_or_never().is_none(), "it still waits");
+        drop(first);
+        assert_eq!(second.await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn the_limit_has_an_off_value_and_exempt_paths() {
+        assert!(RequestLimit::new(0).0.is_none());
+        assert_eq!(ask(RequestLimit::new(0), "/ok").await.status(), 200);
+        assert_eq!(
+            free_places(&RequestLimit::new(usize::MAX)),
+            Semaphore::MAX_PERMITS
+        );
+        let full = RequestLimit::new(1);
+        let _first = ask(full.clone(), "/ok").await;
+        let probe = ask(full, "/healthz").now_or_never();
+        assert_eq!(probe.expect("a probe does not wait").status(), 200);
     }
 }

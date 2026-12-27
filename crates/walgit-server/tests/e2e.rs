@@ -2419,6 +2419,54 @@ async fn a_disconnect_before_the_response_leaves_the_http_inflight_count() -> Te
     Ok(())
 }
 
+/// One request has the only place. The next one waits, and then the server refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_server_refuses_a_request_and_answers_the_probes() -> TestResult {
+    use futures::FutureExt;
+    const ORIGIN: &str = "https://app.example.com";
+    let server = Server::start_with_tweak(|cfg| {
+        cfg.server.max_concurrent_requests = 1;
+        cfg.server.max_concurrent_per_repo = 1;
+        cfg.server.cors_origins = vec![ORIGIN.into()];
+    })
+    .await?;
+    let client = reqwest::Client::new();
+    let get = async |path: &str| {
+        client
+            .get(format!("{}{path}", server.base_url))
+            .header("origin", ORIGIN)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+    };
+    // The first request takes the place and then waits for this permit.
+    let permit = server.state.semaphores.acquire("t/r").await;
+    let mut app = walgit_server::router(server.state.clone());
+    let request = axum::http::Request::get("/t/r.git/info/refs?service=git-upload-pack")
+        .body(axum::body::Body::empty())?;
+    let mut first = Box::pin(tower::Service::call(&mut app, request));
+    assert!(first.as_mut().now_or_never().is_none());
+
+    for path in ["/healthz", "/readyz", "/metrics"] {
+        assert_eq!(get(path).await?.status(), 200, "{path}");
+    }
+    let refused = get("/api/v1/me").await?;
+    assert_eq!(refused.status(), 503, "the server is full");
+    let headers = refused.headers();
+    assert_eq!(headers["retry-after"], "15");
+    assert_eq!(headers["access-control-allow-origin"], ORIGIN);
+    assert!(headers.contains_key("x-request-id"));
+    assert!(headers["content-type"].to_str()?.starts_with("text/plain"));
+    assert!(refused.text().await?.contains("too many requests"));
+    let metrics = get("/metrics").await?.text().await?;
+    assert!(metrics.contains("walgit_http_refused_total"));
+
+    drop(first);
+    assert_eq!(get("/api/v1/me").await?.status(), 200, "the place is free");
+    drop(permit);
+    Ok(())
+}
+
 /// `/services/public/*` is the one open lane: the installer is fetched before
 /// a user has any credential. Data-free only; everything else under the prefix is 404; nothing else
 /// on the host opened up; the old installer path is gone (banner).

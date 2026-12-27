@@ -716,6 +716,15 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     the log grows with each failed request. A write in the request: the request waits, and an outage makes each
     pack due.
 
+- **D64 (2026-12-27): `server.max_concurrent_requests` limits all requests of one server.** The key had a default and a
+  comment, and no code read it. A request now takes a place before its handler and keeps it until its response
+  body ends. Without a free place it waits up to 5 s, then gets 503 with `Retry-After` as plain text: Git shows
+  the body of a refused `info/refs` only for `text/plain`. 0 = no limit. `/healthz`, `/readyz` and `/metrics` need
+  no place, so a full server does not look defective. The place comes before the permit of the repository.
+  - **Rejected.** A wait without an end: a content fetch can read from the same server, and the two requests
+    would wait for each other. An immediate refusal: Git does not repeat a request after 503, so a short peak
+    would make commands fail. A limit for connections: one HTTP/2 connection has many requests.
+
 ## 5. Working rules
 
 - **No backwards compatibility (pre-1.0, banner at top):** change the shape and delete the old one in the same

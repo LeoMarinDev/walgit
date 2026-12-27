@@ -98,6 +98,8 @@ pub struct AppState {
     pub semaphores: middleware::RepoSemaphores,
     /// HTTP requests in flight (counted until the response body is done); on the watchdog line.
     pub inflight: Arc<middleware::Inflight>,
+    /// Places for the requests of this server (`server.max_concurrent_requests`).
+    pub request_limit: middleware::RequestLimit,
     pub caches: cache::ServerCaches,
     pub metrics_handle: Arc<PrometheusHandle>,
     /// Read-through LFS upstream client (`upstream.lfs`).
@@ -168,6 +170,7 @@ impl AppState {
             auth: auth::Authenticator::new(&cfg),
             semaphores: middleware::RepoSemaphores::new(cfg.server.max_concurrent_per_repo),
             inflight: Arc::new(middleware::Inflight::default()),
+            request_limit: middleware::RequestLimit::new(cfg.server.max_concurrent_requests),
             caches: cache::ServerCaches::new(&cfg),
             metrics_handle,
             lfs_upstream: lfs_upstream::Upstream::new(),
@@ -260,6 +263,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             web::login::refresh_session,
+        ))
+        // `server.max_concurrent_requests`. Inside CORS, so that a browser on another site
+        // can read the refusal; outside the handlers, so that a place comes before a repo permit.
+        .layer(axum::middleware::from_fn_with_state(
+            state.request_limit.clone(),
+            middleware::limit_requests,
         ))
         // CORS for `server.cors_origins` on `/api*` and `/{o}/{r}/api[-browser]/*`
         // (D27: what the SDK emits; nothing is stripped or rewritten).

@@ -43,6 +43,9 @@ pub struct Config {
 pub struct ServerConfig {
     pub listen: SocketAddr,
     pub http2: bool,
+    /// Requests that run at the same time on this server; 0 = no limit. A request above the
+    /// limit waits up to 5 s, then gets 503 + Retry-After. `/healthz`, `/readyz` and
+    /// `/metrics` do not count.
     pub max_concurrent_requests: usize,
     /// Per-repo cap on concurrent upload-pack/receive-pack processes.
     pub max_concurrent_per_repo: usize,

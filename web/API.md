@@ -83,7 +83,9 @@ decode each segment.
   verbatim in the UI's error box). `404` for unknown owner/repo/ref/path/
   sha (walgit maps git's "Not a valid object name", "not a tree object",
   "unknown revision", "bad revision", "does not exist" to 404); `5xx` for
-  server faults. No JSON error envelope.
+  server faults. A full server (`server.max_concurrent_requests`) answers
+  `503` with `Retry-After: 15` after a wait of up to 5 s. No JSON error
+  envelope.
 - **Null safety**: every array field MUST be `[]` when empty, never `null`
   (the UI calls `.length`/`.map` directly).
 - **Timestamps**: RFC 3339 strings (`%aI`/`%cI`), e.g.
