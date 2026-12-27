@@ -1968,44 +1968,27 @@ impl LocalRepo {
                 .and_then(|i| snap.refs.get(i))
                 .map(|r| r.oid.clone())
         };
-        // Prefix selection is O(log n + k) over the name-sorted list: each
-        // prefix is one range (binary search for its start, scan while it
-        // matches); ranges are merged so overlapping prefixes emit once.
+        // Each prefix is one range of the name-sorted list, and two binary
+        // searches find it. A prefix that starts with an earlier one adds no
+        // ref. The other ranges are thus separate and in the sequence of the
+        // sorted prefixes, so each search needs only the rest of the list.
         let selected: Vec<&Ref> = if args.ref_prefixes.is_empty() {
             snap.refs.iter().collect()
         } else {
-            let mut ranges: Vec<(usize, usize)> = args
-                .ref_prefixes
-                .iter()
-                .map(|p| {
-                    let start = snap.refs.partition_point(|r| r.name.as_str() < p.as_str());
-                    let mut end = start;
-                    while snap
-                        .refs
-                        .get(end)
-                        .is_some_and(|r| r.name.starts_with(p.as_str()))
-                    {
-                        end += 1;
-                    }
-                    (start, end)
-                })
-                .collect();
-            ranges.sort_unstable();
+            let mut prefixes: Vec<&str> = args.ref_prefixes.iter().map(String::as_str).collect();
+            prefixes.sort_unstable();
             let mut out = Vec::new();
-            let mut cursor = 0usize;
-            for (a, b) in ranges {
-                let a = a.max(cursor);
-                if a < b {
-                    out.extend(
-                        snap.refs
-                            .get(a..b)
-                            .ok_or_else(|| {
-                                GitError::InvalidInput("ref prefix range out of bounds".into())
-                            })?
-                            .iter(),
-                    );
-                    cursor = b;
+            let mut rest = snap.refs.as_slice();
+            let mut last: Option<&str> = None;
+            for p in prefixes {
+                if last.is_some_and(|l| p.starts_with(l)) {
+                    continue;
                 }
+                last = Some(p);
+                let (_, tail) = rest.split_at(rest.partition_point(|r| r.name.as_str() < p));
+                let (range, tail) = tail.split_at(tail.partition_point(|r| r.name.starts_with(p)));
+                out.extend(range);
+                rest = tail;
             }
             out
         };

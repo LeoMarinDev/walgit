@@ -404,3 +404,90 @@ async fn ls_refs_prefixes_over_many_refs_are_ranges_and_the_cache_tracks_writes(
     );
     assert_eq!(s4.refs.len(), s3.refs.len());
 }
+
+/// A repository with these refs. The refs need no objects.
+fn repo_with_refs(names: impl Iterator<Item = String>) -> (tempfile::TempDir, LocalRepo) {
+    let root = tempfile::TempDir::new().unwrap();
+    let id = RepoId::new("acme", "prefixes").unwrap();
+    let repo = LocalRepo::init(root.path(), &id, ObjectFormat::Sha1).unwrap();
+    let refs = names
+        .map(|name| Ref {
+            name,
+            oid: "1".repeat(40),
+            peeled: String::new(),
+        })
+        .collect();
+    repo.load_ref_snapshot(&RefSnapshot {
+        seq: 0,
+        object_format: "sha1".into(),
+        refs,
+        head_target: "refs/heads/main".into(),
+        created_at: None,
+    })
+    .unwrap();
+    (root, repo)
+}
+
+#[test]
+fn ls_refs_gives_the_same_answer_for_each_order_of_the_prefixes() {
+    // Sorted by bytes.
+    let names = [
+        "refs/heads-old/x",
+        "refs/heads/a-b",
+        "refs/heads/ab",
+        "refs/heads/b/c",
+        "refs/heads/main",
+        "refs/heads/main-2",
+        "refs/heads0",
+        "refs/notes/x",
+        "refs/pull/1",
+    ];
+    let (_root, repo) = repo_with_refs(names.iter().copied().map(String::from));
+    let cases: [&[&str]; 11] = [
+        &["refs/heads/"],
+        &["refs/pull/", "refs/heads/"],
+        &["refs/notes/", "HEAD", "refs/heads/a", "refs/pull/"],
+        &["refs/heads/", "refs/heads/", "refs/heads/"],
+        &["refs/heads/a", "refs/heads/", "refs/heads/main", "refs/n"],
+        &["refs/heads/main"],
+        &["refs/heads/main-2", "refs/heads/main", "refs/heads/ab"],
+        &["refs/heads"],
+        &["refs/pull/", "", "refs/heads/"],
+        &["H", "refs/heads/zzz"],
+        &["refs/none/", "a", "z"],
+    ];
+    for prefixes in cases {
+        let lines = repo
+            .ls_refs(&LsRefsArgs {
+                ref_prefixes: prefixes.iter().copied().map(String::from).collect(),
+                ..Default::default()
+            })
+            .unwrap();
+        let found: Vec<_> = lines.iter().map(|l| l.name.as_str()).collect();
+        // Each name that starts with a prefix, one time, and HEAD at the end.
+        let expected: Vec<_> = names
+            .iter()
+            .copied()
+            .chain(["HEAD"])
+            .filter(|name| prefixes.iter().any(|p| name.starts_with(p)))
+            .collect();
+        assert_eq!(found, expected, "{prefixes:?}");
+    }
+}
+
+#[test]
+fn many_equal_prefixes_do_not_scan_the_refs_again() {
+    let names = (0..20_000).map(|i| format!("refs/heads/f-{i:05}"));
+    let (_root, repo) = repo_with_refs(names);
+    // The parse of the refs is not a part of the measurement.
+    repo.refs_arc().unwrap();
+    let args = LsRefsArgs {
+        ref_prefixes: vec!["refs/heads/".into(); 50_000],
+        ..Default::default()
+    };
+    let start = std::time::Instant::now();
+    let lines = repo.ls_refs(&args).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(lines.len(), 20_000);
+    assert!(elapsed.as_secs() < 2, "{elapsed:?} for 50000 prefixes");
+}
