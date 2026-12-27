@@ -2,7 +2,10 @@ mod harness;
 
 use anyhow::Result;
 use harness::{Server, TestRepo, git_in};
+use prost::Message;
 use std::collections::HashMap;
+use walgit_proto::{keys, v1::FsckReport};
+use walgit_store::{ObjectStoreExt, PutMode};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn page_routes_serve_index_without_cache() -> Result<()> {
@@ -113,6 +116,57 @@ async fn overview_reports_push_and_unknown_repo_is_text_404() -> Result<()> {
             .to_str()?
             .starts_with("text/plain")
     );
+    Ok(())
+}
+
+/// Each row is one stored audit: missing objects, problems, repair, and the suggested operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_overview_suggests_repair_only_for_a_missing_object() -> Result<()> {
+    let server = Server::start_with_tweak(|c| {
+        c.upstream.git = Some("http://127.0.0.1:1/o/up".into());
+    })
+    .await?;
+    server.put_repo("o", "r").await?;
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = server.state.registry.open(&id).await?;
+    for (missing_total, problems, repaired_seq, op) in [
+        (0, 0, 0, None),
+        (0, 0, 7, None),
+        (0, 1, 0, Some("fsck")),
+        (0, 1, 7, None),
+        (1, 0, 0, Some("repair")),
+        (1, 0, 7, None),
+        (1, 2, 0, Some("repair")),
+        (1, 2, 7, None),
+    ] {
+        let report = FsckReport {
+            missing_total,
+            problems,
+            repaired_seq,
+            ..Default::default()
+        };
+        let body = report.encode_to_vec();
+        let store = handle.store();
+        store
+            .put_bytes(keys::FSCK, body, PutMode::Overwrite)
+            .await?;
+
+        let answer = server.get_text("/o/r/api/overview", &[]).await?;
+        let page: serde_json::Value = serde_json::from_str(&answer)?;
+        let health = &page["health"];
+        let case = format!("{missing_total} {problems} {repaired_seq}: {health}");
+        let mut found = health["suggestions"].as_array().unwrap().clone();
+        found.retain(|s| s["op"] == "fsck" || s["op"] == "repair");
+        let ops: Vec<_> = found.iter().map(|s| s["op"].as_str().unwrap()).collect();
+        assert_eq!(ops, op.as_slice(), "{case}");
+        assert_eq!(health["status"] == "error", op.is_some(), "{case}");
+        for suggestion in &found {
+            assert!(suggestion["params"].is_null(), "{case}");
+            // The maintenance starts a repair, but never a full audit.
+            let auto = suggestion["auto"].is_string();
+            assert_eq!(auto, op == Some("repair"), "{case}");
+        }
+    }
     Ok(())
 }
 

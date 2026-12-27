@@ -45,6 +45,11 @@ only sign of a problem.
 If a signal stops `git fsck`, or if its lines do not explain its exit code, the report has at least one problem. Thus the
 overview does not show `clean`, and the task log names the cause.
 
+If the last audit found a problem but no missing object, the overview suggests a full audit (`fsck` without
+`connectivity=1`) and not `repair`, because `repair` fetches only missing objects. The full audit repairs nothing, but
+its log shows the lines of Git. An audit with `connectivity=1` does not read the content of the files, so it can store a
+clean report for a damaged blob.
+
 With an absent-blob record (D50) the audit reads a private repository and not the serving copy (`audit_view.rs`). It is
 `cache.dir/.audit/audit-<random>`, with links to the live packs and with the refs of the same manifest. The serving copy
 can have more packs, for example the pack of a push that lost its publish. Such a pack is not in the manifest, so it

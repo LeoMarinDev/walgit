@@ -1338,6 +1338,37 @@ async fn a_refused_name_that_is_not_utf8_is_a_problem() {
     assert!(log.iter().any(named), "{log:#?}");
 }
 
+/// Only an audit that reads the content of the files finds this name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_suggested_audit_shows_a_problem_without_a_missing_object() {
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "suggested", &[]).await;
+    let refused = b"[submodule \"../x\"]\n\tpath = x\n";
+    let [file, tip, tree] = commit_modules(&src, &src.c3, refused);
+    let packs = tempfile::tempdir().unwrap();
+    let (_, pack) = pack_files(&src, packs.path(), &[&file, &tip, &tree]);
+    let idx = pack.with_extension("idx");
+    let added = handle.add_pack(&pack, &idx, 0, None);
+    step("add pack", added).await.unwrap();
+    point(&handle, MAIN, &tip).await;
+    let (value, log) = op(&server.state, "suggested", "fsck", &[]).await;
+    assert!(value.is_err(), "{value:?} {log:#?}");
+
+    let page = server.get_text("/o/suggested/api/overview", &[]);
+    let page = step("read overview", page).await.unwrap();
+    let page: Value = serde_json::from_str(&page).unwrap();
+    let mut found = page["health"]["suggestions"].as_array().unwrap().clone();
+    found.retain(|s| s["op"] == "fsck" || s["op"] == "repair");
+    assert_eq!(found.len(), 1, "{found:?}");
+    let name = found[0]["op"].as_str().unwrap();
+    let params = found[0]["params"].as_str();
+    let flags: Vec<_> = params.iter().filter_map(|p| p.strip_suffix("=1")).collect();
+    let (_, log) = op(&server.state, "suggested", name, &flags).await;
+    let named = |l: &String| l.contains("gitmodulesName") && l.contains("../x");
+    assert!(log.iter().any(named), "{name} {flags:?}: {log:#?}");
+}
+
 /// The names give more text than a pipe holds, and Git reports an absent object last. A
 /// closed pipe would stop Git before that line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

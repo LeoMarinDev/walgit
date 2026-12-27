@@ -790,13 +790,27 @@ async fn overview(
             "last fsck found {} missing object(s), {} other problem(s)",
             r.missing_total, r.problems
         ));
-        suggestions.push(Suggestion {
-            op: "repair",
-            params: None,
-            reason: "fetch the missing objects from upstream.git and publish them".into(),
-            auto: ecfg.upstream.git.as_ref().map(|_| {
-                "the repair unit, right after checkpoints in the maintainer's priority".to_string()
-            }),
+        // `repair` fetches missing objects only. The audit must be a full one: with
+        // `connectivity=1` it does not read the blobs and can store a clean report.
+        suggestions.push(if r.missing_total > 0 {
+            Suggestion {
+                op: "repair",
+                params: None,
+                reason: "fetch the missing objects from upstream.git and publish them".into(),
+                auto: ecfg.upstream.git.as_ref().map(|_| {
+                    "the repair unit, right after checkpoints in the maintainer's priority"
+                        .to_string()
+                }),
+            }
+        } else {
+            Suggestion {
+                op: "fsck",
+                params: None,
+                reason: "no object is missing, so repair cannot help; a full audit shows each \
+                         problem in its log"
+                    .into(),
+                auto: None,
+            }
         });
     }
     let status = if issues.iter().any(|i| i.starts_with("last fsck found")) {
