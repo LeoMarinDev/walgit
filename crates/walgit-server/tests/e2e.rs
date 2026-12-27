@@ -121,6 +121,57 @@ async fn clone_protocol_v0() -> TestResult {
     Ok(())
 }
 
+/// A client that still sends its request does not always read, so an early answer can block it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_v0_answer_starts_after_the_complete_request() -> TestResult {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+    let url = server.repo_url("t", "r");
+    let src = TestRepo::synthetic(2, 2)?;
+    git_in(&src, &["push", &url, "HEAD:refs/heads/main"])?;
+    let tip = git_in(&src, &["rev-parse", "HEAD"])?;
+
+    let want = format!("want {} ofs-delta\n", tip.trim());
+    let (request, parts) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<String>>();
+    let parts = tokio_stream::wrappers::UnboundedReceiverStream::new(parts);
+    request.send(Ok(format!("{:04x}{want}0000", want.len() + 4)))?;
+    let mut answer = tokio::spawn(
+        reqwest::Client::new()
+            .post(format!("{url}/git-upload-pack"))
+            .header("Content-Type", "application/x-git-upload-pack-request")
+            .body(reqwest::Body::wrap_stream(parts))
+            .send(),
+    );
+    let early = timeout(Duration::from_secs(1), &mut answer).await;
+    assert!(early.is_err(), "an answer before the end of the request");
+
+    request.send(Ok("0009done\n".into()))?;
+    drop(request);
+    let answer = timeout(Duration::from_secs(30), answer).await???;
+    let bytes = timeout(Duration::from_secs(30), answer.bytes()).await??;
+    assert!(bytes.starts_with(b"0008NAK\nPACK"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_v0_request_above_the_limit_is_refused() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+    let request = reqwest::Client::new()
+        .post(format!("{}/git-upload-pack", server.repo_url("t", "r")))
+        .header("Content-Type", "application/x-git-upload-pack-request")
+        .body(vec![b'0'; 10 * 1024 * 1024 + 1])
+        .send();
+    let limit = std::time::Duration::from_mins(1);
+    let answer = tokio::time::timeout(limit, request).await??;
+    let text = answer.text().await?;
+    assert!(text.contains("ERR walgit: this fetch request is larger than 10 MiB"));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn second_push_and_fetch() -> TestResult {
     let server = Server::start().await?;

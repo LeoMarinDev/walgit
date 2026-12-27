@@ -796,6 +796,58 @@ async fn a_fetch_that_git_refuses_early_keeps_its_error_text() {
     );
 }
 
+fn pkt(line: &str) -> String {
+    format!("{:04x}{line}", line.len() + 4)
+}
+
+async fn fetch_v0(repo: &LocalRepo, body: &str) -> (Result<(), GitError>, Vec<u8>) {
+    let mut out = Vec::new();
+    let fetch = repo.upload_pack_raw(Protocol::V0, body.as_bytes(), &mut out);
+    // A fetch that waits without an end fails here.
+    let result = timeout(Duration::from_secs(30), fetch).await.unwrap();
+    (result, out)
+}
+
+/// Git answers each known `have` line before it reads the next one. The request and the
+/// answer are both larger than a pipe.
+#[tokio::test]
+async fn many_known_haves_do_not_block_a_v0_fetch() {
+    const HAVES: usize = 4000;
+    let (_root, repo, a, b) = setup().await;
+    let body = [
+        pkt(&format!("want {b} multi_ack_detailed ofs-delta\n")),
+        "0000".into(),
+        pkt(&format!("have {a}\n")).repeat(HAVES),
+        pkt("done\n"),
+    ]
+    .concat();
+    let (result, out) = fetch_v0(&repo, &body).await;
+    assert!(result.is_ok(), "{result:?}");
+    let answer = [
+        pkt(&format!("ACK {a} common\n")).repeat(HAVES),
+        pkt(&format!("ACK {a}\n")),
+        "PACK".into(),
+    ]
+    .concat();
+    assert!(out.starts_with(answer.as_bytes()));
+}
+
+#[tokio::test]
+async fn a_v0_request_without_its_end_does_not_block() {
+    let (_root, repo, _a, b) = setup().await;
+    let (result, _) = fetch_v0(&repo, &pkt(&format!("want {b} ofs-delta\n"))).await;
+    assert!(
+        matches!(
+            &result,
+            Err(GitError::Subprocess {
+                status: Some(128),
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
 /// Engine comparison on a real repository (`WALGIT_BENCH_REPO=<path to .git
 /// or worktree>`; e.g. `walgit synth --size l`). Prints wall times for a
 /// diff-sized fetch (want HEAD, have HEAD~50) and a full clone, both engines.

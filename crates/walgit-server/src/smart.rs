@@ -654,6 +654,9 @@ async fn narrated_fetch(
     )
 }
 
+/// The largest v0 request after the gzip decoder, the same as the default of `git http-backend`.
+const MAX_V0_REQUEST: u64 = 10 * 1024 * 1024;
+
 async fn upload_pack_v0(
     st: &AppState,
     route: &RepoRoute,
@@ -661,6 +664,8 @@ async fn upload_pack_v0(
     handle: &Arc<walgit_wal::RepoHandle>,
     reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
 ) -> Result<Response, ApiError> {
+    use tokio::io::AsyncReadExt;
+
     if let Some(r) = not_served_here(st, &route.id, "git-upload-pack").await {
         return Ok(r);
     }
@@ -681,6 +686,20 @@ async fn upload_pack_v0(
             "walgit: this repository's base pack is read from the bucket on this instance; fetch with protocol v2 (git -c protocol.version=2 …, the default since git 2.26)",
         ));
     }
+    // The answer starts after the end of the request: a client that still sends does not
+    // always read, so an early answer can block it.
+    let mut request = Vec::new();
+    reader
+        .take(MAX_V0_REQUEST + 1)
+        .read_to_end(&mut request)
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("body read: {e}")))?;
+    if request.len() as u64 > MAX_V0_REQUEST {
+        return Ok(git_err_response(
+            "git-upload-pack",
+            "walgit: this fetch request is larger than 10 MiB; fetch fewer refs at a time",
+        ));
+    }
     let (writer, body) = write_body_pipe(256 * 1024);
     // Move the Arc<RepoHandle> into the spawned task so the ReadGuard from
     // sync() lives for the entire streaming response.
@@ -696,7 +715,7 @@ async fn upload_pack_v0(
         let local = guard.local().clone();
         // guard held until task ends (after streaming completes).
         if let Err(e) = local
-            .upload_pack_raw(walgit_git::pkt::Protocol::V0, reader, writer)
+            .upload_pack_raw(walgit_git::pkt::Protocol::V0, request.as_slice(), writer)
             .await
         {
             tracing::warn!(error = ?e, "upload_pack v0 failed");

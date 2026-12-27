@@ -2794,21 +2794,21 @@ impl LocalRepo {
             .stderr
             .take()
             .ok_or_else(|| std::io::Error::other("git stderr unavailable"))?;
-        // The end of stdin lets the child finish, and only then does stdout end.
-        let copies = async {
-            match tokio::io::copy(&mut body, &mut stdin).await {
-                // `git` ended early. Its exit code tells the reason.
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-                copied => {
-                    copied?;
-                }
-            }
+        let copy_in = async {
+            let copied = tokio::io::copy(&mut body, &mut stdin).await;
+            // Without this end, a child that waits for the rest of a request does not end.
             drop(stdin);
-            tokio::io::copy(&mut stdout, &mut out).await
+            match copied {
+                // `git` ended early. Its exit code tells the reason.
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
+                copied => copied,
+            }
         };
-        // Beside the copies: a child that waits at a full stderr reads no request and
-        // does not close stdout.
-        let (_, (message, _)) = tokio::try_join!(copies, remote_access::read_end(stderr))?;
+        let copy_out = tokio::io::copy(&mut stdout, &mut out);
+        // All three at the same time: in protocol v0, `git` answers while it reads the
+        // request. A child that waits at a full stdout or stderr reads no request.
+        let (_, _, (message, _)) =
+            tokio::try_join!(copy_in, copy_out, remote_access::read_end(stderr))?;
         let status = child.wait().await?;
         if !status.success() {
             return Err(GitError::Subprocess {
