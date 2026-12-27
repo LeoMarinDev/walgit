@@ -893,3 +893,61 @@ fn walk_filter_keeps_objects_and_refuses_unnamed_ids() {
     let expected = format!("group walk reports unavailable object {other}");
     assert!(error.contains(&expected), "{error}");
 }
+
+const KEEP: usize = 64 * 1024;
+
+/// The error text that `run` keeps from a failed child that wrote `text`.
+fn failed(text: &[u8]) -> String {
+    let work = tempfile::tempdir().unwrap();
+    let input = work.path().join("input");
+    std::fs::write(&input, text).unwrap();
+    let mut child = Command::new("sh");
+    child.args(["-c", "cat >&2; exit 3"]);
+    match run(&mut child, &input, &work.path().join("output"), work.path()) {
+        Err(GitError::Subprocess {
+            cmd,
+            status,
+            stderr,
+        }) => {
+            assert!(cmd.starts_with("sh -c"), "{cmd}");
+            assert_eq!(status, Some(3));
+            stderr
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_long_error_text_keeps_its_end() {
+    let text = "warning: x\n".repeat(KEEP) + "fatal: the cause\n";
+    let kept = failed(text.as_bytes());
+    assert_eq!(kept.len(), KEEP);
+    assert!(text.ends_with(&kept));
+}
+
+#[test]
+fn a_wrong_byte_does_not_hide_the_error() {
+    let kept = failed(b"fatal: caf\xe9: bad object\n");
+    assert_eq!(kept, "fatal: caf\u{fffd}: bad object\n");
+}
+
+/// The first and the last `KEEP` bytes both have a limit inside a character.
+#[test]
+fn a_limit_inside_a_character_does_not_hide_the_error() {
+    let text = format!("x{}fatal: x\n", "é".repeat(KEEP));
+    let expected = format!("\u{fffd}{}fatal: x\n", "é".repeat((KEEP - 10) / 2));
+    let kept = failed(text.as_bytes());
+    assert!(kept == expected, "{} bytes", kept.len());
+}
+
+#[test]
+fn an_empty_error_text_keeps_the_command_and_the_status() {
+    assert_eq!(failed(b""), "");
+}
+
+#[test]
+fn an_error_text_with_exactly_the_limit_is_complete() {
+    let text = format!("a{}", "b".repeat(KEEP - 1));
+    let kept = failed(text.as_bytes());
+    assert!(kept == text, "{} bytes", kept.len());
+}

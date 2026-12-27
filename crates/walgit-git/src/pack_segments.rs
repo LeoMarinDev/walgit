@@ -4,7 +4,7 @@
 //! hints for delta search (its line protocol truncates hints at newlines); actual
 //! tree names and object bytes are never modified. No inventory is a certificate.
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -17,6 +17,9 @@ use crate::maintenance_input::MaintenanceInput;
 use crate::pack_groups::resolve_groups;
 use crate::stop::task_failed;
 use crate::{AbsentSet, GitError, RefSnapshotData, ge, git_command_in};
+
+/// The limit for the error text of a child in an error.
+const STDERR_KEEP: u64 = 64 * 1024;
 
 /// Explicit worker resource headroom. Delta memory bounds the search window,
 /// not Git's total RSS (Git also maintains object metadata and delta buffers).
@@ -708,17 +711,25 @@ fn run(command: &mut Command, input: &Path, output: &Path, work: &Path) -> Resul
         .stderr(File::create(&error)?)
         .status()?;
     if !status.success() {
-        let mut stderr = String::new();
-        File::open(error)?
-            .take(64 * 1024)
-            .read_to_string(&mut stderr)?;
         return Err(GitError::Subprocess {
             cmd: describe(command),
             status: status.code(),
-            stderr,
+            stderr: error_tail(&error)?,
         });
     }
     Ok(())
+}
+
+/// The end of the error text of a child, because Git writes the cause last. A path in the text
+/// can have any bytes, so a byte that is not UTF-8 must not hide the error.
+fn error_tail(path: &Path) -> Result<String, GitError> {
+    let mut file = File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(STDERR_KEEP);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    // A process that the child started can still write to the file.
+    file.take(STDERR_KEEP).read_to_end(&mut tail)?;
+    Ok(String::from_utf8_lossy(&tail).into_owned())
 }
 
 fn split_types(typed: &Path, history: &Path, blobs: &Path) -> Result<(), GitError> {
