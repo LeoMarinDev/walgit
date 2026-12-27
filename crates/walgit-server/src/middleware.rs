@@ -1,16 +1,18 @@
-//! HTTP middleware: request id + tracing span. Request timeout, body limit and
-//! tracing layers are applied in [`crate::router`] via `tower-http`. Per-repo
-//! concurrency limiting lives in the handlers (they hold a repo-keyed semaphore
+//! HTTP middleware: request id + tracing span, the place of a request
+//! (`server.max_concurrent_requests`) and its limit for silence (`server.request_timeout`).
+//! Per-repo concurrency limiting lives in the handlers (they hold a repo-keyed semaphore
 //! for the duration of the git operation).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::task::{Poll, Waker};
+use std::time::{Duration, Instant};
 
-use axum::http::{HeaderValue, Request};
+use axum::http::{HeaderValue, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tracing::Instrument;
 use uuid::Uuid;
@@ -204,6 +206,163 @@ pub async fn limit_requests(
     })
 }
 
+/// The answer when the limit ends a request before its response. A push can still commit
+/// after it (the publisher task has it), so the text never says that a change failed.
+const SILENCE_ANSWER: &str = "no progress for the time limit of the server; the result of a \
+     change is unknown, inspect the present state before you try again";
+
+/// When a request last moved a frame of its request body or of its response body.
+struct Progress(Mutex<Instant>);
+
+impl Progress {
+    fn touch(&self) {
+        *self.0.lock() = Instant::now();
+    }
+
+    /// Returns after `limit` without a frame.
+    async fn silence(&self, limit: Duration) {
+        loop {
+            let idle = self.0.lock().elapsed();
+            let Some(rest) = limit.checked_sub(idle).filter(|rest| !rest.is_zero()) else {
+                return;
+            };
+            tokio::time::sleep(rest).await;
+        }
+    }
+}
+
+/// The content of a [`WatchedBody`]. No body = the limit ended the request.
+#[derive(Default)]
+struct Slot {
+    body: Option<axum::body::Body>,
+    reader: Option<Waker>,
+}
+
+/// A body that reports its frames to [`Progress`] and that [`cut`] can take away.
+struct WatchedBody {
+    slot: Arc<Mutex<Slot>>,
+    progress: Arc<Progress>,
+}
+
+impl WatchedBody {
+    /// The body for its reader, and the reference for [`cut`]. The reference is weak, so the
+    /// end of the reader still drops the content immediately.
+    fn wrap(
+        body: axum::body::Body,
+        progress: &Arc<Progress>,
+    ) -> (axum::body::Body, Weak<Mutex<Slot>>) {
+        let slot = Arc::new(Mutex::new(Slot {
+            body: Some(body),
+            reader: None,
+        }));
+        let reference = Arc::downgrade(&slot);
+        let progress = progress.clone();
+        (axum::body::Body::new(Self { slot, progress }), reference)
+    }
+}
+
+/// Drop the content of a body and wake its reader, which then gets an error. This needs no
+/// poll of the body: hyper does not poll the response of a client that does not read.
+fn cut(slot: &Weak<Mutex<Slot>>) {
+    let Some(slot) = slot.upgrade() else {
+        return;
+    };
+    // The lock ends with this statement, before the drop of the content.
+    let Slot { body, reader } = std::mem::take(&mut *slot.lock());
+    drop(body);
+    if let Some(reader) = reader {
+        reader.wake();
+    }
+}
+
+impl http_body::Body for WatchedBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let mut slot = self.slot.lock();
+        let Some(body) = slot.body.as_mut() else {
+            let error = axum::Error::new("no progress for server.request_timeout");
+            return Poll::Ready(Some(Err(error)));
+        };
+        let frame = std::pin::Pin::new(body).poll_frame(cx);
+        match &frame {
+            Poll::Ready(Some(Ok(_))) => self.progress.touch(),
+            Poll::Ready(_) => {}
+            Poll::Pending => slot.reader = Some(cx.waker().clone()),
+        }
+        frame
+    }
+    fn is_end_stream(&self) -> bool {
+        let slot = self.slot.lock();
+        slot.body
+            .as_ref()
+            .is_some_and(http_body::Body::is_end_stream)
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        let slot = self.slot.lock();
+        slot.body
+            .as_ref()
+            .map_or_else(http_body::SizeHint::default, http_body::Body::size_hint)
+    }
+}
+
+/// End a request that moves no frame for `limit` (`server.request_timeout`; 0 = no limit).
+/// The two bodies have one clock: the response of a push is silent during its upload, and
+/// the upload of a fetch is complete during its response. A long clone thus never ends here.
+pub async fn limit_silence(
+    axum::extract::State(limit): axum::extract::State<Duration>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if limit.is_zero() {
+        return next.run(req).await;
+    }
+    let request_id = req.headers().get(REQUEST_ID_HEADER).cloned();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    // Its own fields and not the span: a clone in the watch would delay the line of the span.
+    let report = move |phase: &'static str| {
+        ::metrics::counter!("walgit_http_timeout_total", "phase" => phase).increment(1);
+        tracing::warn!(?request_id, %method, %path, phase, "request without progress ended");
+    };
+
+    let progress = Arc::new(Progress(Mutex::new(Instant::now())));
+    let (parts, body) = req.into_parts();
+    let (body, upload) = WatchedBody::wrap(body, &progress);
+    let req = Request::from_parts(parts, body);
+    let response = tokio::select! {
+        biased;
+        response = next.run(req) => response,
+        () = progress.silence(limit) => {
+            // The handler is gone. A task that it started can still have the request body.
+            cut(&upload);
+            report("before_response");
+            return (StatusCode::GATEWAY_TIMEOUT, SILENCE_ANSWER).into_response();
+        }
+    };
+
+    let (parts, body) = response.into_parts();
+    let (body, download) = WatchedBody::wrap(body, &progress);
+    // The drop of the set stops the watch.
+    let mut watch = tokio::task::JoinSet::new();
+    watch.spawn(async move {
+        progress.silence(limit).await;
+        // The response first: a push answers the error of its upload with a refusal, and the
+        // client must not get one for a push that can still commit.
+        cut(&download);
+        cut(&upload);
+        report("response");
+    });
+    let body = axum::body::Body::new(CountedBody {
+        inner: body,
+        _held: watch,
+    });
+    Response::from_parts(parts, body)
+}
+
 /// Per-repo concurrency limiter: `max_concurrent_per_repo` slots per repo id.
 #[derive(Clone)]
 pub struct RepoSemaphores {
@@ -235,7 +394,7 @@ impl RepoSemaphores {
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::routing::get;
+    use axum::routing::{MethodRouter, get, post};
     use futures::FutureExt;
 
     async fn fails() -> &'static str {
@@ -341,5 +500,114 @@ mod tests {
         let _first = ask(full.clone(), "/ok").await;
         let probe = ask(full, "/healthz").now_or_never();
         assert_eq!(probe.expect("a probe does not wait").status(), 200);
+    }
+
+    const LIMIT: Duration = Duration::from_secs(2);
+    const SHORT: Duration = Duration::from_millis(200);
+
+    /// Ten frames in two times `LIMIT`.
+    fn slow_body() -> Body {
+        Body::from_stream(futures::stream::unfold(0, |n| async move {
+            if n == 10 {
+                return None;
+            }
+            tokio::time::sleep(LIMIT / 5).await;
+            Some((Ok::<_, std::io::Error>("x"), n + 1))
+        }))
+    }
+
+    fn silent_body() -> Body {
+        Body::from_stream(futures::stream::pending::<
+            Result<&'static str, std::io::Error>,
+        >())
+    }
+
+    /// Sends one request through `limit_silence`, without a connection.
+    async fn watched(handler: MethodRouter, limit: Duration, body: Body) -> Response {
+        let mut app = axum::Router::new()
+            .route("/", handler)
+            .layer(axum::middleware::from_fn_with_state(limit, limit_silence));
+        let request = Request::post("/").body(body).unwrap();
+        tower::Service::call(&mut app, request).await.unwrap()
+    }
+
+    async fn read(response: Response) -> Result<bytes::Bytes, axum::Error> {
+        axum::body::to_bytes(response.into_body(), usize::MAX).await
+    }
+
+    #[tokio::test]
+    async fn a_long_response_with_progress_continues() {
+        let started = Instant::now();
+        let handler = post(|| async { slow_body() });
+        let response = watched(handler, LIMIT, Body::empty()).await;
+        assert_eq!(read(response).await.unwrap(), "xxxxxxxxxx");
+        assert!(started.elapsed() > LIMIT);
+    }
+
+    /// As a push with side-band: the head is early, and the report comes after the upload.
+    #[tokio::test]
+    async fn an_upload_is_progress_for_a_silent_response() {
+        let handler = post(|body: Body| async {
+            Body::from_stream(futures::stream::once(axum::body::to_bytes(
+                body,
+                usize::MAX,
+            )))
+        });
+        let response = watched(handler, LIMIT, slow_body()).await;
+        assert_eq!(read(response).await.unwrap(), "xxxxxxxxxx");
+    }
+
+    /// As a client that does not read: nothing polls the body, and the work still ends.
+    #[tokio::test]
+    async fn a_silent_response_ends_without_a_poll() {
+        let places = RequestLimit::new(1);
+        let mut app = axum::Router::new()
+            .route("/", get(|| async { silent_body() }))
+            .layer(axum::middleware::from_fn_with_state(
+                places.clone(),
+                limit_requests,
+            ))
+            .layer(axum::middleware::from_fn_with_state(SHORT, limit_silence));
+        let request = Request::get("/").body(Body::empty()).unwrap();
+        let response = tower::Service::call(&mut app, request).await.unwrap();
+        assert_eq!(free_places(&places), 0, "the body is open");
+        for _ in 0..500 {
+            if free_places(&places) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(free_places(&places), 1, "the body is gone");
+        assert!(read(response).await.is_err(), "the reader gets an error");
+    }
+
+    /// As the task of a push, which reads the request body after the head of the response.
+    #[tokio::test]
+    async fn the_limit_also_ends_the_reader_of_the_upload() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler = post(move |body: Body| async move {
+            tokio::spawn(async move {
+                let upload = axum::body::to_bytes(body, usize::MAX).await;
+                let _ = tx.send(upload.is_err());
+            });
+            silent_body()
+        });
+        let _response = watched(handler, SHORT, silent_body()).await;
+        let ended = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert_eq!(ended, Ok(Some(true)));
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_has_an_off_value_and_no_largest_value() {
+        let wait = post(std::future::pending::<&'static str>);
+        let request = watched(wait, Duration::ZERO, Body::empty());
+        assert!(request.now_or_never().is_none(), "0 is no limit");
+        // The pause makes `limit_silence` start its timer in this task, so a panic is visible.
+        let pause = post(|| async {
+            tokio::task::yield_now().await;
+            "ok"
+        });
+        let response = watched(pause, Duration::MAX, Body::empty()).await;
+        assert_eq!(read(response).await.unwrap(), "ok");
     }
 }

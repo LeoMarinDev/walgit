@@ -725,6 +725,15 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     would wait for each other. An immediate refusal: Git does not repeat a request after 503, so a short peak
     would make commands fail. A limit for connections: one HTTP/2 connection has many requests.
 
+- **D65 (2026-12-27): `server.request_timeout` limits the time without progress.** The key had a default, and no code
+  read it. Progress is a frame of the request body or of the response body, and the two bodies have one clock,
+  because the response of a push is silent during its upload. A long clone or push thus continues. A task holds the
+  timer, because hyper does not poll the response of a client that does not read. At the limit, the server drops
+  the handler and the two bodies: 504 before the response, a broken response after its start. A push can still
+  commit, so no text says that it failed. 0 = no limit.
+  - **Rejected.** A limit for the total time: it stops a long clone. A limit until the response starts: a fetch
+    sends its head early. The timeout layers of `tower-http`: one clock for each body, and a timer that needs a poll.
+
 ## 5. Working rules
 
 - **No backwards compatibility (pre-1.0, banner at top):** change the shape and delete the old one in the same

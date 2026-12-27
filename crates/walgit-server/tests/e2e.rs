@@ -2467,6 +2467,83 @@ async fn a_full_server_refuses_a_request_and_answers_the_probes() -> TestResult 
     Ok(())
 }
 
+/// Sends the head of a request with a JSON body of `length` bytes, and its first byte.
+async fn start_upload(server: &Server, length: usize) -> anyhow::Result<tokio::net::TcpStream> {
+    use tokio::io::AsyncWriteExt;
+    let address = server.base_url.trim_start_matches("http://");
+    let mut client = tokio::net::TcpStream::connect(address).await?;
+    let head = format!(
+        "POST /api/v1/remote-refs HTTP/1.1\r\nHost: walgit\r\n\
+         Origin: https://app.example.com\r\nContent-Length: {length}\r\n\r\n{{"
+    );
+    client.write_all(head.as_bytes()).await?;
+    Ok(client)
+}
+
+/// Reads until `end` is in the answer. An error after 10 s.
+async fn answer_with(client: &mut tokio::net::TcpStream, end: &str) -> anyhow::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut answer = Vec::new();
+    let read = async {
+        while !String::from_utf8_lossy(&answer).contains(end) {
+            if client.read_buf(&mut answer).await? == 0 {
+                break;
+            }
+        }
+        std::io::Result::Ok(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .context("the server gave no answer")??;
+    Ok(String::from_utf8_lossy(&answer).to_ascii_lowercase())
+}
+
+/// The client stops in the middle of its body. The server ends the request and frees its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_without_progress_ends_at_the_time_limit() -> TestResult {
+    let server = Server::start_with_tweak(|cfg| {
+        cfg.server.request_timeout = std::time::Duration::from_secs(1);
+        cfg.server.max_concurrent_requests = 1;
+        cfg.server.cors_origins = vec!["https://app.example.com".into()];
+    })
+    .await?;
+    let mut client = start_upload(&server, 10).await?;
+    let answer = answer_with(&mut client, "before you try again").await?;
+    assert!(answer.starts_with("http/1.1 504"), "{answer}");
+    assert!(answer.contains("access-control-allow-origin: https://app.example.com"));
+    assert!(answer.contains("x-request-id: "));
+    assert!(answer.contains("content-type: text/plain"));
+    assert!(answer.contains("the result of a change is unknown"));
+    assert_eq!(
+        server.get_status("/api/v1/me").await?,
+        200,
+        "the place is free"
+    );
+    let metrics = server.get_text("/metrics", &[]).await?;
+    assert!(metrics.contains("walgit_http_timeout_total"));
+    Ok(())
+}
+
+/// The upload takes two times the limit, but no pause is as long as the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_upload_with_progress_continues_after_the_time_limit() -> TestResult {
+    use tokio::io::AsyncWriteExt;
+    let server = Server::start_with_tweak(|cfg| {
+        cfg.server.request_timeout = std::time::Duration::from_secs(2);
+        cfg.server.cors_origins = vec!["https://app.example.com".into()];
+    })
+    .await?;
+    let mut client = start_upload(&server, 11).await?;
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        client.write_all(b" ").await?;
+    }
+    // The handler has the complete body, and the body is not valid JSON.
+    let answer = answer_with(&mut client, "invalid_request").await?;
+    assert!(answer.starts_with("http/1.1 400"), "{answer}");
+    Ok(())
+}
+
 /// `/services/public/*` is the one open lane: the installer is fetched before
 /// a user has any credential. Data-free only; everything else under the prefix is 404; nothing else
 /// on the host opened up; the old installer path is gone (banner).

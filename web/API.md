@@ -84,8 +84,10 @@ decode each segment.
   sha (walgit maps git's "Not a valid object name", "not a tree object",
   "unknown revision", "bad revision", "does not exist" to 404); `5xx` for
   server faults. A full server (`server.max_concurrent_requests`) answers
-  `503` with `Retry-After: 15` after a wait of up to 5 s. No JSON error
-  envelope.
+  `503` with `Retry-After: 15` after a wait of up to 5 s. A request without
+  progress for `server.request_timeout` gets `504`, or a broken response
+  if the response started. The result of a change is then unknown: read
+  the state before you repeat the request. No JSON error envelope.
 - **Null safety**: every array field MUST be `[]` when empty, never `null`
   (the UI calls `.length`/`.map` directly).
 - **Timestamps**: RFC 3339 strings (`%aI`/`%cI`), e.g.

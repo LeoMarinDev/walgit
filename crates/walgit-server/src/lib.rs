@@ -270,6 +270,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.request_limit.clone(),
             middleware::limit_requests,
         ))
+        // `server.request_timeout`. Inside CORS, so that a browser on another site can read
+        // the 504; outside `limit_requests`, so that the end of a request frees its place.
+        .layer(axum::middleware::from_fn_with_state(
+            state.cfg.server.request_timeout,
+            middleware::limit_silence,
+        ))
         // CORS for `server.cors_origins` on `/api*` and `/{o}/{r}/api[-browser]/*`
         // (D27: what the SDK emits; nothing is stripped or rewritten).
         .layer(axum::middleware::from_fn_with_state(
