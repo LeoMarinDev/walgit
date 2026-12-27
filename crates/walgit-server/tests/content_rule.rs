@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use axum::http::{HeaderMap, Method};
 use base64::Engine;
 use futures::StreamExt;
 use gix_hash::ObjectId;
@@ -29,13 +30,15 @@ use walgit_git::remote_access::{Credential, RemoteUrl};
 use walgit_git::stop::stoppable;
 use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, RepoId};
 use walgit_proto::keys;
-use walgit_proto::v1::{ContentRange, FsckReport, Manifest, RefTransaction, RefUpdate};
+use walgit_proto::v1::{ContentRange, FsckReport, Manifest, PackCheck, RefTransaction, RefUpdate};
 use walgit_server::AppState;
 use walgit_server::content_fetch::{self, FetchRef, FetchRequest, Rewrite};
 use walgit_server::maintain::{Unit, next_unit};
 use walgit_server::ops::{self, CompactOutcome, CompactRequest, compact_repo};
 use walgit_server::pack_lifecycle::{Phase, TEST_ABORT_AFTER, Work, plan, sweep_scratch};
-use walgit_store::fault::FaultStore;
+use walgit_server::repo::RepoRoute;
+use walgit_server::{pack_checks, packfile_uri};
+use walgit_store::fault::{FaultPlan, FaultStore};
 use walgit_store::{ObjectStore, ObjectStoreExt, PutMode};
 use walgit_wal::tasks::{TaskHandle, TaskRecord, TaskState};
 use walgit_wal::{AbsentRecord, AbsentUpdate, Begin, RepoHandle};
@@ -916,7 +919,7 @@ async fn an_audit_from_before_the_record_starts_no_repair() {
 
     let (found, _) = audit(&server.state, &handle, &[]).await;
     assert_eq!((found.missing.len(), found.problems), (0, 0));
-    assert_eq!(next(&server, &handle).await, Unit::Idle);
+    assert_eq!(next(&server, &handle).await, Unit::VerifyPacks(2));
     for id in old {
         assert!(!handle.local().has_object(&oid(id)), "{id} came back");
     }
@@ -1461,12 +1464,15 @@ async fn an_audit_needs_few_requests_to_the_store() {
     let (_cache, link, second) = second_host(&server).await;
     // The first audit downloads the packs and the record.
     audit(&second, &handle, &[]).await;
-    let before = link.stats().ops.load(Ordering::Relaxed);
-    let (found, log) = audit(&second, &handle, &[]).await;
-    let used = link.stats().ops.load(Ordering::Relaxed) - before;
-    assert_eq!(found.problems, 0, "{log:#?}");
-    // The sync, the manifest of the view and the report.
-    assert_eq!(used, 3);
+    // The sync, the manifest of the view and the report. A full audit also reads the records
+    // of the packs, and it writes them with a conditional read and a CAS.
+    for (params, requests) in [(&["connectivity"][..], 3), (&[], 6)] {
+        let before = link.stats().ops.load(Ordering::Relaxed);
+        let (found, log) = audit(&second, &handle, params).await;
+        let used = link.stats().ops.load(Ordering::Relaxed) - before;
+        assert_eq!(found.problems, 0, "{log:#?}");
+        assert_eq!(used, requests, "{params:?}");
+    }
 }
 
 /// The first record of a repository applies to the audit that already runs, because
@@ -7072,4 +7078,434 @@ async fn a_push_report_hides_the_text_of_a_panic() {
 async fn a_push_of_a_new_branch_passes_with_a_good_index() {
     let refs = push_new_branch(false).await.unwrap();
     assert!(refs.contains("refs/heads/feature"), "{refs}");
+}
+
+/// Changes one byte in the middle of an object of the store. A second call restores it.
+async fn flip(handle: &RepoHandle, key: &str) {
+    let (_, body) = handle.store().get_bytes(key).await.unwrap().unwrap();
+    let mut body = body.to_vec();
+    let middle = body.len() / 2;
+    body[middle] ^= 1;
+    let put = handle.store().put_bytes(key, body, PutMode::Overwrite);
+    put.await.unwrap();
+}
+
+/// The checksums of the damaged live packs, and the number of due packs.
+async fn checked(handle: &RepoHandle) -> (Vec<String>, usize) {
+    drop(step("sync refs", handle.sync_refs()).await.unwrap());
+    let (checks, _) = step("read checks", pack_checks::read(handle))
+        .await
+        .unwrap();
+    let manifest = handle.manifest();
+    let damaged = pack_checks::damaged(&manifest, &checks);
+    let names = damaged.iter().map(|c| c.checksum.clone()).collect();
+    (names, pack_checks::due(&manifest, &checks).len())
+}
+
+/// Adds a pack with one new blob, and returns the checksum of the pack.
+async fn add_blob(handle: &RepoHandle, src: &Source, text: &str) -> String {
+    let blob = git(src.dir.path(), &["hash-object", "-w", "--stdin"], text);
+    add_ids(handle, src, &[&blob]).await
+}
+
+async fn add_ids(handle: &RepoHandle, src: &Source, ids: &[&str]) -> String {
+    let packs = tempfile::tempdir().unwrap();
+    let (checksum, pack) = pack_files(src, packs.path(), ids);
+    let idx = pack.with_extension("idx");
+    let added = handle.add_pack(&pack, &idx, 0, None);
+    step("add pack", added).await.unwrap();
+    drop(step("sync", handle.sync()).await.unwrap());
+    checksum
+}
+
+async fn health(server: &Server, name: &str) -> Value {
+    let path = format!("/o/{name}/api/overview");
+    let page = step("read overview", server.get_text(&path, &[])).await;
+    let page: Value = serde_json::from_str(&page.unwrap()).unwrap();
+    page["health"].clone()
+}
+
+/// The issues of the overview page as one text.
+async fn issues(server: &Server, name: &str) -> String {
+    health(server, name).await["issues"].to_string()
+}
+
+/// Only audits and checks of the packs are due.
+async fn start_audits() -> Server {
+    let started = Server::start_with_tweak(|c| {
+        c.maintenance.checkpoints = false;
+        c.packs.enabled = false;
+    });
+    step("start", started).await.unwrap()
+}
+
+/// The host has a good copy, so its audits are clean. The damage is in the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_audit_ends_the_finding_of_a_pack() {
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "kept", &[]).await;
+    point(&handle, MAIN, &src.c3).await;
+    let name = handle.manifest().packs[0].checksum.clone();
+    flip(&handle, &keys::pack_key(&name)).await;
+    let (value, log) = op(&server.state, "kept", "verify-packs", &[]).await;
+    assert!(value.unwrap_err().contains("1 damaged"), "{log:#?}");
+    for flags in [&["connectivity"][..], &[]] {
+        let (found, log) = audit(&server.state, &handle, flags).await;
+        assert_eq!(found.problems, 0, "{log:#?}");
+        assert_eq!(checked(&handle).await, (vec![name.clone()], 0), "{flags:?}");
+        let issues = issues(&server, "kept").await;
+        assert!(
+            issues.contains(&format!("pack {name} in the store")),
+            "{issues}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finding_ends_with_a_clean_check_or_with_its_pack() {
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "ends", &[]).await;
+    point(&handle, MAIN, &src.c3).await;
+    let name = handle.manifest().packs[0].checksum.clone();
+    let key = keys::pack_key(&name);
+    let verify = || op(&server.state, "ends", "verify-packs", &[]);
+
+    flip(&handle, &key).await;
+    assert!(verify().await.0.is_err());
+    assert_eq!(checked(&handle).await, (vec![name.clone()], 0));
+    // The operator restores the object.
+    flip(&handle, &key).await;
+    assert!(verify().await.0.is_ok());
+    assert_eq!(checked(&handle).await, (vec![], 0));
+
+    flip(&handle, &key).await;
+    assert!(verify().await.0.is_err());
+    // The compaction reads the good copy of this host.
+    compact(&handle, FULL).await.unwrap();
+    let packs = handle.manifest().packs.len();
+    assert_eq!(checked(&handle).await, (vec![], packs));
+    assert!(verify().await.0.is_ok());
+    let (checks, _) = pack_checks::read(&handle).await.unwrap();
+    // No record of a pack that left the manifest.
+    assert_eq!(checks.packs.len(), packs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_new_pack_starts_a_check() {
+    let src = source();
+    let server = start_audits().await;
+    let handle = store_with(&server, &src, "one-time", &[]).await;
+    point(&handle, MAIN, &src.c3).await;
+    let pass = || step("pass", walgit_server::maintain::run_pass(&server.state));
+
+    // The audit and the check of the two packs.
+    assert_eq!(pass().await.unwrap().units, 2);
+    assert_eq!(next(&server, &handle).await, Unit::Idle);
+    let (first, _) = pack_checks::read(&handle).await.unwrap();
+    assert_eq!(first.packs.len(), 2);
+
+    add_blob(&handle, &src, "new").await;
+    assert_eq!(next(&server, &handle).await, Unit::VerifyPacks(1));
+    assert_eq!(pass().await.unwrap().units, 1);
+    assert_eq!(next(&server, &handle).await, Unit::Idle);
+    let (second, _) = pack_checks::read(&handle).await.unwrap();
+    assert_eq!(second.packs.len(), 3);
+    // The records have a time, so an equal record shows that nobody read the pack again.
+    assert!(first.packs.iter().all(|p| second.packs.contains(p)));
+
+    add_blob(&handle, &src, "newer").await;
+    let off = server.start_sibling_with(|c| {
+        c.maintenance.checkpoints = false;
+        c.packs.enabled = false;
+        c.maintenance.fsck_interval = Duration::ZERO;
+    });
+    let off = step("sibling", off).await.unwrap();
+    assert_eq!(next(&off, &handle).await, Unit::Idle);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_problem_of_a_full_audit_stays_until_a_full_audit_is_clean() {
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "full", &[&src.a1]).await;
+    point(&handle, MAIN, &src.c3).await;
+    let (value, log) = op(&server.state, "full", "verify-packs", &[]).await;
+    assert!(value.is_ok(), "{value:?} {log:#?}");
+    assert_eq!(checked(&handle).await, (vec![], 0));
+
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    let text = format!("the last full audit found {} problem(s)", found.problems);
+    assert!(found.problems > 0);
+    // Each clean pack is due again.
+    assert_eq!(checked(&handle).await, (vec![], 2));
+
+    add_ids(&handle, &src, &[&src.a1]).await;
+    let (found, log) = audit(&server.state, &handle, &["connectivity"]).await;
+    assert_eq!(found.problems, 0, "{log:#?}");
+    let kept = issues(&server, "full").await;
+    assert!(kept.contains(&text), "{kept}");
+
+    let (found, log) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.problems, 0, "{log:#?}");
+    let ended = issues(&server, "full").await;
+    assert!(!ended.contains("full audit"), "{ended}");
+}
+
+/// The second host writes its results after the first host stored a finding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_writers_keep_both_results() {
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "writers", &[]).await;
+    let (_cache, link, second) = second_host(&server).await;
+    let gate = link.gate_next("put", keys::PACK_CHECKS);
+    let task = begin(&second, "writers", "verify-packs", &[]).await;
+    step("write of the records", gate.entered()).await;
+
+    let name = add_blob(&handle, &src, "third").await;
+    flip(&handle, &keys::pack_key(&name)).await;
+    let (value, log) = op(&server.state, "writers", "verify-packs", &["due"]).await;
+    assert!(value.is_err(), "{log:#?}");
+    gate.release();
+    let (value, log) = finish(&task).await;
+    assert!(value.is_ok(), "{value:?} {log:#?}");
+    assert_eq!(checked(&handle).await, (vec![name], 0));
+}
+
+/// The second host has no copy, and it refuses a download with a wrong size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_audit_does_not_stop_the_check() {
+    let src = source();
+    let server = start_audits().await;
+    let handle = store_with(&server, &src, "truncated", &[]).await;
+    point(&handle, MAIN, &src.c3).await;
+    let name = handle.manifest().packs[0].checksum.clone();
+    let key = keys::pack_key(&name);
+    let (_, body) = handle.store().get_bytes(&key).await.unwrap().unwrap();
+    let half = body[..body.len() / 2].to_vec();
+    let put = handle.store().put_bytes(&key, half, PutMode::Overwrite);
+    put.await.unwrap();
+
+    let (_cache, _link, second) = second_host(&server).await;
+    let pass = walgit_server::maintain::run_pass(&second);
+    let report = step("pass", pass).await.unwrap();
+    // The audit and the check end with an error.
+    assert_eq!((report.units, report.skipped), (0, 2), "{report:?}");
+    assert!(ops::read_fsck(&handle).await.unwrap().is_none());
+    assert_eq!(checked(&handle).await, (vec![name], 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_repair_does_not_stop_the_check() {
+    let src = source();
+    let server = start_audits().await;
+    let handle = store_with(&server, &src, "repair-fails", &[&src.a1]).await;
+    point(&handle, MAIN, &src.c3).await;
+    audit(&server.state, &handle, &["connectivity"]).await;
+    // No repository has this name.
+    let upstream = server.repo_url("o", "none");
+    let settings = format!("{}/o/repair-fails/api/settings", server.base_url);
+    let put = reqwest::Client::new()
+        .put(settings)
+        .header("Content-Type", "application/toml")
+        .body(format!("[upstream]\ngit = \"{upstream}\"\n"));
+    let answer = step("settings", put.send()).await.unwrap();
+    assert!(answer.status().is_success());
+    let name = handle.manifest().packs[0].checksum.clone();
+    flip(&handle, &keys::pack_key(&name)).await;
+
+    assert_eq!(next(&server, &handle).await, Unit::Repair(1));
+    let pass = walgit_server::maintain::run_pass(&server.state);
+    step("pass", pass).await.unwrap();
+    assert_eq!(checked(&handle).await, (vec![name], 0));
+}
+
+/// As `start_audits`, but only a test reads the packs.
+async fn start_checks() -> Server {
+    let started = Server::start_with_tweak(|c| {
+        c.maintenance.checkpoints = false;
+        c.packs.enabled = false;
+        c.wal.prefetch_packs = false;
+    });
+    step("start", started).await.unwrap()
+}
+
+async fn check_of(handle: &RepoHandle, pack: &str) -> Option<PackCheck> {
+    let read = step("read checks", pack_checks::read(handle)).await;
+    let (checks, _) = read.unwrap();
+    checks.packs.into_iter().find(|c| c.checksum == pack)
+}
+
+/// The store gives no byte of these objects at or after `from`. HEAD stays good.
+fn unreadable(from: u64, objects: &[&str]) -> FaultPlan {
+    FaultPlan {
+        unreadable_from: Some(from),
+        ..Default::default()
+    }
+    .with_only(objects)
+}
+
+/// The second host cannot read one pack from the byte that `from` gives for its size.
+async fn a_read_error_is_its_own_finding(repo: &str, from: fn(u64) -> u64) {
+    let src = source();
+    let server = start_checks().await;
+    let handle = store_with(&server, &src, repo, &[]).await;
+    point(&handle, MAIN, &src.c3).await;
+    let pass = || step("pass", walgit_server::maintain::run_pass(&server.state));
+    assert_eq!(pass().await.unwrap().units, 2);
+    let pack = handle.manifest().packs[0].clone();
+    let (name, key) = (&pack.checksum, keys::pack_key(&pack.checksum));
+    let (_cache, link, second) = second_host(&server).await;
+    let verify = async || op(&second, repo, "verify-packs", &[]).await.0;
+    let fault = unreadable(from(pack.pack_size), &[&key]);
+
+    link.set(fault.clone());
+    let error = verify().await.unwrap_err();
+    assert!(error.contains("0 damaged, 1 not readable"), "{error}");
+    let first = check_of(&handle, name).await.unwrap();
+    assert_eq!(first.damage, "");
+    let failure = first.unreadable.clone().unwrap();
+    assert_eq!((&failure.key, failure.offset), (&key, 0));
+    let text = format!("the store cannot read pack {name}: {key} from byte 0");
+    let health = health(&server, repo).await;
+    assert_eq!(health["status"], "degraded");
+    assert!(health["issues"].to_string().contains(&text), "{health}");
+    // The next check finds the same failure and writes nothing.
+    assert!(verify().await.is_err());
+    assert_eq!(check_of(&handle, name).await, Some(first));
+
+    // The pack stays due, and a clean read ends the finding.
+    assert_eq!(next(&server, &handle).await, Unit::VerifyPacks(1));
+    assert_eq!(pass().await.unwrap().units, 1);
+    let clean = check_of(&handle, name).await.unwrap();
+    assert_eq!((clean.damage, clean.unreadable), (String::new(), None));
+
+    // An error of the store does not end a finding about wrong bytes.
+    link.heal();
+    flip(&handle, &key).await;
+    assert!(verify().await.unwrap_err().contains("1 damaged"));
+    link.set(fault);
+    assert!(verify().await.is_err());
+    let both = check_of(&handle, name).await.unwrap();
+    assert!(both.damage.contains("ends with"), "{both:?}");
+    assert!(both.unreadable.is_some(), "{both:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_that_ends_early_is_no_damage() {
+    a_read_error_is_its_own_finding("ends-early", |size| size / 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_read_with_a_good_head_is_no_damage() {
+    a_read_error_is_its_own_finding("refused-read", |_| 0).await;
+}
+
+/// A static download, as a client sees it. `true`: the body is complete.
+async fn download(state: &AppState, repo: &str, pack: &str, range: Option<&str>) -> bool {
+    let route = RepoRoute {
+        id: RepoId::new("o", repo).unwrap(),
+        subpath: format!("packfiles/{pack}.pack"),
+        had_git_suffix: false,
+    };
+    let mut headers = HeaderMap::new();
+    if let Some(range) = range {
+        headers.insert("range", range.parse().unwrap());
+    }
+    let answer = packfile_uri::get(state, &route, &Method::GET, &headers, None);
+    let Ok(answer) = step("download", answer).await else {
+        return false;
+    };
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX);
+    step("read body", body).await.is_ok()
+}
+
+/// Waits until a host stored the finding of the pack.
+async fn finding(handle: &RepoHandle, pack: &str) -> PackCheck {
+    let wait = async {
+        loop {
+            let check = check_of(handle, pack).await;
+            if let Some(check) = check.filter(|c| c.unreadable.is_some()) {
+                return check;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    step("finding", wait).await
+}
+
+/// The second host serves the downloads, and the first host does the maintenance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_failed_downloads_give_one_finding() {
+    let src = source();
+    let server = start_checks().await;
+    let repo = "failed-reads";
+    let handle = store_with(&server, &src, repo, &[]).await;
+    point(&handle, MAIN, &src.c3).await;
+    let pass = || step("pass", walgit_server::maintain::run_pass(&server.state));
+    assert_eq!(pass().await.unwrap().units, 2);
+    assert_eq!(next(&server, &handle).await, Unit::Idle);
+    let manifest = handle.manifest();
+    let (bad, last) = (&manifest.packs[0], &manifest.packs[1]);
+    let (bad_key, last_key) = (
+        keys::pack_key(&bad.checksum),
+        keys::pack_key(&last.checksum),
+    );
+    let from = bad.pack_size / 2;
+    let (_cache, link, second) = second_host(&server).await;
+
+    // Bodies that end early.
+    link.set(unreadable(from, &[&bad_key]));
+    for _ in 0..5 {
+        assert!(!download(&second, repo, &bad.checksum, None).await);
+    }
+    let first = finding(&handle, &bad.checksum).await;
+    let failure = first.unreadable.clone().unwrap();
+    assert_eq!((&failure.key, failure.offset), (&bad_key, from));
+
+    // Errors of GET. The task reads in sequence, so the finding of the last pack shows
+    // that it handled all other reads.
+    link.set(unreadable(0, &[&bad_key, &last_key]));
+    let range = format!("bytes={from}-");
+    for _ in 0..5 {
+        assert!(!download(&second, repo, &bad.checksum, Some(&range)).await);
+    }
+    assert!(!download(&second, repo, &last.checksum, None).await);
+    finding(&handle, &last.checksum).await;
+    // The record has a time, so an equal record shows that there was one write.
+    assert_eq!(check_of(&handle, &bad.checksum).await, Some(first));
+
+    let gauge = format!("walgit_repo_unreadable_packs{{repo=\"o/{repo}\"}}");
+    assert_eq!(next(&server, &handle).await, Unit::VerifyPacks(2));
+    assert_eq!(metric(&server, &gauge).await, Some(2));
+    assert_eq!(pass().await.unwrap().units, 1);
+    assert_eq!(next(&server, &handle).await, Unit::Idle);
+    assert_eq!(metric(&server, &gauge).await, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_fault_gives_no_finding() {
+    let src = source();
+    let server = start_checks().await;
+    let repo = "short-fault";
+    let handle = store_with(&server, &src, repo, &[]).await;
+    let manifest = handle.manifest();
+    let (short, last) = (&manifest.packs[0].checksum, &manifest.packs[1].checksum);
+    let (_cache, link, second) = second_host(&server).await;
+
+    // The answer of the request does not wait for the task, which stops at the gate.
+    let gate = link.gate_next("get", keys::PACK_CHECKS);
+    link.set(unreadable(0, &[&keys::pack_key(short)]));
+    assert!(!download(&second, repo, short, None).await);
+    step("task", gate.entered()).await;
+    link.heal();
+    gate.release();
+
+    // The finding of the last pack shows that the task handled the first read.
+    link.set(unreadable(0, &[&keys::pack_key(last)]));
+    assert!(!download(&second, repo, last, None).await);
+    finding(&handle, last).await;
+    assert_eq!(check_of(&handle, short).await, None);
 }

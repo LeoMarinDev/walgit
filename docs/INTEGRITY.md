@@ -24,7 +24,8 @@ closure:
   `--verify-closure=false` to skip) must be in the pack set before anything is uploaded
   (`import_direct::verify_refs_in_packs`, two unit tests).
 - A compaction/base rebuild that drops objects (reachability from a stale tip), a superseded pack GC'd too early,
-  a corrupt or truncated object in the bucket. None seen; the audit below is the detector for all of them.
+  a corrupt or truncated object in the bucket. The audit of section 2 finds a lost object, and the check of the packs
+  finds a damaged file in the bucket.
 
 ## 2. Audit: the `fsck` unit (✅ 2026-08-21)
 Lowest-priority maintainer unit (`maintenance.fsck_interval`, default 7 d; 0 = off), only on a host whose copy
@@ -75,6 +76,27 @@ crashed process.
 If the repository has `upstream.git`, an audit with missing objects from before the current record (`seq` below the
 `seq` of the record) is due again at once, because its list can have blobs that are permitted now. With
 `fsck_interval = 0` nothing starts it.
+
+**Check of the packs: the `verify-packs` unit.** `connectivity=1` does not read the content of the files, so this unit
+reads each live pack and its index one time from the bucket and compares them with their checksums. A pack is due when
+it is in the manifest and has no record in **`repos/<o>/<r>/pack-checks.pb`** (`PackChecks`, CAS). So the entry that
+adds a pack starts the check, not a timer. The unit needs no local copy and also runs for a linked or remote base. A
+finding ends when the pack leaves the manifest or when `verify-packs` reads the same pack again and it is clean. No
+audit ends it. A full audit with a problem makes each clean pack due again, which shows if the bucket or only the disk
+of the host has the damage. The page keeps the problem of a full audit until a full audit is clean. Gauge
+`walgit_repo_damaged_packs{repo}`.
+
+**A pack that the bucket cannot read.** A store with its own checksums gives an error or a short body for a damaged
+object, and no wrong bytes. A failed read of a live pack starts a second read from the first missing byte and a control
+read of `manifest.pb`. If only the pack fails, its record gets the finding `unreadable` with the key, the byte and the
+error. If the control read also fails, the store has an outage and there is no finding. The pack stays due: each pass
+first reads the same place, at most 16 MiB, and a complete clean read ends the finding. A read through a mounted bucket
+or through `accel_redirect` does not go through the store client, so its errors start nothing: run `verify-packs` by hand
+after an incident of the store. Gauge `walgit_repo_unreadable_packs{repo}`.
+
+Each failed read of a pack that already has a finding costs one GET of `pack-checks.pb` and no write. One task of the
+host handles the failed reads in sequence, and at most 64 reads wait. The host drops a read that finds no place, because
+the next failed read of the pack gives the event again.
 
 ## 3. Repair: the `repair` unit (✅ 2026-08-21)
 Due right after checkpoint when `fsck.pb` lists missing objects, `repaired_seq == 0` and the repository has

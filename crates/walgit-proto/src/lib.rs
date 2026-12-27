@@ -46,6 +46,8 @@ pub mod keys {
     pub const LFS_DIR: &str = "lfs/objects/";
     /// Per-repo connectivity audit result (`FsckReport`). Overwritten, not WAL.
     pub const FSCK: &str = "fsck.pb";
+    /// Per-repo results of the content checks (`PackChecks`). CAS, not WAL.
+    pub const PACK_CHECKS: &str = "pack-checks.pb";
     pub const CATALOG: &str = "meta/repos.pb";
     /// Per-repo push policy (JSON). Not on the WAL; CAS'd independently.
     pub const POLICY: &str = "policy.json";

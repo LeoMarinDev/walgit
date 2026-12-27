@@ -51,6 +51,7 @@ pub mod maintain;
 pub mod metrics;
 pub mod middleware;
 pub mod ops;
+pub mod pack_checks;
 pub mod pack_lifecycle;
 pub mod packfile_uri;
 pub mod pktline;
@@ -160,7 +161,7 @@ impl AppState {
         if let Some(t) = &tls {
             tracing::info!(fingerprint = %t.fingerprint, mode = ?cfg.server.tls.mode, "TLS terminated in-process");
         }
-        Ok(Arc::new(Self {
+        let state = Arc::new(Self {
             cfg: cfg.clone(),
             store,
             registry,
@@ -176,7 +177,11 @@ impl AppState {
             tls,
             fetches: tokio::sync::Semaphore::new(content_fetch::MAX_FETCHES),
             policy_baseline,
-        }))
+        });
+        if let Some(reads) = state.registry.take_failed_reads() {
+            tokio::spawn(pack_checks::watch_reads(Arc::downgrade(&state), reads));
+        }
+        Ok(state)
     }
 }
 

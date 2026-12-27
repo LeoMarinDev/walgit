@@ -138,6 +138,7 @@ disk = "tmpfs"                    # "tmpfs" (memory-backed disk) | "ssd" (a real
 # host = "maintainer-1"           # heartbeat object maintain/<host>.pb (default: instance id) — the plan shows who maintains a repo
 fsck_interval = "7d"              # lowest-priority unit: git fsck --connectivity-only over a complete local copy → repos/<o>/<r>/fsck.pb
                                   # (missing objects → walgit_repo_missing_objects{repo} + the `repair` unit from upstream.git); 0 = off
+                                  # 0 also turns off the check of new packs in the store (verify-packs)
 follow_interval = "30s"           # upstream-follow loop (its own loop next to the priority loop): fetch each assigned repo's
                                   # `upstream.follow` refs from upstream.git and publish the delta as a push; 0 = off on this host
 

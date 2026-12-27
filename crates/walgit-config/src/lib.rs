@@ -438,6 +438,7 @@ pub struct MaintenanceConfig {
     /// local copy, result at `repos/<o>/<r>/fsck.pb` (missing objects →
     /// `walgit_repo_missing_objects{repo}` and the `repair` unit). Lowest
     /// priority unit; only on hosts that hold the whole pack set. 0 = off.
+    /// 0 also turns off the check of new packs in the store (`verify-packs`).
     #[serde(with = "humantime_serde")]
     pub fsck_interval: Duration,
     /// How often the upstream-follow loop (`upstream.follow`, ingress, its own

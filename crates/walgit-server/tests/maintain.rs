@@ -187,12 +187,13 @@ async fn pass_checkpoints_due_repos_refs_level_and_reports_tasks() -> anyhow::Re
         "{tasks}"
     );
 
-    // Second pass: nothing due.
+    // Second pass: only the check of the packs is due, also with a cache of 1 byte.
     let report = step!(
         "maintain pass 2",
         walgit_server::maintain::run_pass(&maint.state)
     )?;
     assert_eq!(report.checkpoints, 0);
+    assert_eq!(report.units, 1, "{report:?}");
 
     // An object-capable maintainer audits the checkpointed repository once.
     let auditor = step!(
@@ -426,7 +427,10 @@ async fn fsck_unit_records_missing_objects_and_repair_unit_fetches_them_from_ups
         "{unit:?}"
     );
     let report = step!("pass 1", walgit_server::maintain::run_pass(&server.state))?;
-    assert_eq!(report.units, 2, "both repositories audited: {report:?}");
+    assert_eq!(
+        report.units, 4,
+        "both repositories audited and checked: {report:?}"
+    );
     let f = walgit_server::ops::read_fsck(&h)
         .await
         .unwrap()
@@ -486,7 +490,8 @@ async fn fsck_unit_records_missing_objects_and_repair_unit_fetches_them_from_ups
         "{unit:?}"
     );
     let report = step!("pass 3", walgit_server::maintain::run_pass(&server.state))?;
-    assert_eq!(report.units, 1, "{report:?}");
+    // The audit after the repair, and the check of the new pack.
+    assert_eq!(report.units, 2, "{report:?}");
     let f = walgit_server::ops::read_fsck(&h).await.unwrap().unwrap();
     assert!(f.missing.is_empty() && f.problems == 0, "{f:?}");
     let unit = step!(

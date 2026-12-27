@@ -432,6 +432,41 @@ message FsckReport {
   uint64 repaired_seq = 8;
 }
 
+// Results of the content checks: repos/<o>/<r>/pack-checks.pb. Written with CAS.
+// Not WAL state: a new check can make each record again.
+message PackChecks {
+  repeated PackCheck packs = 1;
+  FullAudit full_audit = 2;
+}
+
+message PackCheck {
+  // PackRef.checksum
+  string checksum = 1;
+  google.protobuf.Timestamp at = 2;
+  string host = 3;
+  // Empty: no check found wrong bytes.
+  string damage = 4;
+  // The store did not give the bytes. The pack stays due. Without `damage` and
+  // `unreadable`, the bytes in the store agree with their checksums.
+  ReadFailure unreadable = 5;
+}
+
+message ReadFailure {
+  string key = 1;
+  // A normal read: the first missing byte. verify-packs: the start of the range
+  // that failed.
+  uint64 offset = 2;
+  string error = 3;
+}
+
+// The last git fsck without --connectivity-only.
+message FullAudit {
+  uint64 seq = 1;
+  google.protobuf.Timestamp at = 2;
+  string host = 3;
+  uint64 problems = 4;
+}
+
 // Optional catalog: meta/repos.pb (CAS). Not required for correctness.
 message RepoCatalog {
   repeated string repos = 1;

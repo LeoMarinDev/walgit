@@ -107,6 +107,8 @@ pub enum Unit {
     /// interval, a repair landed since the last audit (re-verify), or the absent-blob
     /// record changed after an audit that found missing objects.
     Fsck(String),
+    /// The number of live packs that no check could read to the end in the store.
+    VerifyPacks(usize),
     /// Nothing to do.
     Idle,
     /// Not this host's repository (placement).
@@ -183,7 +185,10 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
     if compact && !yields {
         return Ok(Unit::Compact);
     }
-    let unit = low_priority_unit(state, &handle, &cfg, fsck.as_ref());
+    let unit = match low_priority_unit(state, &handle, &cfg, fsck.as_ref()) {
+        Unit::Idle => verify_unit(&handle, &cfg).await,
+        unit => unit,
+    };
     Ok(if yields && unit == Unit::Idle {
         Unit::Compact
     } else {
@@ -191,9 +196,13 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
     })
 }
 
-/// A rev-index or an audit uses the turn that the open base rebuild request gave away.
+/// A rev-index, an audit or a check of the packs uses the turn that the open base rebuild
+/// request gave away.
 async fn use_turn(state: &AppState, id: &RepoId, unit: &Unit) -> anyhow::Result<()> {
-    if !matches!(unit, Unit::RevIndex(_) | Unit::Fsck(_)) {
+    if !matches!(
+        unit,
+        Unit::RevIndex(_) | Unit::Fsck(_) | Unit::VerifyPacks(_)
+    ) {
         return Ok(());
     }
     let handle = state.registry.open(id).await?;
@@ -253,7 +262,29 @@ fn low_priority_unit(
     Unit::Idle
 }
 
-/// One pass: one unit per assigned repository.
+/// The check of the new packs and of the packs that the store could not read. It reads
+/// the store and not the local copy, so each host can do it.
+async fn verify_unit(handle: &walgit_wal::RepoHandle, cfg: &walgit_config::Config) -> Unit {
+    if cfg.maintenance.fsck_interval.is_zero() {
+        return Unit::Idle;
+    }
+    let checks = match crate::pack_checks::read(handle).await {
+        Ok((checks, _)) => checks,
+        Err(error) => {
+            warn!(repo = %handle.id(), %error, "maintenance: the pack checks are not readable");
+            return Unit::Idle;
+        }
+    };
+    let manifest = handle.manifest();
+    crate::pack_checks::set_gauges(handle, &manifest, &checks);
+    match crate::pack_checks::due(&manifest, &checks).len() {
+        0 => Unit::Idle,
+        packs => Unit::VerifyPacks(packs),
+    }
+}
+
+/// One pass: one unit per assigned repository. The check of its packs also runs after an
+/// audit or a failed unit.
 pub async fn run_pass(state: &Arc<AppState>) -> anyhow::Result<PassReport> {
     let mut report = PassReport::default();
     // Also for a cache in which no repository has work.
@@ -291,65 +322,98 @@ pub async fn run_pass(state: &Arc<AppState>) -> anyhow::Result<PassReport> {
         if let Err(error) = use_turn(state, &id, &unit).await {
             warn!(repo = %id, %error, "maintenance: the turn of the unit is not stored");
         }
-        let kind = match &unit {
-            Unit::Checkpoint(_) => "checkpoint",
-            Unit::Compact => "compact",
-            Unit::Repair(_) => "repair",
-            Unit::RevIndex(_) => "rev-index",
-            Unit::Fsck(_) => "fsck",
-            Unit::Idle | Unit::NotAssigned => unreachable!(),
-        };
-        let unit_span =
-            tracing::info_span!("maintain.unit", repo = %id, kind, outcome = tracing::field::Empty);
-        let t_unit = Instant::now();
-        let done = async {
-            match &unit {
-                Unit::Checkpoint(trigger) => {
-                    let mut params = HashMap::new();
-                    params.insert("trigger".to_string(), trigger.clone());
-                    let ok = run_op(state, &id, "checkpoint", params).await;
-                    if ok {
-                        report.checkpoints += 1;
-                    }
-                    ok
-                }
-                Unit::Compact => {
-                    let ok = run_op(state, &id, "compact", HashMap::new()).await;
-                    if ok {
-                        report.compactions += 1;
-                    }
-                    ok
-                }
-                Unit::Repair(_) => run_op(state, &id, "repair", HashMap::new()).await,
-                Unit::RevIndex(checksum) => {
-                    let mut params = HashMap::new();
-                    params.insert("pack".to_string(), checksum.clone());
-                    run_op(state, &id, "rev-index", params).await
-                }
-                Unit::Fsck(why) => {
-                    let mut params = HashMap::new();
-                    params.insert("connectivity".to_string(), "1".to_string());
-                    params.insert("why".to_string(), why.clone());
-                    run_op(state, &id, "fsck", params).await
-                }
-                Unit::Idle | Unit::NotAssigned => false,
+        let done = run_unit(state, &id, &unit, &mut report).await;
+        // Damage in the store can make an audit or a compaction fail in each pass. The
+        // check that finds this damage must not wait for them.
+        let failed = !done && !matches!(unit, Unit::VerifyPacks(_));
+        if failed || matches!(unit, Unit::Fsck(_)) {
+            match second_unit(state, &id).await {
+                Ok(Unit::Idle) => {}
+                Ok(unit) => _ = run_unit(state, &id, &unit, &mut report).await,
+                Err(error) => warn!(repo = %id, %error, "maintenance: planning failed"),
             }
-        }
-        .instrument(unit_span.clone())
-        .await;
-        let outcome = if done { "ok" } else { "failed" };
-        unit_span.record("outcome", outcome);
-        metrics::counter!("walgit_maintain_units_total", "host" => host_name(state), "kind" => kind, "outcome" => outcome).increment(1);
-        metrics::histogram!("walgit_maintain_unit_seconds", "kind" => kind)
-            .record(t_unit.elapsed().as_secs_f64());
-        if done {
-            report.units += 1;
-            report.last_unit = Some(format!("{id} {unit:?}"));
-        } else {
-            report.skipped += 1;
         }
     }
     Ok(report)
+}
+
+/// Runs one unit and counts it. Returns true when the unit finished ok.
+async fn run_unit(
+    state: &Arc<AppState>,
+    id: &RepoId,
+    unit: &Unit,
+    report: &mut PassReport,
+) -> bool {
+    let kind = match unit {
+        Unit::Checkpoint(_) => "checkpoint",
+        Unit::Compact => "compact",
+        Unit::Repair(_) => "repair",
+        Unit::RevIndex(_) => "rev-index",
+        Unit::Fsck(_) => "fsck",
+        Unit::VerifyPacks(_) => "verify-packs",
+        Unit::Idle | Unit::NotAssigned => unreachable!(),
+    };
+    let unit_span =
+        tracing::info_span!("maintain.unit", repo = %id, kind, outcome = tracing::field::Empty);
+    let t_unit = Instant::now();
+    let done = async {
+        match unit {
+            Unit::Checkpoint(trigger) => {
+                let mut params = HashMap::new();
+                params.insert("trigger".to_string(), trigger.clone());
+                let ok = run_op(state, id, "checkpoint", params).await;
+                if ok {
+                    report.checkpoints += 1;
+                }
+                ok
+            }
+            Unit::Compact => {
+                let ok = run_op(state, id, "compact", HashMap::new()).await;
+                if ok {
+                    report.compactions += 1;
+                }
+                ok
+            }
+            Unit::Repair(_) => run_op(state, id, "repair", HashMap::new()).await,
+            Unit::RevIndex(checksum) => {
+                let mut params = HashMap::new();
+                params.insert("pack".to_string(), checksum.clone());
+                run_op(state, id, "rev-index", params).await
+            }
+            Unit::Fsck(why) => {
+                let mut params = HashMap::new();
+                params.insert("connectivity".to_string(), "1".to_string());
+                params.insert("why".to_string(), why.clone());
+                run_op(state, id, "fsck", params).await
+            }
+            Unit::VerifyPacks(_) => {
+                let params = HashMap::from([("due".to_string(), "1".to_string())]);
+                run_op(state, id, "verify-packs", params).await
+            }
+            Unit::Idle | Unit::NotAssigned => false,
+        }
+    }
+    .instrument(unit_span.clone())
+    .await;
+    let outcome = if done { "ok" } else { "failed" };
+    unit_span.record("outcome", outcome);
+    metrics::counter!("walgit_maintain_units_total", "host" => host_name(state), "kind" => kind, "outcome" => outcome).increment(1);
+    metrics::histogram!("walgit_maintain_unit_seconds", "kind" => kind)
+        .record(t_unit.elapsed().as_secs_f64());
+    if done {
+        report.units += 1;
+        report.last_unit = Some(format!("{id} {unit:?}"));
+    } else {
+        report.skipped += 1;
+    }
+    done
+}
+
+/// The check of the packs after a different unit of the same pass.
+async fn second_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Unit> {
+    let handle = state.registry.open(id).await?;
+    let cfg = handle.validated_effective_config()?;
+    Ok(verify_unit(&handle, &cfg).await)
 }
 
 /// Heartbeats older than this are a departed host, not a stale one.

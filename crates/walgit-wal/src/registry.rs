@@ -9,6 +9,7 @@ use std::time::Instant;
 use dashmap::DashMap;
 use futures::StreamExt;
 use prost::Message;
+use tokio::sync::mpsc;
 use walgit_git::stop::task_failed;
 use walgit_git::{LocalRepo, ObjectFormat, RepoId};
 use walgit_proto::WAL_FORMAT_VERSION;
@@ -23,6 +24,20 @@ use crate::store_proto::get_message;
 
 #[cfg(test)]
 mod evict_tests;
+
+/// Failed reads that wait for the task of the server. A full channel drops a read,
+/// because a later read of the same pack comes again.
+const FAILED_READS: usize = 64;
+
+/// A read of a pack or of its index that failed on this host.
+#[derive(Debug)]
+pub struct FailedRead {
+    pub repo: RepoId,
+    pub pack: String,
+    pub key: String,
+    /// The first byte that the store did not give.
+    pub offset: u64,
+}
 
 pub struct Registry {
     store: DynStore,
@@ -41,6 +56,9 @@ pub struct Registry {
     /// Start of this registry. After a restart no directory has a handle, so the
     /// cache cleanup gives each one an idle period before it removes it.
     started: Instant,
+    failed_reads: mpsc::Sender<FailedRead>,
+    /// The server takes it one time.
+    failed_reads_out: parking_lot::Mutex<Option<mpsc::Receiver<FailedRead>>>,
     /// Runs in the cleanup between the list of the idle repositories and the first gate.
     #[cfg(test)]
     after_idle_list: crate::handle::TestHook,
@@ -81,6 +99,7 @@ impl Registry {
     pub fn new(store: DynStore, cfg: Arc<walgit_config::Config>) -> Arc<Self> {
         let cache_root = cfg.cache.dir.clone();
         let blocks = crate::remote::BlockCache::new(cfg.cache.remote_block_bytes.as_u64());
+        let (failed_reads, failed_reads_out) = mpsc::channel(FAILED_READS);
         Arc::new(Registry {
             store,
             cfg,
@@ -91,6 +110,8 @@ impl Registry {
             blocks,
             listing: tokio::sync::Mutex::new(None),
             started: Instant::now(),
+            failed_reads,
+            failed_reads_out: parking_lot::Mutex::new(Some(failed_reads_out)),
             #[cfg(test)]
             after_idle_list: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -114,6 +135,28 @@ impl Registry {
         &self.cfg
     }
 
+    pub fn take_failed_reads(&self) -> Option<mpsc::Receiver<FailedRead>> {
+        self.failed_reads_out.lock().take()
+    }
+
+    fn repo_store(&self, id: &RepoId) -> Prefixed {
+        let (repo, reads) = (id.clone(), self.failed_reads.clone());
+        let watch = move |key: &str, offset: u64| {
+            let file = key.strip_prefix(keys::WAL_DIR);
+            let Some((pack, "pack" | "idx")) = file.and_then(|f| f.rsplit_once('.')) else {
+                return;
+            };
+            // It never waits, because it runs in a request.
+            _ = reads.try_send(FailedRead {
+                repo: repo.clone(),
+                pack: pack.to_owned(),
+                key: key.to_owned(),
+                offset,
+            });
+        };
+        Prefixed::new(self.store.clone(), id.store_prefix()).watched(Arc::new(watch))
+    }
+
     /// Open an existing repo. Err(NotFound) if manifest.pb absent.
     pub async fn open(&self, id: &RepoId) -> Result<Arc<RepoHandle>, WalError> {
         // Every request that touches a repo goes through here: tag the
@@ -128,8 +171,7 @@ impl Registry {
             return Ok(h.clone());
         }
 
-        let prefix = id.store_prefix();
-        let prefixed = Prefixed::new(self.store.clone(), prefix);
+        let prefixed = self.repo_store(id);
 
         // Read manifest (NotFound if absent)
         let Some((meta, manifest)) = get_message::<Manifest>(&prefixed, keys::MANIFEST).await?
@@ -254,8 +296,7 @@ impl Registry {
             return Ok(h.clone());
         }
 
-        let prefix = id.store_prefix();
-        let prefixed = Prefixed::new(self.store.clone(), prefix);
+        let prefixed = self.repo_store(id);
 
         // Create manifest with PutMode::Create
         let manifest = Manifest {

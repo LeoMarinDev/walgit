@@ -78,6 +78,9 @@ pub struct FaultPlan {
     /// `get` reports the size 0, as S3 and GCS do for an answer without a `Content-Length`.
     /// Honours `only_keys`.
     pub no_length: bool,
+    /// `get` gives no byte at or after this offset, as `MinIO` does for a damaged object:
+    /// an error, or a body that ends early. `head` stays good. Honours `only_keys`.
+    pub unreadable_from: Option<u64>,
     /// The op's future never completes.
     pub p_hang: f64,
     /// Every op hangs forever (hard partition). Pending ops keep hanging.
@@ -511,12 +514,14 @@ impl ObjectStore for FaultStore {
 
     async fn get(&self, key: &str, opts: GetOptions) -> Result<GetResult> {
         let conditional = opts.if_none_match.is_some();
-        let (late, no_length) = {
+        let start = opts.range.as_ref().map_or(0, |r| r.start);
+        let (late, no_length, unreadable_from) = {
             let plan = self.plan();
             let in_scope = Self::in_scope(&plan, key);
             (
                 plan.delay_after.filter(|_| in_scope),
                 plan.no_length && in_scope,
+                plan.unreadable_from.filter(|_| in_scope),
             )
         };
         let mut r = self.get_inner(key, opts, conditional).await;
@@ -524,6 +529,18 @@ impl ObjectStore for FaultStore {
             && no_length
         {
             meta.size = 0;
+        }
+        if let Some(from) = unreadable_from {
+            r = match r {
+                Ok(GetResult::Object { meta, body }) if start < from => {
+                    let left = usize::try_from(from - start).unwrap_or(usize::MAX);
+                    let msg = format!("fault-store: no byte of {key} from {from}");
+                    let body = truncate_stream(body, left, msg);
+                    Ok(GetResult::Object { meta, body })
+                }
+                Ok(GetResult::Object { .. }) => Err(self.retryable("get", key, "in")),
+                other => other,
+            };
         }
         self.land_in_flight(key).await;
         if let Some(d) = late {
@@ -788,5 +805,60 @@ mod tests {
         link.set(FaultPlan::black_hole());
         let r = tokio::time::timeout(Duration::from_millis(50), link.head("k")).await;
         assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_watched_store_reports_each_failed_read_one_time() {
+        let link = FaultStore::new(MemoryStore::shared(), "a", 1);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let watch: crate::ReadWatch =
+            Arc::new(move |key: &str, at: u64| log.lock().push((key.to_owned(), at)));
+        let store = crate::Prefixed::new(link.clone(), "r/").watched(watch.clone());
+        let put = store.put_bytes("k", vec![7; 100], PutMode::Create);
+        put.await.unwrap();
+        let read = async |store: &crate::Prefixed, key: &str, opts: GetOptions| {
+            store.get(key, opts).await?.bytes().await.map(drop)
+        };
+        let range = |range| GetOptions {
+            range: Some(range),
+            ..Default::default()
+        };
+        let other = GetOptions {
+            if_match: Some(Version::new("other")),
+            ..Default::default()
+        };
+        // Good reads, a lost condition, and a body that the reader drops.
+        read(&store, "k", GetOptions::default()).await.unwrap();
+        read(&store, "k", range(10..30)).await.unwrap();
+        assert!(read(&store, "k", other).await.is_err());
+        link.set(FaultPlan {
+            unreadable_from: Some(40),
+            ..Default::default()
+        });
+        drop(store.get("k", GetOptions::default()).await.unwrap());
+        assert!(read(&store.unwatched(), "k", range(50..60)).await.is_err());
+        assert!(seen.lock().is_empty());
+
+        assert!(read(&store, "k", GetOptions::default()).await.is_err());
+        assert!(read(&store, "k", range(50..60)).await.is_err());
+        assert!(read(&store, "none", GetOptions::default()).await.is_err());
+        // A body that ends early without an error.
+        let short = futures::stream::iter([Ok(Bytes::from_static(b"abc"))]);
+        let body = crate::watch_body(Box::pin(short), watch.clone(), "short".into(), 0, 5);
+        assert_eq!(body.count().await, 1);
+        // A reader that continues after the error.
+        let error = StoreError::Retryable(anyhow::anyhow!("no more bytes"));
+        let failed = futures::stream::iter([Ok(Bytes::from_static(b"ab")), Err(error)]);
+        let body = crate::watch_body(Box::pin(failed), watch, "failed".into(), 0, 5);
+        assert_eq!(body.count().await, 2);
+        let expected = [
+            ("k", 40),
+            ("k", 50),
+            ("none", 0),
+            ("short", 3),
+            ("failed", 2),
+        ];
+        assert_eq!(*seen.lock(), expected.map(|(key, at)| (key.to_owned(), at)));
     }
 }

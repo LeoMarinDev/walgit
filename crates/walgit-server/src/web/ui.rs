@@ -737,7 +737,11 @@ async fn overview(
     // The audit verdict lives in the store (`fsck.pb`, written by whichever maintainer ran it),
     // not in this instance's task memory.
     let fsck_report = crate::ops::read_fsck(&handle).await.ok().flatten();
-    let deep = match &fsck_report {
+    let checks = crate::pack_checks::read(&handle).await;
+    let checks = checks.map(|(checks, _)| checks).unwrap_or_default();
+    let damaged = crate::pack_checks::damaged(&manifest, &checks);
+    let unreadable = crate::pack_checks::unreadable(&manifest, &checks);
+    let mut deep = match &fsck_report {
         Some(r) => {
             let when =
                 r.at.as_ref()
@@ -769,6 +773,14 @@ async fn overview(
         }
         None => "never audited".into(),
     };
+    if !manifest.packs.is_empty() {
+        let all = manifest.packs.len();
+        let read = all - crate::pack_checks::due(&manifest, &checks).len();
+        let (damaged, unreadable) = (damaged.len(), unreadable.len());
+        deep = format!(
+            "{deep}; packs in the store: {read} of {all} read, {damaged} damaged, {unreadable} not readable"
+        );
+    }
     let fsck_every = ecfg.maintenance.fsck_interval;
     if fsck_report.is_none() && manifest.head_seq > 0 {
         suggestions.push(Suggestion {
@@ -812,8 +824,41 @@ async fn overview(
                 auto: None,
             }
         });
+    } else if let Some(full) = checks.full_audit.as_ref().filter(|a| a.problems > 0) {
+        issues.push(format!(
+            "the last full audit found {} problem(s) at seq {}",
+            full.problems, full.seq
+        ));
+        suggestions.push(Suggestion {
+            op: "fsck",
+            params: None,
+            reason: "an audit with connectivity=1 cannot confirm the content; only a clean full \
+                     audit ends this finding"
+                .into(),
+            auto: None,
+        });
     }
-    let status = if issues.iter().any(|i| i.starts_with("last fsck found")) {
+    for pack in &damaged {
+        issues.push(format!(
+            "pack {} in the store is damaged: {} ({})",
+            pack.checksum, pack.damage, pack.host
+        ));
+    }
+    if !damaged.is_empty() {
+        suggestions.push(Suggestion {
+            op: "verify-packs",
+            params: None,
+            reason: "after the object is restored, this check ends the finding".into(),
+            auto: None,
+        });
+    }
+    for (pack, failure) in &unreadable {
+        issues.push(format!(
+            "the store cannot read pack {}: {} from byte {}: {} ({})",
+            pack.checksum, failure.key, failure.offset, failure.error, pack.host
+        ));
+    }
+    let status = if !damaged.is_empty() || issues.iter().any(|i| i.starts_with("last fsck found")) {
         "error"
     } else if !issues.is_empty() {
         "degraded"

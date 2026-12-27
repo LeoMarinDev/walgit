@@ -330,18 +330,66 @@ impl<T: ObjectStore + ?Sized> ObjectStoreExt for T {}
 
 pub type DynStore = Arc<dyn ObjectStore>;
 
+/// Gets the key and the first missing byte of each read that failed.
+pub type ReadWatch = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
+/// Reports one time, at an error of the body or at an end before `end`.
+fn watch_body(
+    mut body: ByteStream,
+    watch: ReadWatch,
+    key: String,
+    mut at: u64,
+    end: u64,
+) -> ByteStream {
+    let mut watch = Some(watch);
+    Box::pin(futures::stream::poll_fn(move |cx| {
+        let next = std::task::ready!(body.as_mut().poll_next(cx));
+        let failed = match &next {
+            Some(Ok(bytes)) => {
+                at += bytes.len() as u64;
+                false
+            }
+            Some(Err(_)) => true,
+            None => at < end,
+        };
+        if failed && let Some(watch) = watch.take() {
+            watch(&key, at);
+        }
+        std::task::Poll::Ready(next)
+    }))
+}
+
 /// A store scoped to a key prefix (e.g. one repository). All keys are relative.
 #[derive(Clone)]
 pub struct Prefixed {
     inner: DynStore,
     prefix: Arc<str>,
+    watch: Option<ReadWatch>,
 }
 
 impl Prefixed {
     pub fn new(inner: DynStore, prefix: impl Into<Arc<str>>) -> Self {
         let prefix: Arc<str> = prefix.into();
         debug_assert!(prefix.is_empty() || prefix.ends_with('/'));
-        Prefixed { inner, prefix }
+        Prefixed {
+            inner,
+            prefix,
+            watch: None,
+        }
+    }
+    /// The same store, with an observer of the failed reads.
+    #[must_use]
+    pub fn watched(mut self, watch: ReadWatch) -> Self {
+        self.watch = Some(watch);
+        self
+    }
+    /// The same store without the observer.
+    #[must_use]
+    pub fn unwatched(&self) -> Self {
+        Prefixed {
+            watch: None,
+            ..self.clone()
+        }
     }
     pub fn prefix(&self) -> &str {
         &self.prefix
@@ -388,6 +436,7 @@ impl ObjectStore for Prefixed {
         } else {
             tracing::Span::none()
         };
+        let range = opts.range.clone();
         let result = if instrument {
             self.inner
                 .get(&full_key, opts)
@@ -417,13 +466,33 @@ impl ObjectStore for Prefixed {
                 span.record("error", tracing::field::display(e));
             }
         }
+        let start = range.as_ref().map_or(0, |r| r.start);
         match result {
-            Ok(GetResult::Object { meta, body }) => Ok(GetResult::Object {
-                meta: self.strip(meta),
-                body,
-            }),
+            Ok(GetResult::Object { meta, body }) => {
+                let body = match &self.watch {
+                    Some(watch) => {
+                        // The size 0 means that the store gave no size.
+                        let end = range.map_or(meta.size, |r| r.end.min(meta.size));
+                        watch_body(body, watch.clone(), key.to_owned(), start, end)
+                    }
+                    None => body,
+                };
+                Ok(GetResult::Object {
+                    meta: self.strip(meta),
+                    body,
+                })
+            }
             Ok(GetResult::NotModified { version }) => Ok(GetResult::NotModified { version }),
-            Err(e) => Err(e),
+            Err(e) => {
+                // A lost condition is an answer of the store and no failed read.
+                if let Some(watch) = &self.watch
+                    && !e.is_precondition_failed()
+                    && !e.is_conflict()
+                {
+                    watch(key, start);
+                }
+                Err(e)
+            }
         }
     }
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>> {

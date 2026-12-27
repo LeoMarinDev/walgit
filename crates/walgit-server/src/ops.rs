@@ -67,6 +67,14 @@ pub const OPS: &[OpSpec] = &[
         mutating: false,
     },
     OpSpec {
+        id: "verify-packs",
+        label: "Verify packs",
+        description: "Read each live pack in the object store and compare it with its checksums. Needs no local \
+                      copy. Records the result at pack-checks.pb. due=1 reads only packs that no check read to the end.",
+        params: &["due"],
+        mutating: false,
+    },
+    OpSpec {
         id: "repair",
         label: "Repair",
         description: "Fetch the objects the last fsck found missing from upstream.git and publish them \
@@ -422,6 +430,15 @@ async fn run(
                 elapsed_secs: t0.elapsed().as_secs_f64(),
                 repaired_seq: 0,
             };
+            if !connectivity {
+                let audit = walgit_proto::v1::FullAudit {
+                    seq,
+                    at: fsck.at,
+                    host: fsck.host.clone(),
+                    problems: verdict.problems,
+                };
+                crate::pack_checks::save_full_audit(&handle, &audit).await?;
+            }
             handle
                 .store()
                 .put_bytes(
@@ -454,6 +471,10 @@ async fn run(
             } else {
                 Err(summary)
             }
+        }
+        "verify-packs" => {
+            let host = crate::maintain::host_name(state);
+            crate::pack_checks::run(&host, &handle, flag(params, "due"), log).await
         }
         "repair" => {
             // Desired state: every object reachable from refs is in a live pack.

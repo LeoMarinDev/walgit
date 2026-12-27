@@ -142,6 +142,7 @@ machines whose "disk" is 20 GiB of tmpfs, next to a long tail of small repositor
 | `cache/api/v1/<sha1>.json` | Shared render cache of immutable web API answers. |
 | `policy.json` | Per-repo push policy (rule language, not on the WAL). `docs/POLICY.md`. Missing = allow-all, except for a host `[policy] baseline`, which applies to every repository as well. |
 | `fsck.pb` | Last connectivity audit (`FsckReport`), written by the maintainer's `fsck` unit, consumed by `repair` (`docs/INTEGRITY.md`). Excludes permitted absent blobs (D50). |
+| `pack-checks.pb` | Results of the content checks of the live packs and of the last full audit (`PackChecks`). CAS. A new check can make it again (`docs/INTEGRITY.md`, D63). |
 | `absent/<sha256>.pb` | Immutable list of the blobs that the repository permits to be absent, with the content ranges and the path list (D50). The manifest names the current one. |
 | `events/cursor.json` | Durable acknowledged WAL sequence of the events bridge; advanced only after the webhook acknowledged (D32). |
 | `lfs/objects/<aa>/<bb>/<oid>` | LFS objects (sha256-addressed, immutable). Missing ones can be read through from `upstream.lfs` and persisted (`docs/LFS.md`). |
@@ -688,6 +689,32 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   the full text of each notice at DEBUG, and of each line of an op also at INFO.
   - **Rejected.** A cut in each reader: a new reader can miss it, and the memory keeps the full text. A limit for
     the error in the outcome: it is not in the overview, and a client that waits needs the full cause.
+
+- **D63 (2026-12-27): A new pack and a failed read start the check of a pack.** Each automatic audit used
+  `connectivity=1`, which does not read the content of the files. It found no damaged file, and its clean report
+  replaced the finding of a full audit. The WAL entry that adds a pack is now the event: a live pack without a
+  record in `pack-checks.pb` is due. The unit `verify-packs` reads the pack and its index from the store, because
+  the store is the truth and each disk is a cache. So it needs no local copy. The set of due packs comes from the
+  manifest, so a restart or a time without a maintainer loses no event. No timer reads a clean pack again.
+  - **End of a finding.** The pack leaves the manifest, or a new check of the same pack is clean. No audit ends it.
+  - **Failed read.** A store with its own checksums gives an error or a short body for a damaged object, and no
+    wrong bytes. `Prefixed::get` sees each such read of the store client. A task outside of the request reads the
+    failed place a second time, and reads `manifest.pb` as a control. Only if the control is good, the record gets
+    `unreadable`, and the pack is due until a complete clean read. This finding is separate from `damage`.
+  - **Full audit.** Its result has its own record in the same object, because `git fsck` does not name the pack of
+    each problem. After a problem, each clean pack is due again.
+  - **Own object.** An older binary writes `fsck.pb` again without the new fields. It does not write
+    `pack-checks.pb`, so a mixed deploy loses no finding.
+  - **Limit.** Wrong bytes with a good status after a clean check give no event. Start `verify-packs` by hand after
+    an incident of the store.
+  - **Rejected for the check.** The finding in `fsck.pb` until a full audit is clean: the maintenance still finds no
+    damaged file. A full `git fsck` after each new pack: it reads all packs again. A check at each download: it
+    does not see a linked or a remote pack, and the first request waits for it. `verify-pack` on the local copy: it
+    checks the wrong copy. A consumer with a cursor on the WAL: one pack that nobody can read stops all later packs.
+  - **Rejected for a failed read.** One marker object for each pack: each pass needs a LIST or one GET for each
+    pack. Only the memory of the host: a maintainer on another host never sees it. A log entry for each failure:
+    the log grows with each failed request. A write in the request: the request waits, and an outage makes each
+    pack due.
 
 ## 5. Working rules
 
