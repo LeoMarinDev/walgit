@@ -7023,7 +7023,10 @@ async fn a_cache_cleanup_keeps_the_packs_of_a_unit() {
 async fn push_new_branch(damage: bool) -> anyhow::Result<String> {
     // An index of version 2: header, fanout table, IDs, checksums, offsets.
     const TABLES: usize = 8 + 256 * 4;
-    let server = Server::start_with_tweak(|_| {}).await.unwrap();
+    // The commit-graph task of the first push opens the packs again, maybe after the damage.
+    let server = Server::start_with_tweak(|c| c.git.commit_graph = false)
+        .await
+        .unwrap();
     server.put_repo("o", "panic").await.unwrap();
     let url = server.repo_url("o", "panic");
     let src = TestRepo::synthetic(1, 1).unwrap();
