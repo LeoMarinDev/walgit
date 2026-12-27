@@ -2735,3 +2735,39 @@ async fn a_sync_downloads_a_pack_without_its_index_again() -> Result<()> {
     drop(guard);
     Ok(())
 }
+
+/// `delete` removes the objects and the local directory after the manifest is
+/// gone. A `create` of the same name must not run next to it: the delete would
+/// take the objects or the directory of the new repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_waits_until_the_delete_of_the_same_name_ends() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let front = Instance::new(&truth, "front", 1, &|_| {});
+    let (id, _) = seed_pushes(&front, "again", 1).await?;
+    let keys = pack_keys(&*front.open(&id).await?);
+    // The manifest is gone at this point, so only the gate stops a `create`.
+    let gate = front.link.gate_next("delete", &keys[0]);
+    let (registry, name) = (front.registry.clone(), id.clone());
+    let delete = tokio::spawn(async move { registry.delete(&name).await });
+    tokio::time::timeout(STEP, gate.entered())
+        .await
+        .context("setup: the delete does not start")?;
+    let (registry, name) = (front.registry.clone(), id.clone());
+    let create =
+        tokio::spawn(async move { registry.create(&name, ObjectFormat::Sha1).await.map(drop) });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure!(!create.is_finished(), "the create did not wait");
+    gate.release();
+    let both = async { tokio::try_join!(delete, create) };
+    let (deleted, created) = tokio::time::timeout(STEP, both)
+        .await
+        .context("the delete or the create does not end")??;
+    deleted?;
+    created?;
+    let state = id.local_dir(&front.cfg.cache.dir).join("walgit-state.json");
+    ensure!(
+        state.is_file(),
+        "the delete took the directory of the new repository"
+    );
+    Ok(())
+}

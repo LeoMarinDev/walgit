@@ -25,7 +25,8 @@ pub struct Registry {
     cache_root: std::path::PathBuf,
     repos: DashMap<RepoId, Arc<RepoHandle>>,
     /// Per-repo single-flight guard for open/create so two concurrent first
-    /// requests never both `git init` / materialize the same repo.
+    /// requests never both `git init` / materialize the same repo. `delete`
+    /// holds it too, until the local directory is gone.
     opening: DashMap<RepoId, Arc<tokio::sync::Mutex<()>>>,
     /// Background task log + (repo, kind) locks for this instance.
     tasks: Arc<crate::tasks::Tasks>,
@@ -156,6 +157,10 @@ impl Registry {
     /// handle and the local copy. Err(NotFound) if the manifest does not exist.
     /// Other instances notice on their next freshness check (manifest GET -> 404).
     pub async fn delete(&self, id: &RepoId) -> Result<(), WalError> {
+        // Until the local directory is gone. A `create` of the same name would
+        // otherwise lose its new objects or its new directory to this removal.
+        let gate = self.opening.entry(id.clone()).or_default().clone();
+        let gate = gate.lock_owned().await;
         let prefixed = Prefixed::new(self.store.clone(), id.store_prefix());
         if get_message::<Manifest>(&prefixed, keys::MANIFEST)
             .await?
@@ -185,12 +190,17 @@ impl Registry {
             }
         }
         let local_dir = id.local_dir(&self.cache_root);
-        if local_dir.exists() {
-            tokio::fs::remove_dir_all(&local_dir)
-                .await
-                .map_err(WalError::Io)?;
-        }
-        Ok(())
+        // The guard moves into the task: if the client stops the request, the
+        // removal continues and the gate stays closed until its end.
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            match std::fs::remove_dir_all(&local_dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(WalError::Io(e)),
+                _ => Ok(()),
+            }
+        })
+        .await
+        .map_err(|e| WalError::Corrupt(format!("delete task: {e}")))?
     }
 
     /// CAS-create manifest.pb (`PutMode::Create`). Err(AlreadyExists) on 412.
