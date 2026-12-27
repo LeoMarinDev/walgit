@@ -371,8 +371,8 @@ pub async fn http_policy_validate(
 /// `POST …/policy/dry-run?last=N` body = policy JSON (empty body = the saved
 /// policy): evaluate it against the last N PUSH entries in the live log
 /// (principal + ref transaction as recorded) → per push, per ref: allowed or
-/// the denying rule. Force detection uses the local copy when objects are
-/// local, else "unknown" (treated as fast-forward).
+/// the denying rule. Force detection needs the objects, so a policy with a
+/// `protect` rule syncs the packs first; any other policy needs only the log.
 pub async fn http_policy_dry_run(
     st: &AppState,
     route: &RepoRoute,
@@ -411,6 +411,13 @@ pub async fn http_policy_dry_run(
         .filter(|e| e.kind() == walgit_proto::v1::EntryKind::Push && e.txn.is_some())
         .take(last)
         .collect();
+    // Without its objects, each fast-forward looks like a force push. The guard
+    // keeps the packs until the last check.
+    let _objects = if policy.has_protect() {
+        Some(h.sync().await.map_err(crate::smart::wal_err)?)
+    } else {
+        None
+    };
     let local = h.local();
     let mut results = Vec::new();
     let (mut allowed_n, mut denied_n) = (0usize, 0usize);

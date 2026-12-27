@@ -287,7 +287,8 @@ shape for the *would-be* effective config with `ok: true`, or `{ok: false, error
 `POST …/policy/validate` (body policy JSON) → `{ok, errors[], rules, groups, protect}`; `POST …/policy/dry-run?last=N`
 (body policy JSON, empty = the saved policy) → the policy evaluated against the last N PUSH entries of the live log
 (`{pushes, allowed, denied, results:[{seq,at,principal,atomic,refs:[{name,ok,reason,force}]}]}`; force = non-ancestor
-update when objects are local). SDK: `repo.settings.{get,put,delete,effective,history,describe,validate}`,
+update, computed only for a policy with a `protect` rule: the instance then syncs the packs first, like a push, and
+gives a 503 when they do not fit its cache). SDK: `repo.settings.{get,put,delete,effective,history,describe,validate}`,
 `repo.policy.{validate,dryRun}`.
 
 ### `GET /{owner}/{repo}/api/refs`

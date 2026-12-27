@@ -137,3 +137,46 @@ async fn protected_main_rejects_force_and_delete() -> TestResult {
     git_in(&src, &["push", "--force", "origin", "other:main"])?;
     Ok(())
 }
+
+async fn dry_run(server: &Server, policy: &'static str) -> anyhow::Result<serde_json::Value> {
+    let url = format!("{}/t/r/api/policy/dry-run?last=50", server.base_url);
+    let resp = reqwest::Client::new().post(url).body(policy).send().await?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await?;
+    assert_eq!(status, 200, "{body}");
+    Ok(body)
+}
+
+/// Without its objects, a fast-forward looks like a force push. A dry-run thus
+/// brings the packs, but only for a policy that asks for the force check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dry_run_without_local_packs_knows_a_fast_forward() -> TestResult {
+    let first = Server::start().await?;
+    first.put_repo("t", "r").await?;
+    let src = TestRepo::synthetic(2, 1)?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    git_in(
+        &src,
+        &["remote", "add", "origin", &first.repo_url("t", "r")],
+    )?;
+    git_in(&src, &["push", "origin", "main"])?;
+    git_in(&src, &["commit", "--allow-empty", "-m", "next"])?;
+    git_in(&src, &["push", "origin", "main"])?;
+
+    let front = first
+        .start_sibling_with(|c| c.wal.prefetch_packs = false)
+        .await?;
+    let id = walgit_git::RepoId::new("t", "r")?;
+    let handle = front.state.registry.open(&id).await?;
+    let body = dry_run(&front, r#"{"version": 1, "rules": []}"#).await?;
+    assert_eq!(body["pushes"], 2, "{body}");
+    let packs = handle.local().packs()?.len();
+    assert_eq!(packs, 0, "a dry-run without a force check brought packs");
+
+    let body = dry_run(&front, PROTECT_MAIN).await?;
+    assert_eq!(body["pushes"], 2, "{body}");
+    let newest = &body["results"][0]["refs"][0];
+    assert_eq!(newest["force"], false, "{body}");
+    assert_eq!(newest["ok"], true, "{body}");
+    Ok(())
+}
