@@ -103,6 +103,85 @@ mod planner_tests {
         });
     }
 
+    /// As `waits_for_blocking_thread`, but the first blocking call of `work` ends before the
+    /// thread is busy.
+    async fn waits_after_first_call<T>(work: impl Future<Output = T>) -> (bool, T) {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let _first = tokio::task::spawn_blocking(move || {
+            let _ = wait.recv();
+        });
+        let mut work = std::pin::pin!(work);
+        assert!(futures::poll!(work.as_mut()).is_pending());
+        drop(release);
+        waits_for_blocking_thread(work).await
+    }
+
+    fn one_blocking_thread() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    fn sample_journal(root: PathBuf) -> Journal {
+        Journal {
+            root,
+            manifest: vec![1, 2],
+            refs: vec![0, 10, 255],
+            policy: "policy".into(),
+            tuning: "tuning".into(),
+            selected: vec!["a".into()],
+            tier: 1,
+            global: true,
+            metadata: false,
+            receipts: Vec::new(),
+            request: 7,
+        }
+    }
+
+    #[test]
+    fn a_journal_read_does_not_block_a_worker() {
+        one_blocking_thread().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("r.json");
+            let stored = serde_json::to_vec(&sample_journal("/attempt".into())).unwrap();
+            std::fs::write(&path, &stored).unwrap();
+            let (waited, journal) = waits_after_first_call(read_journal(&path)).await;
+            assert_eq!(serde_json::to_vec(&journal.unwrap()).unwrap(), stored);
+            assert!(waited, "the parse ran on the worker");
+
+            std::fs::write(&path, "{").unwrap();
+            assert!(read_journal(&path).await.is_none());
+        });
+    }
+
+    #[test]
+    fn a_journal_save_does_not_block_a_worker() {
+        use std::os::unix::ffi::OsStringExt;
+        one_blocking_thread().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("o/r.json");
+            let journal = sample_journal("/attempt".into());
+            let expected = serde_json::to_vec(&journal).unwrap();
+            let journal = save_journal(&path, journal).await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            assert_eq!(serde_json::to_vec(&journal).unwrap(), expected);
+
+            let broken = sample_journal(OsString::from_vec(vec![0xff]).into());
+            let (waited, result) = waits_after_first_call(save_journal(&path, broken)).await;
+            let error = result.err().expect("a root that is not UTF-8");
+            assert!(error.is::<serde_json::Error>(), "{error:#}");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                expected,
+                "the old journal stays"
+            );
+            assert!(!path.with_extension("json.tmp").exists());
+            assert!(waited, "the conversion ran on the worker");
+        });
+    }
+
     #[test]
     fn count_trigger_does_not_rewrite_a_disproportionately_large_buffer() {
         let cfg = Config::default();
@@ -568,7 +647,8 @@ fn progress_for(journal: Option<&Journal>, request: u64) -> u32 {
 
 async fn read_journal(path: &Path) -> Option<Journal> {
     let bytes = tokio::fs::read(path).await.ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let journal = tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes).ok());
+    journal.await.map_err(task_failed).ok()?
 }
 
 fn journal_path(handle: &RepoHandle, cfg: &Config) -> PathBuf {
@@ -633,12 +713,18 @@ pub async fn sweep_scratch(cache: &Path) -> maintenance_input::Swept {
     }
 }
 
-async fn save_journal(path: &Path, journal: &Journal) -> anyhow::Result<()> {
+/// Gives the journal back, because a blocking thread owns it during the conversion to JSON.
+async fn save_journal(path: &Path, journal: Journal) -> anyhow::Result<Journal> {
     tokio::fs::create_dir_all(path.parent().context("journal parent")?).await?;
     let tmp = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp, serde_json::to_vec(journal)?).await?;
+    let made = tokio::task::spawn_blocking(move || {
+        let bytes = serde_json::to_vec(&journal)?;
+        Ok::<_, serde_json::Error>((journal, bytes))
+    });
+    let (journal, bytes) = made.await.map_err(task_failed)??;
+    tokio::fs::write(&tmp, bytes).await?;
     tokio::fs::rename(tmp, path).await?;
-    Ok(())
+    Ok(journal)
 }
 async fn compatible(
     journal: &Journal,
@@ -1065,7 +1151,7 @@ async fn run_unit(
             receipts: Vec::new(),
             request: *request,
         };
-        save_journal(&path, &journal).await?;
+        let journal = save_journal(&path, journal).await?;
         abort_after(handle, Phase::Prepared)?;
         (journal, current, physical)
     };
@@ -1099,7 +1185,7 @@ async fn run_unit(
             resources,
         )
         .await?;
-        save_journal(&path, &journal).await?;
+        journal = save_journal(&path, journal).await?;
         scoped = Some(classification);
     }
     for family in 0..physical.families.len() {
@@ -1129,7 +1215,7 @@ async fn run_unit(
             kind: kind as i32,
             outputs,
         });
-        save_journal(&path, &journal).await?;
+        journal = save_journal(&path, journal).await?;
         abort_after(handle, Phase::Step)?;
     }
     let finished = pack_segments::finish(physical).await?;
