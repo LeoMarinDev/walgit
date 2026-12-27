@@ -62,6 +62,9 @@ pub struct Registry {
     /// Runs in the cleanup between the list of the idle repositories and the first gate.
     #[cfg(test)]
     after_idle_list: crate::handle::TestHook,
+    /// Each handle that `open` makes gets this hook.
+    #[cfg(test)]
+    before_ref_write: crate::handle::TestHook,
     /// Runs in the cleanup under the gate of a directory without a handle.
     #[cfg(test)]
     before_directory_rename: crate::handle::TestHook,
@@ -115,6 +118,8 @@ impl Registry {
             #[cfg(test)]
             after_idle_list: parking_lot::Mutex::new(None),
             #[cfg(test)]
+            before_ref_write: parking_lot::Mutex::new(None),
+            #[cfg(test)]
             before_directory_rename: parking_lot::Mutex::new(None),
         })
     }
@@ -166,7 +171,8 @@ impl Registry {
             return Ok(h.clone());
         }
         let gate = self.opening.entry(id.clone()).or_default().clone();
-        let _g = gate.lock().await;
+        // A write of the refs owns a copy: no second `open` starts before its end.
+        let guard: crate::handle::WriteGuard = Arc::new(gate.lock_owned().await);
         if let Some(h) = self.repos.get(id) {
             return Ok(h.clone());
         }
@@ -214,12 +220,18 @@ impl Registry {
         let handle = Arc::new(handle);
         handle.set_self_arc(handle.clone());
 
+        #[cfg(test)]
+        {
+            *handle.before_ref_write.lock() = self.before_ref_write.lock().clone();
+        }
+
         // The manifest GET above is already fresh. Apply that exact value
         // directly instead of issuing a second manifest GET merely to learn
         // what we already hold. Cold open remains one manifest round, followed
         // by checkpoint/log objects in parallel/sequence as required.
         if state_is_behind {
-            crate::sync::apply_delta(&handle, &manifest, &manifest_version).await?;
+            crate::sync::apply_delta(&handle, &guard, &handle.manifest(), &manifest_version)
+                .await?;
         }
 
         if manifest.packs.is_empty() {

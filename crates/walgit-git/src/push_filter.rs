@@ -532,8 +532,12 @@ impl PushScratch {
         };
         let scratch = Arc::clone(self);
         // The present refs of the serving copy can be newer than the live packs.
-        let refs = received.view.refs_arc()?;
-        let view = blocking(move || scratch.open_view(scratch.result_dir(), refs)).await?;
+        let serving = received.view.clone();
+        let view = blocking(move || {
+            let refs = serving.refs_arc()?;
+            scratch.open_view(scratch.result_dir(), refs)
+        })
+        .await?;
         Ok(FilteredPack { view, pack, keep })
     }
 

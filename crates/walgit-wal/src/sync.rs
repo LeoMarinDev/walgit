@@ -467,60 +467,67 @@ pub(crate) async fn download_object(
     Ok(())
 }
 
-/// Apply the delta between the current local state and the new manifest.
-/// Downloads missing packs, replays log entries, applies ref transactions.
+/// Apply the delta between the current local state and the new manifest: the refs of the
+/// checkpoint and the log entries, never packs. All reads from the store come first. Then one
+/// blocking task makes all local changes, so a caller that goes away leaves no partial state.
 pub(crate) async fn apply_delta(
     handle: &super::handle::RepoHandle,
-    new_manifest: &Manifest,
+    guard: &super::handle::WriteGuard,
+    new_manifest: &Arc<Manifest>,
     new_version: &Version,
 ) -> Result<(), WalError> {
-    let local = &handle.local;
-    let current_state = handle.state.lock().clone();
-
-    // If we have a checkpoint and haven't loaded it yet, load its refs. Its
-    // packs are a subset of `Manifest.packs` and are reconciled below.
-    let checkpoint_seq = new_manifest.checkpoint.as_ref().map_or(0, |c| c.seq);
-    let need_checkpoint_load = checkpoint_seq > 0 && current_state.applied_seq < checkpoint_seq;
+    let applied_seq = handle.state.lock().applied_seq;
+    let head_seq = new_manifest.head_seq;
 
     // The checkpoint's times feed `first_state_time` / `refs_as_of`; old refs
     // carry none, the object always does.
     handle.learn_checkpoint_times().await?;
-    if need_checkpoint_load {
-        let cp = new_manifest
-            .checkpoint
-            .as_ref()
-            .ok_or_else(|| WalError::Corrupt("missing checkpoint descriptor".into()))?;
-        let snap =
-            crate::snapshots::checkpoint_snapshot(&handle.store, cp, &new_manifest.object_format)
-                .await?;
-        local.load_ref_snapshot(&snap)?;
-        handle.state.lock().applied_seq = checkpoint_seq;
-    }
-
-    // Replay log entries (refs, and superseded-pack bookkeeping) from
-    // applied_seq+1 to head_seq. Packs are never touched here.
-    let applied_seq = handle.state.lock().applied_seq;
-    let head_seq = new_manifest.head_seq;
-    if applied_seq < head_seq {
-        replay_log(handle, new_manifest, applied_seq, head_seq).await?;
-    }
-
-    {
-        let mut state = handle.state.lock();
-        state.manifest_version = Some(new_version.as_str().to_string());
-        let held = handle.manifest();
-        let ready = state.packs_ready()
-            && state.revision == held.revision
-            && held.packs == new_manifest.packs;
-        state.applied_seq = head_seq;
-        state.revision = new_manifest.revision;
-        if ready {
-            state.packs_revision = new_manifest.revision;
+    // The packs of the checkpoint are a subset of `Manifest.packs`; `reconcile_packs` gets them.
+    let checkpoint = new_manifest.checkpoint.as_ref();
+    let checkpoint = checkpoint.filter(|cp| cp.seq > applied_seq);
+    let from_seq = checkpoint.map_or(applied_seq, |cp| cp.seq);
+    let snapshot = match checkpoint {
+        Some(cp) => {
+            let format = &new_manifest.object_format;
+            Some(crate::snapshots::checkpoint_snapshot(&handle.store, cp, format).await?)
         }
-    }
-    crate::state::save_state(local.path(), &handle.state.lock().clone())?;
-    local.refresh_async().await?;
-    Ok(())
+        None => None,
+    };
+    let entries = if from_seq < head_seq {
+        read_log_entries(handle, new_manifest, from_seq, head_seq).await?
+    } else {
+        Vec::new()
+    };
+
+    let manifest = new_manifest.clone();
+    let version = new_version.clone();
+    let write = move |handle: &super::handle::RepoHandle| {
+        if let Some(snapshot) = snapshot {
+            handle.local.load_ref_snapshot(&snapshot)?;
+            handle.state.lock().applied_seq = from_seq;
+        }
+        apply_entries(handle, &entries)?;
+        {
+            let mut state = handle.state.lock();
+            state.manifest_version = Some(version.as_str().to_string());
+            let held = handle.manifest();
+            let ready = state.packs_ready()
+                && state.revision == held.revision
+                && held.packs == manifest.packs;
+            state.applied_seq = head_seq;
+            state.revision = manifest.revision;
+            if ready {
+                state.packs_revision = manifest.revision;
+            }
+        }
+        let state = handle.state.lock().clone();
+        crate::state::save_state(handle.local.path(), &state)?;
+        handle.local.refresh()?;
+        // Under the same guard: nobody can pair the new refs with the old manifest.
+        handle.adopt_manifest(manifest, version);
+        Ok::<(), WalError>(())
+    };
+    handle.write_refs(guard, write).await
 }
 
 /// Make the local pack set match `manifest.packs`: download what is missing
@@ -962,13 +969,14 @@ pub(crate) async fn maintain_commit_graph(
     }
 }
 
-/// Replay log entries in (`from_seq`, `to_seq`] from the manifest's log segments.
-pub(crate) async fn replay_log(
+/// Read the log entries in (`from_seq`, `to_seq`] from the manifest's log segments, in their
+/// sequence.
+async fn read_log_entries(
     handle: &super::handle::RepoHandle,
     manifest: &Manifest,
     from_seq: u64,
     to_seq: u64,
-) -> Result<(), WalError> {
+) -> Result<Vec<LogEntry>, WalError> {
     let store = &handle.store;
 
     // Find segments that overlap (from_seq, to_seq]
@@ -1035,10 +1043,7 @@ pub(crate) async fn replay_log(
             *slot = Some(last);
         }
     }
-    let wanted: Vec<&LogEntry> = all.iter().collect();
-    apply_entries(handle, &wanted)?;
-
-    Ok(())
+    Ok(all)
 }
 
 /// Apply a batch of log entries to the local repo (refs level).
@@ -1047,10 +1052,8 @@ pub(crate) async fn replay_log(
 /// no `git update-ref`, so it works before the packs exist locally).
 /// COMPACT entries only record their superseded packs; `reconcile_packs`
 /// installs/removes packs against `Manifest.packs` on the next full sync.
-pub(crate) fn apply_entries(
-    handle: &super::handle::RepoHandle,
-    entries: &[&LogEntry],
-) -> Result<(), WalError> {
+/// Runs in `write_refs`, because it writes all refs.
+fn apply_entries(handle: &super::handle::RepoHandle, entries: &[LogEntry]) -> Result<(), WalError> {
     let local = &handle.local;
     let mut txns: Vec<&walgit_proto::v1::RefTransaction> = Vec::new();
     let mut supersedes: Vec<String> = Vec::new();
@@ -1087,7 +1090,8 @@ pub(crate) fn apply_entries(
 
 pub(crate) async fn materialize_from_scratch(
     handle: &super::handle::RepoHandle,
-    manifest: &Manifest,
+    guard: &super::handle::WriteGuard,
+    manifest: &Arc<Manifest>,
     version: &Version,
 ) -> Result<(), WalError> {
     let span = tracing::info_span!(
@@ -1101,7 +1105,7 @@ pub(crate) async fn materialize_from_scratch(
     handle.state.lock().applied_seq = 0;
 
     // Apply delta from scratch (checkpoint + all log entries), then packs.
-    apply_delta(handle, manifest, version)
+    apply_delta(handle, guard, manifest, version)
         .instrument(span.clone())
         .await?;
     reconcile_packs(handle, manifest, SyncLevel::Serve)

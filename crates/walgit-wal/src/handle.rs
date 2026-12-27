@@ -73,6 +73,11 @@ pub(crate) enum Eviction {
     Removed,
 }
 
+/// The lock that excludes each other writer of the local refs: `sync_mutex`, or the gate of
+/// `Registry::open` for a handle that nobody else has. A blocking write owns a copy, so the
+/// lock stays held until the write ends, also if the caller goes away.
+pub(crate) type WriteGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 pub struct RepoHandle {
     pub(crate) id: RepoId,
     pub(crate) local: LocalRepo,
@@ -83,7 +88,7 @@ pub struct RepoHandle {
     // guards are held across .await points (freshness check, apply_delta).
     pub(crate) rw: Arc<TokioRwLock<()>>,
     // Single in-flight sync.
-    pub(crate) sync_mutex: TokioMutex<()>,
+    pub(crate) sync_mutex: Arc<TokioMutex<()>>,
     /// Serializes pack reconciliation (downloads/links/removals). Held
     /// *without* `sync_mutex`/`rw.write`, so a refs-level request is never
     /// stuck behind a multi-GB materialization (only removals take the write
@@ -161,6 +166,9 @@ pub struct RepoHandle {
     /// Runs in `sync_level` between the pack phase and the read guard.
     #[cfg(test)]
     pub(crate) before_read_guard: TestHook,
+    /// Runs on the thread of `write_refs`, before the write.
+    #[cfg(test)]
+    pub(crate) before_ref_write: TestHook,
 }
 
 /// Delete each entry of `dir`. An absent directory is empty.
@@ -219,7 +227,7 @@ impl RepoHandle {
             store,
             cfg,
             rw: Arc::new(TokioRwLock::new(())),
-            sync_mutex: TokioMutex::new(()),
+            sync_mutex: Arc::new(TokioMutex::new(())),
             pack_mutex: Arc::new(TokioMutex::new(())),
             publish_gate: TokioMutex::new(()),
             manifest: PLRwLock::new(Arc::new(manifest)),
@@ -247,6 +255,8 @@ impl RepoHandle {
             remote: PLMutex::new(None),
             #[cfg(test)]
             before_read_guard: PLMutex::new(None),
+            #[cfg(test)]
+            before_ref_write: PLMutex::new(None),
         }
     }
 
@@ -655,8 +665,9 @@ impl RepoHandle {
     /// Revalidate immutable download membership without materializing pack data.
     /// Bucket existence alone never authorizes a pack or index download.
     pub async fn serves_pack_fresh(&self, checksum: &str) -> Result<bool, WalError> {
-        let _sync = self.sync_mutex.lock().await;
-        self.sync_locked_inner(&tracing::Span::current()).await?;
+        let guard = self.lock_sync().await;
+        self.sync_locked_inner(&guard, &tracing::Span::current())
+            .await?;
         Ok(self.manifest().serves_pack(checksum))
     }
 
@@ -856,24 +867,52 @@ impl RepoHandle {
         }
     }
 
+    /// Takes `sync_mutex` for a caller that can write the local refs.
+    pub(crate) async fn lock_sync(&self) -> WriteGuard {
+        let guard = crate::lockwait::timed(
+            "sync_mutex",
+            &self.id,
+            self.cfg.telemetry.lock_wait_warn,
+            || self.sync_mutex.clone().try_lock_owned().ok(),
+            self.sync_mutex.clone().lock_owned(),
+        )
+        .await;
+        Arc::new(guard)
+    }
+
+    /// Changes the local refs on a blocking thread. The write continues after its caller goes
+    /// away, so it owns a copy of the guard. Put all changes that belong together into one
+    /// `write`. It must not wait for an async lock.
+    pub(crate) async fn write_refs<T: Send + 'static>(
+        &self,
+        guard: &WriteGuard,
+        write: impl FnOnce(&RepoHandle) -> Result<T, WalError> + Send + 'static,
+    ) -> Result<T, WalError> {
+        let handle = self.self_arc.get().cloned();
+        let handle = handle.ok_or_else(|| WalError::Corrupt("handle without registry".into()))?;
+        let guard = guard.clone();
+        let span = tracing::Span::current();
+        let done = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let _span = span.entered();
+            #[cfg(test)]
+            run_test_hook(&handle.before_ref_write);
+            write(&handle)
+        });
+        done.await.map_err(task_failed)?
+    }
+
     /// Manifest freshness check + ref state apply (never packs, never
     /// `rw.write()`: ref files and the gix handle are replaced atomically).
     async fn sync_refs_phase(&self, span: &tracing::Span) -> Result<(), WalError> {
         if self.freshness_ttl_active() {
             return Ok(());
         }
-        let _sync_guard = crate::lockwait::timed(
-            "sync_mutex",
-            &self.id,
-            self.cfg.telemetry.lock_wait_warn,
-            || self.sync_mutex.try_lock().ok(),
-            self.sync_mutex.lock(),
-        )
-        .await;
+        let guard = self.lock_sync().await;
         if self.freshness_ttl_active() {
             return Ok(());
         }
-        self.sync_locked_inner(span).await
+        self.sync_locked_inner(&guard, span).await
     }
 
     /// Make the local pack set match the plan for `level` (download / link /
@@ -1064,7 +1103,11 @@ impl RepoHandle {
 
     /// Freshness check + refs apply, with `sync_mutex` and the write lock held
     /// by the caller. Packs are never touched here (see `sync_packs_phase`).
-    pub(crate) async fn sync_locked_inner(&self, span: &tracing::Span) -> Result<(), WalError> {
+    pub(crate) async fn sync_locked_inner(
+        &self,
+        guard: &WriteGuard,
+        span: &tracing::Span,
+    ) -> Result<(), WalError> {
         let known = self.manifest_version.lock().clone();
         let outcome = crate::sync::freshness_check(&self.store, known.as_ref()).await?;
         match outcome {
@@ -1096,7 +1139,7 @@ impl RepoHandle {
                 }
                 span.record("changed", true);
                 let before = self.state.lock().applied_seq;
-                crate::sync::apply_delta(self, &manifest, &meta_version).await?;
+                crate::sync::apply_delta(self, guard, &manifest, &meta_version).await?;
                 span.record("entries_applied", manifest.head_seq.saturating_sub(before));
                 self.adopt_manifest(manifest, meta_version);
                 self.update_freshness();
@@ -1156,14 +1199,7 @@ impl RepoHandle {
 
     /// Force full re-materialize from store (repair).
     pub async fn rematerialize(&self) -> Result<(), WalError> {
-        let _sync_guard = crate::lockwait::timed(
-            "sync_mutex",
-            &self.id,
-            self.cfg.telemetry.lock_wait_warn,
-            || self.sync_mutex.try_lock().ok(),
-            self.sync_mutex.lock(),
-        )
-        .await;
+        let guard = self.lock_sync().await;
         let _pack_guard = crate::lockwait::timed(
             "pack_mutex",
             &self.id,
@@ -1184,9 +1220,10 @@ impl RepoHandle {
         crate::validate_manifest(&manifest)?;
 
         // Reset state and re-materialize
-        crate::sync::materialize_from_scratch(self, &manifest, &meta.version).await?;
+        let manifest = Arc::new(manifest);
+        crate::sync::materialize_from_scratch(self, &guard, &manifest, &meta.version).await?;
 
-        self.adopt_manifest(Arc::new(manifest), meta.version);
+        self.adopt_manifest(manifest, meta.version);
         self.last_freshness.lock().take();
 
         Ok(())

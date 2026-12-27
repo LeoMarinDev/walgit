@@ -256,8 +256,9 @@ impl RepoHandle {
     /// Revalidate and capture one committed manifest/token/refs/policy view.
     /// No pack materialization, and no refs lock survives the returned value.
     pub async fn publication_view(&self) -> Result<PublicationView, WalError> {
-        let _sync = self.sync_mutex.lock().await;
-        self.sync_locked_inner(&tracing::Span::current()).await?;
+        let guard = self.lock_sync().await;
+        self.sync_locked_inner(&guard, &tracing::Span::current())
+            .await?;
         let (manifest, version) = self.manifest_pair();
         let captured = manifest.clone();
         let refs = self

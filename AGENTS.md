@@ -742,7 +742,9 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
 - Keep this file current: append decisions with a number and a date; never delete history, replace it with the
   decision that superseded it.
 - **Never block the async runtime**: no blocking git/fs work (repack, midx, commit-graph, gix reopen, large
-  reads/copies) on a tokio worker — `spawn_blocking`; every `refresh()` on an async path is `refresh_async()`. Pack
+  reads/copies) on a tokio worker — `spawn_blocking`; every `refresh()` on an async path is `refresh_async()`. A
+  change of the local refs goes through `RepoHandle::write_refs`: its blocking task owns the lock, so the lock
+  outlives a caller that goes away. Pack
   materialization runs on the **bulk runtime** (`sync::on_bulk_runtime`). The runtime watchdog logs "async runtime
   stalled" with `inflight` and `tasks_running`: `inflight = 0` at a late tick ⇒ the platform paused the process,
   `inflight > 0` ⇒ a real stall — look at `lock_wait_max_ms` and `walgit_lock_wait_seconds{lock}`. Bulk bytes never

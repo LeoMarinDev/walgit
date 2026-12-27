@@ -3182,3 +3182,63 @@ async fn other_work_on_all_refs_does_not_block_a_worker() -> TestResult {
     assert_eq!([web, follow, prewarm], [true; 3], "web, follow, prewarm");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn local_ref_writes_do_not_block_a_worker() -> TestResult {
+    use walgit_proto::v1::{RefTransaction, RefUpdate};
+    // The commit-graph task of a push also starts git, which reads the refs.
+    let upstream = Server::start_with_tweak(|cfg| cfg.git.commit_graph = false).await?;
+    upstream.put_repo("t", "r").await?;
+    let url = upstream.repo_url("t", "r");
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["push", &url, "HEAD:refs/heads/main"])?;
+    let id = git_in(&src, &["rev-parse", "HEAD"])?.trim().to_string();
+    let server = upstream
+        .start_sibling_with(|cfg| {
+            cfg.git.commit_graph = false;
+            cfg.wal.prefetch_packs = false;
+        })
+        .await?;
+    let repo = walgit_git::RepoId::new("t", "r")?;
+    let repo = server.state.registry.open(&repo).await?;
+    drop(repo.sync().await?);
+    let packed = repo.local().path().join("packed-refs");
+    let has = |name: &str| -> anyhow::Result<bool> {
+        let refs = repo.local().refs_arc()?;
+        Ok(refs.refs.iter().any(|r| r.name == name))
+    };
+
+    git_in(&src, &["push", &url, "HEAD:refs/heads/next"])?;
+    // The body of a test does not run on a worker, so the sync needs its own task. The task
+    // must start after the stop is in place.
+    let handle = repo.clone();
+    let work = async {
+        let sync = tokio::spawn(async move {
+            drop(handle.sync_refs().await?);
+            anyhow::Ok(())
+        });
+        sync.await
+    };
+    let (sync, done) = serves_during_ref_read(&server, &packed, work).await?;
+    done??;
+    assert!(has("refs/heads/next")?, "the sync wrote no ref");
+
+    // The pack phase can read the refs. It must end before the next stop.
+    drop(repo.sync().await?);
+    let update = RefUpdate {
+        name: "refs/heads/third".into(),
+        new_oid: id,
+        ..Default::default()
+    };
+    let txn = RefTransaction {
+        updates: vec![update],
+        ..Default::default()
+    };
+    let work = repo.publish_ref_update(txn, std::collections::HashMap::new());
+    let (publish, done) = serves_during_ref_read(&server, &packed, work).await?;
+    assert!(done?.per_ref.iter().all(|(_, result)| result.is_ok()));
+    assert!(has("refs/heads/third")?, "the publish wrote no ref");
+
+    assert_eq!([sync, publish], [true; 2], "sync, publish");
+    Ok(())
+}

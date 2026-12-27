@@ -429,3 +429,127 @@ async fn a_ref_read_without_its_caller_keeps_the_packs() -> Result<()> {
     ensure!(!f.has_pack(), "the packs stay after the read");
     Ok(())
 }
+
+const NEXT: &str = "refs/heads/next";
+
+async fn add_ref(handle: &RepoHandle, head: &str) -> Result<()> {
+    let update = RefUpdate {
+        name: NEXT.into(),
+        new_oid: head.into(),
+        ..Default::default()
+    };
+    let txn = RefTransaction {
+        updates: vec![update],
+        ..Default::default()
+    };
+    let done = handle.publish_ref_update(txn, HashMap::new()).await?;
+    ensure!(done.per_ref.iter().all(|(_, r)| r.is_ok()), "no new ref");
+    Ok(())
+}
+
+fn has_ref(local: &LocalRepo, name: &str) -> Result<bool> {
+    Ok(local.refs_arc()?.refs.iter().any(|r| r.name == name))
+}
+
+/// Stops the first write of the refs until the drop of the sender.
+fn stop_write(
+    hook: &crate::handle::TestHook,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (started, start) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let stop = parking_lot::Mutex::new(Some((started, wait)));
+    set_hook(hook, move || {
+        let Some((started, wait)) = stop.lock().take() else {
+            return;
+        };
+        let _ = started.send(());
+        let _ = wait.recv_timeout(LIMIT);
+    });
+    (start, release)
+}
+
+#[tokio::test]
+async fn a_publish_writes_the_refs_on_a_blocking_thread() -> Result<()> {
+    let f = Fixture::new(Duration::ZERO).await?;
+    let handle = f.reader.open(&f.id).await?;
+    let seen = Arc::new(parking_lot::Mutex::new(None));
+    let (slot, local) = (seen.clone(), handle.local().clone());
+    set_hook(&handle.before_ref_write, move || {
+        let early = has_ref(&local, NEXT).unwrap_or(true);
+        slot.lock()
+            .get_or_insert((std::thread::current().id(), early));
+    });
+    add_ref(&handle, &f.head).await?;
+    let (thread, early) = seen.lock().take().context("the hook did not run")?;
+    // This runtime has one thread for all async work.
+    ensure!(thread != std::thread::current().id(), "a write on a worker");
+    ensure!(!early, "the ref was there before the blocking write");
+    ensure!(has_ref(handle.local(), NEXT)?, "the publish wrote no ref");
+    Ok(())
+}
+
+/// The caller can go away during the write, for example at the limit of a request.
+#[tokio::test]
+async fn a_sync_without_its_caller_keeps_the_lock_until_the_refs_are_written() -> Result<()> {
+    let f = Fixture::new(Duration::ZERO).await?;
+    let handle = f.reader.open(&f.id).await?;
+    let cache = tempfile::tempdir()?;
+    let writer = registry(&f.store, cache.path(), Duration::ZERO);
+    let writer = writer.open(&f.id).await?;
+    // `git update-ref` needs the object of the new ref.
+    drop(writer.sync().await?);
+    add_ref(&writer, &f.head).await?;
+    let head_seq = writer.manifest().head_seq;
+
+    let (start, release) = stop_write(&handle.before_ref_write);
+    let reader = handle.clone();
+    let caller = tokio::spawn(async move { reader.sync_refs().await.map(drop) });
+    tokio::time::timeout(LIMIT, start).await??;
+    caller.abort();
+    let stopped = tokio::time::timeout(LIMIT, caller).await?;
+    ensure!(
+        stopped.is_err_and(|e| e.is_cancelled()),
+        "the write blocked its caller"
+    );
+    ensure!(
+        handle.sync_mutex.try_lock().is_err(),
+        "the lock is free during the write"
+    );
+
+    drop(release);
+    let _sync = tokio::time::timeout(LIMIT, handle.sync_mutex.lock()).await?;
+    ensure!(has_ref(handle.local(), NEXT)?, "the write did not end");
+    let seqs = (handle.applied_seq(), handle.manifest().head_seq);
+    ensure!(seqs == (head_seq, head_seq), "old state: {seqs:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_open_without_its_caller_keeps_the_gate_until_the_refs_are_written() -> Result<()> {
+    let f = Fixture::new(Duration::ZERO).await?;
+    let cache = tempfile::tempdir()?;
+    let opener = registry(&f.store, cache.path(), Duration::ZERO);
+    let (start, release) = stop_write(&opener.before_ref_write);
+    let (first, id) = (opener.clone(), f.id.clone());
+    let caller = tokio::spawn(async move { first.open(&id).await.map(drop) });
+    tokio::time::timeout(LIMIT, start).await??;
+    caller.abort();
+    let stopped = tokio::time::timeout(LIMIT, caller).await?;
+    ensure!(
+        stopped.is_err_and(|e| e.is_cancelled()),
+        "the write blocked its caller"
+    );
+    let gate = opener.opening.entry(f.id.clone()).or_default().clone();
+    ensure!(
+        gate.try_lock().is_err(),
+        "the gate is open during the write"
+    );
+
+    drop(release);
+    let handle = tokio::time::timeout(LIMIT, opener.open(&f.id)).await??;
+    ensure!(has_ref(handle.local(), "refs/heads/main")?, "no refs");
+    Ok(())
+}

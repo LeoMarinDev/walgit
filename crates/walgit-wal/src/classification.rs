@@ -589,11 +589,17 @@ impl RepoHandle {
                 },
             };
             if let Some((committed, version)) = committed {
-                let _sync = self.sync_mutex.lock().await;
+                let guard = self.lock_sync().await;
                 let applied = self.state.lock().applied_seq;
                 if committed.head_seq > seq
                     && applied < committed.head_seq
-                    && let Err(e) = crate::sync::apply_delta(self, &committed, &version).await
+                    && let Err(e) = crate::sync::apply_delta(
+                        self,
+                        &guard,
+                        &Arc::new(committed.clone()),
+                        &version,
+                    )
+                    .await
                 {
                     tracing::warn!(repo = %self.id, seq, error = %e, "landed seal catch-up failed; next sync repairs it");
                     self.manifest_version.lock().take();

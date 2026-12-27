@@ -643,9 +643,9 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         let (manifest, known_version, mut working_refs) = {
             let _sync = handle.sync_mutex.lock().await;
             let (manifest, version) = handle.manifest_pair();
-            let refs = match handle.local.ref_view() {
+            let refs = match handle.read_refs(walgit_git::LocalRepo::ref_view).await {
                 Ok(v) => v,
-                Err(e) => return finish_all_errors(batch, WalError::from(e)),
+                Err(e) => return finish_all_errors(batch, e),
             };
             (manifest, version, refs)
         };
@@ -956,38 +956,38 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             // here produced a durable push that git reported as failed — "0 winners", commit fetchable.)
             let mut local_ok = true;
             {
-                let _sync_guard = crate::lockwait::timed(
-                    "sync_mutex",
-                    &handle.id,
-                    handle.cfg.telemetry.lock_wait_warn,
-                    || handle.sync_mutex.try_lock().ok(),
-                    handle.sync_mutex.lock(),
-                )
-                .await;
+                let guard = handle.lock_sync().await;
                 let applied_seq = handle.state.lock().applied_seq;
-                let already_applied = applied_seq >= last_seq;
-                if applied_seq < committed.head_seq
-                    && committed.head_seq > last_seq
-                    && let Err(e) = crate::sync::apply_delta(handle, &committed, &version).await
-                {
-                    tracing::warn!(error = %e, "landed push catch-up failed; next sync repairs it");
-                    local_ok = false;
-                }
-                for (req, _) in batch
-                    .iter()
-                    .zip(&verified)
-                    .filter(|(_, v)| v.valid && !already_applied && committed.head_seq == last_seq)
-                {
-                    if let Err(e) = handle.local.apply_ref_txn(&req.txn, false) {
-                        tracing::warn!(repo = %handle.id, seq = last_seq, error = %e, "published (CAS ok), but applying the ref txn to the local copy failed; the next sync replays it");
-                        metrics::counter!("walgit_publish_local_apply_failed_total").increment(1);
+                if committed.head_seq > last_seq && applied_seq < committed.head_seq {
+                    let manifest = Arc::new(committed.clone());
+                    if let Err(e) =
+                        crate::sync::apply_delta(handle, &guard, &manifest, &version).await
+                    {
+                        tracing::warn!(error = %e, "landed push catch-up failed; next sync repairs it");
                         local_ok = false;
-                        break;
                     }
-                }
-                if local_ok && let Err(e) = handle.local.refresh_async().await {
-                    tracing::warn!(repo = %handle.id, seq = last_seq, error = %e, "published (CAS ok), but refreshing the local copy failed; the next sync repairs it");
-                    local_ok = false;
+                } else if committed.head_seq == last_seq && applied_seq < last_seq {
+                    let valid = batch.iter().zip(&verified).filter(|(_, v)| v.valid);
+                    let txns: Vec<RefTransaction> = valid.map(|(req, _)| req.txn.clone()).collect();
+                    let write = move |handle: &RepoHandle| {
+                        for txn in &txns {
+                            if let Err(e) = handle.local.apply_ref_txn(txn, false) {
+                                tracing::warn!(repo = %handle.id, seq = last_seq, error = %e, "published (CAS ok), but applying the ref txn to the local copy failed; the next sync replays it");
+                                metrics::counter!("walgit_publish_local_apply_failed_total")
+                                    .increment(1);
+                                return Ok(false);
+                            }
+                        }
+                        handle.local.refresh()?;
+                        Ok::<bool, WalError>(true)
+                    };
+                    local_ok = match handle.write_refs(&guard, write).await {
+                        Ok(applied) => applied,
+                        Err(e) => {
+                            tracing::warn!(repo = %handle.id, seq = last_seq, error = %e, "published (CAS ok), but refreshing the local copy failed; the next sync repairs it");
+                            false
+                        }
+                    };
                 }
                 // Test hook: widen the gap between the two local-commit steps (harmless in this order
                 // and under this lock; the poison window with the steps reversed and no lock).
@@ -1374,11 +1374,13 @@ pub(crate) async fn publish_compact_classified(
             if let Some(record) = &new_record {
                 record.log_published(handle, seq);
             }
-            let _sync = handle.sync_mutex.lock().await;
+            let guard = handle.lock_sync().await;
             let applied_seq = handle.state.lock().applied_seq;
             if committed.head_seq > seq
                 && applied_seq < committed.head_seq
-                && let Err(e) = crate::sync::apply_delta(handle, &committed, &version).await
+                && let Err(e) =
+                    crate::sync::apply_delta(handle, &guard, &Arc::new(committed.clone()), &version)
+                        .await
             {
                 tracing::warn!(error = %e, "landed compact catch-up failed; next sync repairs it");
                 handle.manifest_version.lock().take();
