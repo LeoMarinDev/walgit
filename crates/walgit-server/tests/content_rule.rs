@@ -7391,6 +7391,15 @@ async fn a_read_error_is_its_own_finding(repo: &str, from: fn(u64) -> u64) {
     let both = check_of(&handle, name).await.unwrap();
     assert!(both.damage.contains("ends with"), "{both:?}");
     assert!(both.unreadable.is_some(), "{both:?}");
+
+    let gauge = format!("walgit_repo_damaged_packs{{repo=\"o/{repo}\"}}");
+    assert_eq!(next(&server, &handle).await, Unit::VerifyPacks(1));
+    assert_eq!(metric(&server, &gauge).await, Some(1));
+    // The operator restores the object.
+    flip(&handle, &key).await;
+    assert_eq!(pass().await.unwrap().units, 1);
+    assert_eq!(next(&server, &handle).await, Unit::Idle);
+    assert_eq!(metric(&server, &gauge).await, Some(0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7403,11 +7412,11 @@ async fn a_refused_read_with_a_good_head_is_no_damage() {
     a_read_error_is_its_own_finding("refused-read", |_| 0).await;
 }
 
-/// A static download, as a client sees it. `true`: the body is complete.
-async fn download(state: &AppState, repo: &str, pack: &str, range: Option<&str>) -> bool {
+/// A static download of a pack or an index, as a client sees it. `true`: the body is complete.
+async fn download(state: &AppState, repo: &str, file: &str, range: Option<&str>) -> bool {
     let route = RepoRoute {
         id: RepoId::new("o", repo).unwrap(),
-        subpath: format!("packfiles/{pack}.pack"),
+        subpath: format!("packfiles/{file}"),
         had_git_suffix: false,
     };
     let mut headers = HeaderMap::new();
@@ -7449,9 +7458,11 @@ async fn many_failed_downloads_give_one_finding() {
     assert_eq!(next(&server, &handle).await, Unit::Idle);
     let manifest = handle.manifest();
     let (bad, last) = (&manifest.packs[0], &manifest.packs[1]);
-    let (bad_key, last_key) = (
-        keys::pack_key(&bad.checksum),
-        keys::pack_key(&last.checksum),
+    // A failed read of an index is also a failed read of its pack.
+    let (bad_key, last_key) = (keys::pack_key(&bad.checksum), keys::idx_key(&last.checksum));
+    let (bad_file, last_file) = (
+        format!("{}.pack", bad.checksum),
+        format!("{}.idx", last.checksum),
     );
     let from = bad.pack_size / 2;
     let (_cache, link, second) = second_host(&server).await;
@@ -7459,7 +7470,7 @@ async fn many_failed_downloads_give_one_finding() {
     // Bodies that end early.
     link.set(unreadable(from, &[&bad_key]));
     for _ in 0..5 {
-        assert!(!download(&second, repo, &bad.checksum, None).await);
+        assert!(!download(&second, repo, &bad_file, None).await);
     }
     let first = finding(&handle, &bad.checksum).await;
     let failure = first.unreadable.clone().unwrap();
@@ -7470,10 +7481,11 @@ async fn many_failed_downloads_give_one_finding() {
     link.set(unreadable(0, &[&bad_key, &last_key]));
     let range = format!("bytes={from}-");
     for _ in 0..5 {
-        assert!(!download(&second, repo, &bad.checksum, Some(&range)).await);
+        assert!(!download(&second, repo, &bad_file, Some(&range)).await);
     }
-    assert!(!download(&second, repo, &last.checksum, None).await);
-    finding(&handle, &last.checksum).await;
+    assert!(!download(&second, repo, &last_file, None).await);
+    let failure = finding(&handle, &last.checksum).await.unreadable.unwrap();
+    assert_eq!((&failure.key, failure.offset), (&last_key, 0));
     // The record has a time, so an equal record shows that there was one write.
     assert_eq!(check_of(&handle, &bad.checksum).await, Some(first));
 
@@ -7495,17 +7507,29 @@ async fn a_short_fault_gives_no_finding() {
     let (short, last) = (&manifest.packs[0].checksum, &manifest.packs[1].checksum);
     let (_cache, link, second) = second_host(&server).await;
 
+    // An outage starts after the check read the records. The store gives the records
+    // again at the end, but the check read no pack, so it has no success.
+    let gate = link.gate_next("get", keys::PACK_CHECKS);
+    let task = begin(&second, repo, "verify-packs", &[]).await;
+    step("read of the records", gate.entered()).await;
+    link.set(unreadable(0, &[".pack", ".idx", keys::MANIFEST]));
+    gate.release();
+    let error = finish(&task).await.0.unwrap_err();
+    assert!(error.contains("the store does not answer"), "{error}");
+    link.heal();
+    assert_eq!(checked(&handle).await, (vec![], manifest.packs.len()));
+
     // The answer of the request does not wait for the task, which stops at the gate.
     let gate = link.gate_next("get", keys::PACK_CHECKS);
     link.set(unreadable(0, &[&keys::pack_key(short)]));
-    assert!(!download(&second, repo, short, None).await);
+    assert!(!download(&second, repo, &format!("{short}.pack"), None).await);
     step("task", gate.entered()).await;
     link.heal();
     gate.release();
 
     // The finding of the last pack shows that the task handled the first read.
     link.set(unreadable(0, &[&keys::pack_key(last)]));
-    assert!(!download(&second, repo, last, None).await);
+    assert!(!download(&second, repo, &format!("{last}.pack"), None).await);
     finding(&handle, last).await;
     assert_eq!(check_of(&handle, short).await, None);
 }

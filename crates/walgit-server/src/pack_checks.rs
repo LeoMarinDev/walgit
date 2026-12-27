@@ -751,6 +751,16 @@ mod tests {
         let clean = check(Some(&failure)).await;
         assert!(matches!(clean, Checked::Clean(_)), "{clean:?}");
 
+        // The known place is good again, but a different range has a wrong byte.
+        let (_, good) = b.store.get_bytes(&b.key).await.unwrap().unwrap();
+        let mut wrong = good.to_vec();
+        wrong[5] ^= 1;
+        let put = |body| b.store.put_bytes(&b.key, body, PutMode::Overwrite);
+        put(wrong).await.unwrap();
+        let damaged = check(Some(&failure)).await;
+        assert!(matches!(damaged, Checked::Damaged(_)), "{damaged:?}");
+        put(good.to_vec()).await.unwrap();
+
         // The fault ends between the first read and the second read.
         b.link.set(no_bytes_from(100).with_only(&[".pack"]));
         let first_read = b.link.gate_next("get", ".pack");
