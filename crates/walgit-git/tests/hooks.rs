@@ -333,6 +333,19 @@ fn production_lines() -> Vec<(String, usize, String)> {
     lines
 }
 
+/// Compares the number of production lines that contain one of `parts`, for each file.
+#[track_caller]
+fn expect_lines(parts: &[&str], expected: &[(&str, usize)]) {
+    let mut lines = production_lines();
+    lines.retain(|(_, _, line)| parts.iter().any(|part| line.contains(part)));
+    let mut found = BTreeMap::new();
+    for (file, _, _) in &lines {
+        *found.entry(file.as_str()).or_insert(0) += 1;
+    }
+    let expected: BTreeMap<_, _> = expected.iter().copied().collect();
+    assert_eq!(found, expected, "{lines:#?}");
+}
+
 /// `git_command` is the only place that names the program, so each call has the block.
 #[test]
 fn production_code_starts_git_only_with_the_block() {
@@ -360,11 +373,19 @@ fn production_code_starts_git_in_a_repository_only_after_the_check() {
         ("walgit-git/src/special_files.rs", 1),
     ];
     let starts = ["git_command()", "base_command(", "git_program("];
-    let mut lines = production_lines();
-    lines.retain(|(_, _, line)| starts.iter().any(|start| line.contains(start)));
-    let mut found = BTreeMap::new();
-    for (file, _, _) in &lines {
-        *found.entry(file.as_str()).or_insert(0) += 1;
-    }
-    assert_eq!(found, BTreeMap::from(expected), "{lines:#?}");
+    expect_lines(&starts, &expected);
+}
+
+/// `git_program` gives `LC_ALL=C`, because walgit compares texts of Git. A new line in this list
+/// needs a reason why Git still writes English.
+#[test]
+fn production_code_keeps_the_english_of_git() {
+    let expected = [
+        // `run` also starts `sort` and `comm`, which need the sequence of bytes.
+        ("walgit-git/src/pack_segments.rs", 1),
+        // `base_command` clears the environment and sets `LC_ALL=C` again. `RemoteAccess::run`
+        // adds the variables of the access.
+        ("walgit-git/src/remote_access.rs", 3),
+    ];
+    expect_lines(&["env_clear(", ".envs(", "\"LC_", "\"LANG"], &expected);
 }

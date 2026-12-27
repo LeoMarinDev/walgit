@@ -49,7 +49,7 @@ const CONFIGURATIONS: [&str; 2] = ["config", "config.worktree"];
 const REFUSED_SECTIONS: [&[u8]; 2] = [b"[hook", b"[include"];
 
 /// `git` from `PATH`, for a start without a repository. A start in a repository uses
-/// [`git_command_in`]. It starts no hook.
+/// [`git_command_in`]. It starts no hook, and its texts are English in each locale.
 ///
 /// The argument wins over the configuration of the repository and over the
 /// `GIT_CONFIG_*` variables of the host, which some callers replace.
@@ -60,6 +60,8 @@ pub fn git_command() -> Command {
 /// [`git_command`] for a program at another path.
 pub(crate) fn git_program(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
+    // walgit compares texts of Git, and Git translates them for the locale of the host.
+    command.env("LC_ALL", "C");
     command.args([
         "-c",
         "core.hooksPath=/dev/null",
@@ -142,10 +144,13 @@ pub(crate) fn describe(command: &Command) -> String {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    use std::ffi::OsStr;
     use std::path::Path;
     use std::process::Command;
 
-    use super::{HOOK_EVENTS, check_configuration, describe, git_command, git_command_in};
+    use super::{
+        HOOK_EVENTS, check_configuration, describe, git_command, git_command_in, git_program,
+    };
     use crate::GitError;
 
     /// An existing copy has `multi` in its configuration file.
@@ -219,6 +224,22 @@ mod tests {
         let init = ["init", "--bare", "-q", "--template="];
         let out = git_command().args(init).arg(dir).output().unwrap();
         assert!(out.status.success(), "{out:?}");
+    }
+
+    #[test]
+    fn each_start_of_git_uses_english() {
+        let dir = tempfile::tempdir().unwrap();
+        bare(dir.path());
+        let remote = crate::remote_access::base_command(Path::new("git"), dir.path());
+        let english = (OsStr::new("LC_ALL"), Some(OsStr::new("C")));
+        for command in [
+            &git_command(),
+            &git_program("/other/git"),
+            &git_command_in(dir.path()).unwrap(),
+            remote.as_std(),
+        ] {
+            assert!(command.get_envs().any(|env| env == english), "{command:?}");
+        }
     }
 
     /// A hook for `reference-transaction`, and the key that makes Git ignore the switch of the event.

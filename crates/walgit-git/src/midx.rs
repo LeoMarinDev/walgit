@@ -72,7 +72,6 @@ pub(crate) fn clear_stale_midx_lock(repo: &LocalRepo) {
 fn test_bitmap(repo: &LocalRepo, commit: &ObjectId) -> Result<(), GitError> {
     let walk = checked(
         git_command_in(repo.path())?
-            .env("LC_ALL", "C") // the text of the error is compared below
             .arg("-C")
             .arg(repo.path())
             .args(["rev-list", "--test-bitmap", &commit.to_string()]),
