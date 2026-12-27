@@ -2705,3 +2705,33 @@ async fn a_sync_waits_for_the_downloads_of_a_cancelled_one() -> Result<()> {
         .context("the next sync does not end")???;
     check_clone(&front, &id, &p.tip)
 }
+
+/// An install renames the `.pack` first and its `.idx` second, so a crash
+/// between the two leaves a pack that Git cannot read. The next process
+/// downloads it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_downloads_a_pack_without_its_index_again() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, p) = seed_pushes(&writer, "no-index", 2).await?;
+    let front = Instance::new(&truth, "front", 2, &no_prefetch);
+    let h = front.open(&id).await?;
+    drop(h.sync_full().await?);
+    let checksum = h.manifest().packs[0].checksum.clone();
+    let pack = h
+        .local()
+        .pack_path(&gix_hash::ObjectId::from_hex(checksum.as_bytes())?);
+    let index = pack.with_extension("idx");
+    drop(h);
+    let Instance { cache, .. } = front;
+    std::fs::remove_file(&index)?;
+    ensure!(pack.is_file(), "setup: the pack is gone");
+
+    let front = Instance::new_at(&truth, "front", 3, cache, &no_prefetch);
+    let h = front.open(&id).await?;
+    let guard = in_time("the sync", h.sync_full()).await?;
+    ensure!(index.is_file(), "the pack has no index");
+    check_clone(&front, &id, &p.tip)?;
+    drop(guard);
+    Ok(())
+}

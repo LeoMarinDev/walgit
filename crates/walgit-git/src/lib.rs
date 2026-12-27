@@ -996,6 +996,13 @@ impl LocalRepo {
         Ok(())
     }
 
+    /// True if the pack and its index are installed. An install that stopped
+    /// halfway can leave a `.pack` that no one can read.
+    pub fn has_pack(&self, checksum: &gix_hash::oid) -> bool {
+        let pack = self.pack_path(checksum);
+        pack.exists() && pack.with_extension("idx").exists()
+    }
+
     pub fn packs(&self) -> Result<Vec<PackInfo>, GitError> {
         let pack_dir = self.objects_pack_dir();
         let mut out = Vec::new();

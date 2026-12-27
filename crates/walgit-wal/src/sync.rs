@@ -138,7 +138,7 @@ pub(crate) async fn download_and_install_pack(
     // Skip if already installed locally.
     let oid = gix_hash::ObjectId::from_hex(checksum.as_bytes())
         .map_err(|e| WalError::Corrupt(format!("invalid pack checksum {checksum}: {e}")))?;
-    if local.pack_path(&oid).exists() {
+    if local.has_pack(&oid) {
         // Already installed; only fetch side files the manifest now advertises
         // (a base "promotion" publishes the same pack with a bitmap).
         for (flag, ext, key) in side_files(pack) {
@@ -237,7 +237,7 @@ pub(crate) async fn link_and_install_pack(
     let checksum = &pack.checksum;
     let oid = gix_hash::ObjectId::from_hex(checksum.as_bytes())
         .map_err(|e| WalError::Corrupt(format!("invalid pack checksum {checksum}: {e}")))?;
-    if local.pack_path(&oid).exists() {
+    if local.has_pack(&oid) {
         return Ok(());
     }
     let span =
@@ -573,6 +573,8 @@ pub(crate) async fn reconcile_packs_inner(
     let installed_packs: std::collections::HashSet<String> = local
         .packs()?
         .into_iter()
+        // A pack without its index comes again.
+        .filter(|p| local.has_pack(&p.checksum))
         // A Full sync replaces mount symlinks with real copies.
         .filter(|p| level != SyncLevel::Full || !local.pack_path(&p.checksum).is_symlink())
         .map(|p| p.checksum.to_string())
