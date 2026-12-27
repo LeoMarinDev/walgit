@@ -18,7 +18,8 @@ const REQUEST_ID_HEADER: &str = "x-request-id";
 
 /// HTTP requests in flight on one server — counted from the moment the request enters the
 /// middleware until its **response body is dropped** (a streamed fetch, an SSE envelope or a
-/// sideband narration is in flight until the last byte, not until the handler returns). The
+/// sideband narration is in flight until the last byte, not until the handler returns), or
+/// until the server drops the request because its client went away before the response. The
 /// runtime watchdog prints it: a late tick with `inflight = 0` is the process being paused
 /// (serverless CPU throttling between requests, memory reclaim), with `inflight > 0` a real stall.
 /// Lives on `AppState` (not a static) so several servers in one test process count separately.
@@ -39,17 +40,28 @@ impl Inflight {
     }
 }
 
+/// One request in the count. The drop ends it, also when the client disconnects before the
+/// response exists or when a panic goes through the middleware.
+struct InflightGuard(Arc<Inflight>);
+
+impl InflightGuard {
+    fn new(inflight: Arc<Inflight>) -> Self {
+        inflight.enter();
+        Self(inflight)
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
 /// Response body wrapper that keeps the request counted until the body is finished or
 /// abandoned (dropped on client disconnect too).
 struct CountedBody {
     inner: axum::body::Body,
-    inflight: Arc<Inflight>,
-}
-
-impl Drop for CountedBody {
-    fn drop(&mut self) {
-        self.inflight.leave();
-    }
+    _guard: InflightGuard,
 }
 
 impl http_body::Body for CountedBody {
@@ -95,7 +107,8 @@ pub async fn request_id(
     }
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    inflight.enter();
+    // Before the handler: the server drops this future when the client disconnects.
+    let guard = InflightGuard::new(inflight);
 
     // Extract trace context for Cloud Logging correlation (a serverless host's LB
     // always sets X-Cloud-Trace-Context; the layer mints one otherwise).
@@ -139,7 +152,7 @@ pub async fn request_id(
     resp.map(|body| {
         axum::body::Body::new(CountedBody {
             inner: body,
-            inflight,
+            _guard: guard,
         })
     })
 }
@@ -168,5 +181,57 @@ impl RepoSemaphores {
             .or_insert_with(|| Arc::new(Semaphore::new(self.max)))
             .clone();
         sem.acquire_owned().await.expect("semaphore never closed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::routing::get;
+    use futures::FutureExt;
+
+    async fn fails() -> &'static str {
+        panic!("test")
+    }
+
+    /// Sends one request through `request_id`, without a connection.
+    async fn send(inflight: Arc<Inflight>, path: &str) -> Response {
+        let mut app = axum::Router::new()
+            .route("/ok", get(|| async { "ok" }))
+            .route("/wait", get(std::future::pending::<&'static str>))
+            .route("/panic", get(fails))
+            .layer(axum::middleware::from_fn_with_state(inflight, request_id));
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        tower::Service::call(&mut app, request).await.unwrap()
+    }
+
+    #[test]
+    fn a_request_without_its_client_leaves_the_count() {
+        let inflight = Arc::new(Inflight::default());
+        let mut request = Box::pin(send(inflight.clone(), "/wait"));
+        assert!(request.as_mut().now_or_never().is_none());
+        assert_eq!(inflight.get(), 1, "the handler waits");
+        // The server does the same when the client disconnects.
+        drop(request);
+        assert_eq!(inflight.get(), 0, "the request is gone");
+    }
+
+    #[test]
+    fn a_panic_through_the_middleware_leaves_the_count() {
+        let inflight = Arc::new(Inflight::default());
+        let request = std::panic::AssertUnwindSafe(send(inflight.clone(), "/panic"));
+        let result = request.catch_unwind().now_or_never().unwrap();
+        assert!(result.is_err());
+        assert_eq!(inflight.get(), 0);
+    }
+
+    #[test]
+    fn a_response_stays_in_the_count_until_its_body_ends() {
+        let inflight = Arc::new(Inflight::default());
+        let response = send(inflight.clone(), "/ok").now_or_never().unwrap();
+        assert_eq!(inflight.get(), 1, "the body is open");
+        drop(response);
+        assert_eq!(inflight.get(), 0, "the body is gone");
     }
 }

@@ -2389,6 +2389,36 @@ async fn http_inflight_gauge_covers_streamed_bodies_and_returns_to_zero() -> Tes
     Ok(())
 }
 
+/// The client goes away while the handler waits, so the server never has a response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disconnect_before_the_response_leaves_the_http_inflight_count() -> TestResult {
+    use tokio::io::AsyncWriteExt;
+    let server = Server::start_with_tweak(|cfg| cfg.server.max_concurrent_per_repo = 1).await?;
+    let reaches = async |expected: u64| {
+        for _ in 0..500 {
+            if server.state.inflight.get() == expected {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    };
+    // The handler waits for this permit.
+    let permit = server.state.semaphores.acquire("t/r").await;
+    let address = server.base_url.trim_start_matches("http://");
+    let mut client = tokio::net::TcpStream::connect(address).await?;
+    client
+        .write_all(
+            b"GET /t/r.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: walgit\r\n\r\n",
+        )
+        .await?;
+    assert!(reaches(1).await, "the request is in flight");
+    drop(client);
+    assert!(reaches(0).await, "the client went away");
+    drop(permit);
+    Ok(())
+}
+
 /// `/services/public/*` is the one open lane: the installer is fetched before
 /// a user has any credential. Data-free only; everything else under the prefix is 404; nothing else
 /// on the host opened up; the old installer path is gone (banner).
