@@ -1113,3 +1113,37 @@ async fn manual_pack_work_cannot_override_saved_disablement() -> anyhow::Result<
     );
     Ok(())
 }
+
+/// A direct call of the operation can reach a host that has the refs but not
+/// the pack. The operation then brings the pack itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev_index_brings_a_pack_that_is_not_local() -> anyhow::Result<()> {
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let src = harness::TestRepo::synthetic(1, 1)?;
+    git(&["push", "-q", &server.repo_url("o", "r"), "main"], &src)?;
+
+    let front = server
+        .start_sibling_with(|c| c.wal.prefetch_packs = false)
+        .await?;
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = front.state.registry.open(&id).await?;
+    drop(handle.sync_refs().await?);
+    assert!(handle.local().packs()?.is_empty(), "setup: a local pack");
+    let before = handle.manifest().packs[0].clone();
+    assert!(!before.has_rev, "setup: the pack has a reverse index");
+    let checksum = before.checksum;
+
+    let params = HashMap::from([("pack".to_string(), checksum.clone())]);
+    let task = walgit_server::ops::start(front.state.clone(), id, "rev-index", params)
+        .await
+        .map_err(|_| anyhow::anyhow!("setup: the operation did not start"))?;
+    let limit = std::time::Duration::from_mins(1);
+    assert!(task.wait_done(limit).await, "the operation does not end");
+    let outcome = task.outcome();
+    assert!(matches!(outcome, Some(Ok(_))), "{outcome:?}");
+    let manifest = handle.manifest();
+    let pack = manifest.packs.iter().find(|p| p.checksum == checksum);
+    assert!(pack.is_some_and(|p| p.has_rev), "{:?}", manifest.packs);
+    Ok(())
+}
