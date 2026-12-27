@@ -53,7 +53,7 @@ pub struct RepoHandle {
     /// *without* `sync_mutex`/`rw.write`, so a refs-level request is never
     /// stuck behind a multi-GB materialization (only removals take the write
     /// lock, briefly).
-    pub(crate) pack_mutex: TokioMutex<()>,
+    pub(crate) pack_mutex: Arc<TokioMutex<()>>,
 
     // Current manifest (last known). Short critical sections, no await.
     pub(crate) manifest: PLRwLock<Arc<Manifest>>,
@@ -151,7 +151,7 @@ impl RepoHandle {
             cfg,
             rw: Arc::new(TokioRwLock::new(())),
             sync_mutex: TokioMutex::new(()),
-            pack_mutex: TokioMutex::new(()),
+            pack_mutex: Arc::new(TokioMutex::new(())),
             manifest: PLRwLock::new(Arc::new(manifest)),
             manifest_version: PLMutex::new(version),
             state: PLMutex::new(state),
@@ -658,12 +658,12 @@ impl RepoHandle {
             return Ok(());
         }
         // A second caller of a running materialize waits here: the task join, measured.
-        let _pack_guard = crate::lockwait::timed(
+        let pack_guard = crate::lockwait::timed(
             "pack_mutex",
             &self.id,
             self.cfg.telemetry.lock_wait_warn,
-            || self.pack_mutex.try_lock().ok(),
-            self.pack_mutex.lock(),
+            || Arc::clone(&self.pack_mutex).try_lock_owned().ok(),
+            Arc::clone(&self.pack_mutex).lock_owned(),
         )
         .await;
         if self.level_satisfied(level) {
@@ -681,31 +681,41 @@ impl RepoHandle {
         // The whole materialization runs on the bulk runtime (own threads):
         // nothing in it can stall this runtime's request workers.
         let arc = self.self_arc.get().cloned();
-        let res = if let Some(arc) = arc {
+        let (res, _pack_guard) = if let Some(arc) = arc {
             let m = manifest.clone();
             let task_span = task.as_ref().map(super::tasks::TaskHandle::span);
-            crate::sync::on_bulk_runtime(async move {
+            let done = crate::sync::on_bulk_runtime(async move {
                 let work = async {
                     crate::sync::reconcile_packs(&arc, &m, level).await?;
                     arc.local.refresh_async().await?;
                     Ok::<(), WalError>(())
                 };
-                match task_span {
+                let res = match task_span {
                     Some(sp) => work.instrument(sp).await,
                     None => work.await,
-                }
+                };
+                // The work continues when its request is cancelled, so it owns
+                // the guard: no other sync may download next to it. A live
+                // request gets the guard back and ends the task record first;
+                // otherwise the next caller finds the task still running.
+                Ok((res, pack_guard))
             })
-            .await
+            .await;
+            match done {
+                Ok((res, guard)) => (res, Some(guard)),
+                Err(e) => (Err(e), None),
+            }
         } else {
-            let res = async {
+            let work = async {
                 crate::sync::reconcile_packs(self, &manifest, level).await?;
                 self.local.refresh_async().await?;
                 Ok::<(), WalError>(())
             };
-            match &task {
-                Some(t) => res.instrument(t.span()).await,
-                None => res.await,
-            }
+            let res = match &task {
+                Some(t) => work.instrument(t.span()).await,
+                None => work.await,
+            };
+            (res, Some(pack_guard))
         };
         *self.active_reporter.lock() = None;
         if let Some(t) = task {

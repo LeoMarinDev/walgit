@@ -2666,3 +2666,42 @@ async fn a_failed_download_ends_after_the_other_downloads() -> Result<()> {
     drop(guard);
     Ok(())
 }
+
+/// The downloads continue on the bulk runtime when their request goes away (a
+/// client that stops a clone). The next sync waits for them: it must not write
+/// the same packs next to them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_waits_for_the_downloads_of_a_cancelled_one() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, p) = seed_pushes(&writer, "cancelled-sync", 2).await?;
+    let front = Instance::new(&truth, "front", 2, &no_prefetch);
+    let h = front.open(&id).await?;
+    let keys = pack_keys(&h);
+    ensure!(keys.len() == 2, "setup: {keys:?}");
+    // The gate holds one GET only. A second download of this pack passes it.
+    let gate = front.link.gate_next("get", &keys[1]);
+    let reader = h.clone();
+    let request = tokio::spawn(async move { reader.sync_full().await.map(drop) });
+    tokio::time::timeout(STEP, gate.entered())
+        .await
+        .context("setup: the download does not start")?;
+    request.abort();
+    ensure!(
+        request.await.is_err_and(|e| e.is_cancelled()),
+        "setup: the request was not cancelled"
+    );
+
+    let reader = h.clone();
+    let next = tokio::spawn(async move { reader.sync_full().await.map(drop) });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure!(
+        !next.is_finished(),
+        "the next sync did not wait for the running download"
+    );
+    gate.release();
+    tokio::time::timeout(STEP, next)
+        .await
+        .context("the next sync does not end")???;
+    check_clone(&front, &id, &p.tip)
+}
