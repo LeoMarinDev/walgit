@@ -263,6 +263,30 @@ async fn an_audit_of_the_connectivity_keeps_the_exit_code_of_its_first_command()
     assert_eq!(report.exit_code, expected, "{log:#?}");
 }
 
+/// Git only warns about this name. Its line has a byte that is not UTF-8.
+#[tokio::test]
+async fn a_tag_name_that_is_not_utf8_is_no_problem() {
+    let root = tempfile::tempdir().unwrap();
+    let (repo, [_, last], _) = one_pack(root.path(), 2).await;
+    let start = format!("object {last}\ntype commit\ntag ");
+    let end = b"caf\xe9 x\ntagger T <t@example.invalid> 1700000000 +0000\n\nm\n";
+    let raw = root.path().join("tag");
+    std::fs::write(&raw, [start.as_bytes(), end].concat()).unwrap();
+    let raw = raw.to_str().unwrap();
+    let args = ["hash-object", "-w", "-t", "tag", "--literally", raw];
+    common::run_git(repo.path(), &args);
+
+    let mut log = Vec::new();
+    let report = repo.fsck_streaming(false, |line| log.push(line)).await;
+    let report = report.unwrap();
+    assert!(
+        report.ok && report.exit_code == Some(0),
+        "{report:?} {log:#?}"
+    );
+    let named = |l: &String| l.contains("badTagName") && l.contains("caf\u{fffd} x");
+    assert!(log.iter().any(named), "{log:#?}");
+}
+
 /// A `git` first in `PATH`. A file beside it selects each fault:
 /// - `answer`: `rev-list --test-bitmap` fails with this text. Like Git, it gives a translated
 ///   text in another locale.

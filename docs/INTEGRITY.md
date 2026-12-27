@@ -37,6 +37,10 @@ next), corrupt objects a failure. Gauge `walgit_repo_missing_objects{repo}` is s
 when: never audited, older than the interval, or a repair landed since (`repaired_seq > 0` → re-verify). Manual: `POST
 /{o}/{r}/api/ops/fsck` with `connectivity=1` (WAL page) writes the same report. the monorepo on the SSD host: ~10 min.
 
+The audit reads each line of `git fsck`. A byte that is not UTF-8, for example in a tag name, becomes a replacement
+character. If a read of the output fails, the task fails and `fsck.pb` stays as it is, because a lost line can be the
+only sign of a problem.
+
 With an absent-blob record (D50) the audit reads a private repository and not the serving copy (`audit_view.rs`). It is
 `cache.dir/.audit/audit-<random>`, with links to the live packs and with the refs of the same manifest. The serving copy
 can have more packs, for example the pack of a push that lost its publish. Such a pack is not in the manifest, so it

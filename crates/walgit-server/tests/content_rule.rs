@@ -1260,6 +1260,78 @@ async fn a_required_entry_that_names_a_tree_is_a_problem() {
     }
 }
 
+/// A commit on `parent` with `a3` and this `.gitmodules`. Returns the IDs of the file, the
+/// commit and the tree. A pack in this sequence makes Git check the file after its trees.
+fn commit_modules(src: &Source, parent: &str, text: &[u8]) -> [String; 3] {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("modules");
+    std::fs::write(&raw, text).unwrap();
+    let args = ["hash-object", "-w", "--no-filters", raw.to_str().unwrap()];
+    let file = git(src.dir.path(), &args, "");
+    let entries = format!(
+        "100644 blob {file}\t.gitmodules\n100644 blob {}\ta.txt\n",
+        src.a3
+    );
+    let tree = git(src.dir.path(), &["mktree"], &entries);
+    let commit = commit_tree(src, &tree, Some(parent));
+    [file, commit, tree]
+}
+
+/// Git writes the line of the absent file first, and that line excuses the exit code. The
+/// sequence comes from the IDs, so a change of a text can hide the defect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_name_that_is_not_utf8_is_a_problem() {
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "wrong-byte", &[]).await;
+    let [absent, first, first_tree] = commit_modules(&src, &src.c3, b"# absent\n");
+    let refused = b"[submodule \"../caf\xe9\"]\n\tpath = caf\n";
+    let [file, tip, tree] = commit_modules(&src, &first, refused);
+    let packs = tempfile::tempdir().unwrap();
+    let ids = [&*file, &first, &first_tree, &tip, &tree];
+    let (_, pack) = pack_files(&src, packs.path(), &ids);
+    let idx = pack.with_extension("idx");
+    let added = handle.add_pack(&pack, &idx, 0, None);
+    step("add pack", added).await.unwrap();
+    permit(&handle, MAIN, &tip, &[&absent], &[]).await;
+
+    let (value, log) = op(&server.state, "wrong-byte", "fsck", &[]).await;
+    // No object is missing, so the problem is a failure of the task.
+    assert!(value.is_err(), "{value:?} {log:#?}");
+    let found = step("read finding", ops::read_fsck(&handle)).await;
+    let found = found.unwrap().unwrap();
+    assert!(found.missing.is_empty(), "{log:#?}");
+    assert_eq!(found.problems, 1, "{log:#?}");
+    let named = |l: &String| l.contains("gitmodulesName") && l.contains("../caf\u{fffd}");
+    assert!(log.iter().any(named), "{log:#?}");
+}
+
+/// The names give more text than a pipe holds, and Git reports an absent object last. A
+/// closed pipe would stop Git before that line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_wrong_names_hide_no_absent_blob() {
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "many-bytes", &[&src.a1]).await;
+    let mut refused = Vec::new();
+    for n in 0..1000 {
+        refused.extend_from_slice(b"[submodule \"../caf\xe9");
+        refused.extend_from_slice(format!("{n}\"]\n\tpath = caf\n").as_bytes());
+    }
+    let [file, tip, tree] = commit_modules(&src, &src.c3, &refused);
+    let packs = tempfile::tempdir().unwrap();
+    let (_, pack) = pack_files(&src, packs.path(), &[&file, &tip, &tree]);
+    let idx = pack.with_extension("idx");
+    let added = handle.add_pack(&pack, &idx, 0, None);
+    step("add pack", added).await.unwrap();
+    point(&handle, MAIN, &tip).await;
+
+    let (found, log) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.missing, [src.a1.as_str()], "{log:#?}");
+    // One line for each name, one for the absent blob and one for its link.
+    assert_eq!(found.problems, 1002, "{log:#?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_audit_finds_a_damaged_reverse_index_of_a_live_pack() {
     let src = source();

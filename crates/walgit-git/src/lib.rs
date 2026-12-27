@@ -2643,8 +2643,9 @@ impl LocalRepo {
     /// Full `git fsck` of the local copy, streaming every output line (stdout
     /// and stderr, interleaved by arrival) to `on_line`. `connectivity_only`
     /// skips the content checks of packed objects (much faster on big repos).
-    /// Returns the number of problem lines git printed; `Err` only when git
-    /// itself failed to run.
+    /// Returns the number of problem lines git printed. A byte that is not UTF-8
+    /// becomes a replacement character. `Err` when git did not run, or when a read
+    /// of its output failed: a lost line can be the only sign of a problem.
     pub async fn fsck_streaming(
         &self,
         connectivity_only: bool,
@@ -2672,7 +2673,6 @@ impl LocalRepo {
         mode: &[&str],
         on_line: &mut (impl FnMut(String) + Send),
     ) -> Result<FsckReport, GitError> {
-        use tokio::io::{AsyncBufReadExt, BufReader};
         let mut child = tokio::process::Command::from(git_command_in(&self.inner.path)?)
             .current_dir(&self.inner.path)
             .args(["fsck", "--no-progress", "--no-dangling"])
@@ -2682,50 +2682,13 @@ impl LocalRepo {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(GitError::Io)?;
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(256);
-        let mut readers = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            let tx = tx.clone();
-            readers.push(tokio::spawn(async move {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(l)) = lines.next_line().await {
-                    if tx.send(l).await.is_err() {
-                        break;
-                    }
-                }
-            }));
-        }
-        if let Some(err) = child.stderr.take() {
-            readers.push(tokio::spawn(async move {
-                let mut lines = BufReader::new(err).lines();
-                while let Ok(Some(l)) = lines.next_line().await {
-                    if tx.send(l).await.is_err() {
-                        break;
-                    }
-                }
-            }));
-        }
-        let mut problems = 0u64;
-        while let Some(line) = rx.recv().await {
-            let l = line.trim_end().to_string();
-            if l.is_empty() {
-                continue;
-            }
-            let lower = l.to_ascii_lowercase();
-            if lower.starts_with("error")
-                || lower.starts_with("missing")
-                || lower.starts_with("broken")
-                || lower.starts_with("unreachable")
-                || lower.contains("fatal:")
-            {
-                problems += 1;
-            }
-            on_line(l);
-        }
-        for r in readers {
-            let _ = r.await;
-        }
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(std::io::Error::other("git pipes unavailable").into());
+        };
+        let read = read_fsck_lines(stdout, stderr, on_line).await;
+        // Also after a failed read: the caller can delete the repository.
         let status = child.wait().await.map_err(GitError::Io)?;
+        let problems = read.map_err(GitError::Io)?;
         Ok(FsckReport {
             ok: status.success() && problems == 0,
             exit_code: status.code(),
@@ -2865,6 +2828,60 @@ impl LocalRepo {
 // ---------------------------------------------------------------------------
 // Internals
 // ---------------------------------------------------------------------------
+
+/// Gives each line of `git fsck` to `on_line`, and returns the number of problem lines.
+async fn read_fsck_lines(
+    stdout: impl AsyncRead + Unpin,
+    stderr: impl AsyncRead + Unpin,
+    on_line: &mut (impl FnMut(String) + Send),
+) -> std::io::Result<u64> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(256);
+    // Its end drops both senders, and that ends the loop of `count`.
+    let read =
+        async move { tokio::try_join!(send_lines(stdout, tx.clone()), send_lines(stderr, tx)) };
+    let count = async {
+        let mut problems = 0u64;
+        while let Some(line) = rx.recv().await {
+            let l = line.trim_end().to_string();
+            if l.is_empty() {
+                continue;
+            }
+            let lower = l.to_ascii_lowercase();
+            if lower.starts_with("error")
+                || lower.starts_with("missing")
+                || lower.starts_with("broken")
+                || lower.starts_with("unreachable")
+                || lower.contains("fatal:")
+            {
+                problems += 1;
+            }
+            on_line(l);
+        }
+        problems
+    };
+    let (read, problems) = tokio::join!(read, count);
+    read?;
+    Ok(problems)
+}
+
+/// Sends each line of `from`. A name in an object can have a byte that is not UTF-8. Such a byte
+/// must not end the read: the later lines would be lost, and the closed pipe would stop git.
+async fn send_lines(
+    from: impl AsyncRead + Unpin,
+    tx: tokio::sync::mpsc::Sender<String>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut from = BufReader::new(from);
+    let mut line = Vec::new();
+    while from.read_until(b'\n', &mut line).await? > 0 {
+        let text = String::from_utf8_lossy(&line).into_owned();
+        if tx.send(text).await.is_err() {
+            break;
+        }
+        line.clear();
+    }
+    Ok(())
+}
 
 fn unique_suffix() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -3926,5 +3943,55 @@ mod index_pack_trace_tests {
         );
         assert!(outcome.pack_path.exists());
         assert!(outcome.idx_path.exists());
+    }
+}
+
+#[cfg(test)]
+mod fsck_lines_tests {
+    use super::*;
+
+    const OUTPUT: &[u8] = b"error in blob 1: gitmodulesName: caf\xe9\nmissing blob 2";
+    const LINES: [&str; 2] = [
+        "error in blob 1: gitmodulesName: caf\u{fffd}",
+        "missing blob 2",
+    ];
+
+    async fn read(
+        stdout: impl AsyncRead + Unpin,
+        stderr: impl AsyncRead + Unpin,
+    ) -> (std::io::Result<u64>, Vec<String>) {
+        let mut lines = Vec::new();
+        let count = read_fsck_lines(stdout, stderr, &mut |l: String| lines.push(l)).await;
+        (count, lines)
+    }
+
+    #[tokio::test]
+    async fn a_wrong_byte_on_stdout_hides_no_later_line() {
+        let (count, lines) = read(OUTPUT, tokio::io::empty()).await;
+        assert_eq!(count.unwrap(), 2);
+        assert_eq!(lines, LINES);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_byte_on_stderr_hides_no_later_line() {
+        let (count, lines) = read(tokio::io::empty(), OUTPUT).await;
+        assert_eq!(count.unwrap(), 2);
+        assert_eq!(lines, LINES);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_git_fsck_is_an_error() {
+        let failing = || {
+            let line = bytes::Bytes::from_static(b"missing blob 1\n");
+            let parts = [Ok(line), Err(std::io::Error::other("no pipe"))];
+            tokio_util::io::StreamReader::new(futures::stream::iter(parts))
+        };
+        for (count, lines) in [
+            read(failing(), tokio::io::empty()).await,
+            read(tokio::io::empty(), failing()).await,
+        ] {
+            assert_eq!(count.unwrap_err().to_string(), "no pipe");
+            assert_eq!(lines, ["missing blob 1"]);
+        }
     }
 }
