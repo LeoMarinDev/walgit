@@ -137,3 +137,35 @@ async fn base_layer_roundtrip_and_incremental_update() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "11");
 }
+
+/// The chain file can name a layer that is not on the disk. An install then
+/// writes the layer again; the name in the chain is not sufficient.
+#[tokio::test]
+async fn base_install_restores_a_missing_layer_file() {
+    let root = tempfile::TempDir::new().unwrap();
+    let id = RepoId::new("acme", "cg-layer").unwrap();
+    let repo = LocalRepo::init(root.path(), &id, ObjectFormat::Sha1).unwrap();
+    let src = cm::SourceRepo::new();
+    let a = src.commit_file("a.txt", "a\n", "a");
+    let base = ingest(&repo, src.pack(&["HEAD"], &[], false)).await;
+    set_main(&repo, "", &a);
+    repo.write_pack_commit_graph(&base, true).await.unwrap();
+    assert!(repo.install_commit_graph_base(&base).unwrap());
+    let chain = repo.commit_graph_chain().unwrap();
+    assert_eq!(chain.len(), 1, "{chain:?}");
+    let layer = repo
+        .path()
+        .join("objects/info/commit-graphs")
+        .join(format!("graph-{}.graph", chain[0]));
+    std::fs::remove_file(&layer).unwrap();
+
+    assert!(repo.install_commit_graph_base(&base).unwrap());
+    assert!(layer.is_file(), "the layer file is still missing");
+    assert_eq!(repo.commit_graph_chain().unwrap(), chain);
+    let out = git(repo.path(), &["commit-graph", "verify"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

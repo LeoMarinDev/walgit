@@ -2411,7 +2411,8 @@ impl LocalRepo {
     /// a chain file naming only that layer (a monolithic
     /// `objects/info/commit-graph` is removed — git would otherwise fold it
     /// into a full rewrite on the next `--split` write). Returns false when
-    /// the side-file is absent. No-op when it already heads the chain.
+    /// the side-file is absent. No-op when it already heads the chain and its
+    /// layer file exists.
     pub fn install_commit_graph_base(&self, checksum: &gix_hash::oid) -> Result<bool, GitError> {
         let side = self.pack_path(checksum).with_extension("commit-graph");
         if !side.exists() {
@@ -2419,12 +2420,12 @@ impl LocalRepo {
         }
         let hash = commit_graph_layer_hash(&side)?;
         let chain = self.commit_graph_chain()?;
-        if chain.first().is_some_and(|h| h == &hash) {
+        let dir = self.commit_graphs_dir();
+        let layer = dir.join(format!("graph-{hash}.graph"));
+        if chain.first().is_some_and(|h| h == &hash) && layer.exists() {
             return Ok(true);
         }
-        let dir = self.commit_graphs_dir();
         std::fs::create_dir_all(&dir).map_err(GitError::Io)?;
-        let layer = dir.join(format!("graph-{hash}.graph"));
         if !layer.exists() {
             let tmp = dir.join(format!("graph-{hash}.graph.tmp"));
             if std::fs::hard_link(&side, &tmp).is_err() {
