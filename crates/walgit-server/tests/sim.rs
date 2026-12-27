@@ -2567,3 +2567,102 @@ async fn checkpoint_retry_never_regresses_a_newer_checkpoint() -> Result<()> {
     check_truth(&c, std::slice::from_ref(&p)).await?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Pack downloads that fail or lose their request
+// ---------------------------------------------------------------------------
+
+const STEP: Duration = Duration::from_secs(20);
+
+/// Only the sync under test downloads packs, not a prefetch in the background.
+fn no_prefetch(cfg: &mut walgit_config::Config) {
+    cfg.wal.prefetch_packs = false;
+}
+
+/// Each step has a limit, so a sync that never ends fails its own test.
+async fn in_time<T>(step: &str, work: impl Future<Output = Result<T, WalError>>) -> Result<T> {
+    let done = tokio::time::timeout(STEP, work).await;
+    Ok(done.with_context(|| format!("{step} does not end"))??)
+}
+
+/// A repository with one pack for each push, and its pusher.
+async fn seed_pushes(writer: &Instance, name: &str, pushes: usize) -> Result<(RepoId, Pusher)> {
+    let id = RepoId::new("sim", name)?;
+    writer.registry.create(&id, ObjectFormat::Sha1).await?;
+    let mut p = Pusher::new(0);
+    for _ in 0..pushes {
+        let ok = p.push_once(writer, &id, STEP).await?;
+        ensure!(ok, "setup: the push failed: {:?}", p.errors);
+    }
+    Ok((id, p))
+}
+
+/// The keys of the live packs in the bucket.
+fn pack_keys(h: &RepoHandle) -> Vec<String> {
+    let manifest = h.manifest();
+    let packs = manifest.packs.iter();
+    packs
+        .map(|pack| walgit_proto::keys::pack_key(&pack.checksum))
+        .collect()
+}
+
+fn git_line(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git {args:?}: {stderr}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// Clone the local copy, and let Git examine each object of the clone.
+fn check_clone(inst: &Instance, id: &RepoId, tip: &str) -> Result<()> {
+    let target = tempfile::tempdir()?;
+    let source = id.local_dir(&inst.cfg.cache.dir);
+    let source = source.to_str().context("the path is not UTF-8")?;
+    let args = ["clone", "-q", "--mirror", "--no-local", source, "copy.git"];
+    git_line(target.path(), &args);
+    let copy = target.path().join("copy.git");
+    git_line(&copy, &["fsck", "--full"]);
+    let found = git_line(&copy, &["rev-parse", "refs/heads/p0"]);
+    ensure!(found == tip, "the clone has {found}, not {tip}");
+    Ok(())
+}
+
+/// A download that continues after the end of the sync writes without
+/// `pack_mutex`, so the sync ends after its last download, also if one failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_download_ends_after_the_other_downloads() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let writer = Instance::new(&truth, "writer", 1, &|_| {});
+    let (id, p) = seed_pushes(&writer, "failed-download", 2).await?;
+    let front = Instance::new(&truth, "front", 2, &no_prefetch);
+    let h = front.open(&id).await?;
+    let keys = pack_keys(&h);
+    ensure!(keys.len() == 2, "setup: {keys:?}");
+    front.link.set(FaultPlan {
+        deny_keys: vec![keys[0].clone()],
+        ..Default::default()
+    });
+    let gate = front.link.gate_next("get", &keys[1]);
+    let reader = h.clone();
+    let request = tokio::spawn(async move { reader.sync_full().await.map(drop) });
+    tokio::time::timeout(STEP, gate.entered())
+        .await
+        .context("setup: the second download does not start")?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure!(!request.is_finished(), "the sync left a download behind");
+    gate.release();
+    let end = tokio::time::timeout(STEP, request)
+        .await
+        .context("the sync does not end")??;
+    ensure!(end.is_err(), "the failed download gave no error");
+
+    front.link.heal();
+    let guard = in_time("the next sync", h.sync_full()).await?;
+    check_clone(&front, &id, &p.tip)?;
+    drop(guard);
+    Ok(())
+}

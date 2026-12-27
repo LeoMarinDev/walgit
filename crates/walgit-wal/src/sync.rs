@@ -772,9 +772,14 @@ pub(crate) async fn reconcile_packs_inner(
         ));
     }
     let had_downloads = !tasks.is_empty();
+    // Also after an error: the caller releases `pack_mutex`, and no download may
+    // write without it.
+    let mut downloads = Ok(());
     for t in tasks {
-        t.await.map_err(|e| WalError::Corrupt(e.to_string()))??;
+        let end = t.await.map_err(|e| WalError::Corrupt(e.to_string()));
+        downloads = downloads.and(end.flatten());
     }
+    downloads?;
     if had_downloads {
         reporter.bar("Downloading packs", total_bytes, Some(total_bytes), "bytes");
         reporter.notice("Packs installed; local copy is complete");
