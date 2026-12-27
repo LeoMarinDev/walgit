@@ -163,13 +163,7 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
     // Integrity before everything else that builds on the object set.
     let fsck = crate::ops::read_fsck(&handle).await.ok().flatten();
     if let Some(f) = &fsck {
-        metrics::gauge!("walgit_repo_missing_objects", "repo" => id.to_string()).set(
-            if f.repaired_seq > 0 {
-                0.0
-            } else {
-                f.missing_total as f64
-            },
-        );
+        crate::ops::show_fsck(id, f);
         if !f.missing.is_empty() && f.repaired_seq == 0 && cfg.upstream.git.is_some() {
             if !crate::ops::audit_predates_record(f, &handle.manifest()) {
                 return Ok(Unit::Repair(f.missing_total));

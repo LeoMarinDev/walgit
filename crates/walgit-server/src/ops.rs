@@ -236,6 +236,20 @@ pub async fn read_fsck(
     }
 }
 
+/// Shows an audit in the gauges. After a repair they are 0 until the next audit.
+pub(crate) fn show_fsck(id: &RepoId, fsck: &walgit_proto::v1::FsckReport) {
+    let open = |count: u64| {
+        if fsck.repaired_seq > 0 {
+            0.0
+        } else {
+            count as f64
+        }
+    };
+    metrics::gauge!("walgit_repo_missing_objects", "repo" => id.to_string())
+        .set(open(fsck.missing_total));
+    metrics::gauge!("walgit_repo_fsck_problems", "repo" => id.to_string()).set(open(fsck.problems));
+}
+
 /// The record changed after this audit, so the audit can list blobs that are now
 /// permitted.
 pub(crate) fn audit_predates_record(
@@ -417,8 +431,7 @@ async fn run(
                 )
                 .await
                 .map_err(|e| format!("writing fsck.pb: {e}"))?;
-            metrics::gauge!("walgit_repo_missing_objects", "repo" => id.to_string())
-                .set(missing.len() as f64);
+            show_fsck(id, &fsck);
             tracing::info!(repo = %id, seq, missing = missing.len(), problems = verdict.problems, elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX), "fsck recorded");
             let summary = if verdict.ok {
                 format!(

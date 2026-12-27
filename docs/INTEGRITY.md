@@ -33,13 +33,17 @@ holds the whole pack set (`packs_fit()` — the SSD host for a large repository;
 `.rev`, `.bitmap`, multi-pack index and commit-graph files, which the first command ignores from Git 2.56. It writes
 the verdict to **`repos/<o>/<r>/fsck.pb`** (`FsckReport {seq, at, host, missing[≤100 k], missing_total, problems,
 elapsed_secs, repaired_seq}`; overwritten, not WAL). Missing objects are a *finding* (unit ok, plan shows `repair`
-next), corrupt objects a failure. Gauge `walgit_repo_missing_objects{repo}` is set from the report on every pass. Due
-when: never audited, older than the interval, or a repair landed since (`repaired_seq > 0` → re-verify). Manual: `POST
-/{o}/{r}/api/ops/fsck` with `connectivity=1` (WAL page) writes the same report. the monorepo on the SSD host: ~10 min.
+next), corrupt objects a failure. Gauges `walgit_repo_missing_objects{repo}` and `walgit_repo_fsck_problems{repo}` are
+set from the report on every pass. Due when: never audited, older than the interval, or a repair landed since
+(`repaired_seq > 0` → re-verify). Manual: `POST /{o}/{r}/api/ops/fsck` with `connectivity=1` (WAL page) writes the same
+report. the monorepo on the SSD host: ~10 min.
 
 The audit reads each line of `git fsck`. A byte that is not UTF-8, for example in a tag name, becomes a replacement
 character. If a read of the output fails, the task fails and `fsck.pb` stays as it is, because a lost line can be the
 only sign of a problem.
+
+If a signal stops `git fsck`, or if its lines do not explain its exit code, the report has at least one problem. Thus the
+overview does not show `clean`, and the task log names the cause.
 
 With an absent-blob record (D50) the audit reads a private repository and not the serving copy (`audit_view.rs`). It is
 `cache.dir/.audit/audit-<random>`, with links to the live packs and with the refs of the same manifest. The serving copy

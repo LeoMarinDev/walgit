@@ -198,7 +198,15 @@ impl Findings {
         verdict.revealed.dedup();
         // Each bit needs its own excused line; a signal has no code.
         let code_excused = report.exit_code.is_some_and(|c| c & !excused_bits == 0);
-        verdict.ok = verdict.problems == 0 && code_excused;
+        // The stored report has no exit code, so its count must show this failure.
+        if verdict.problems == 0 && !code_excused {
+            verdict.problems = 1;
+            log(match report.exit_code {
+                Some(code) => format!("the lines of git fsck do not explain its exit code {code}"),
+                None => "a signal stopped git fsck".to_owned(),
+            });
+        }
+        verdict.ok = verdict.problems == 0;
         verdict
     }
 }
@@ -449,12 +457,18 @@ mod tests {
         assert_eq!(logged, [line]);
     }
 
+    /// The stored report has only the count, so the count shows the failure.
     #[test]
     fn an_exit_code_without_an_excused_line_is_a_failure() {
         for code in [Some(3), Some(4), Some(6), Some(128), None] {
-            let (verdict, _) = permitted(three(X), code, 2).run();
-            assert_eq!(verdict.problems, 0, "{code:?}");
+            let (verdict, logged) = permitted(three(X), code, 2).run();
+            assert_eq!(verdict.problems, 1, "{code:?}");
             assert!(!verdict.ok, "{code:?}");
+            let cause = match code {
+                Some(code) => format!("the lines of git fsck do not explain its exit code {code}"),
+                None => "a signal stopped git fsck".to_owned(),
+            };
+            assert_eq!(logged, [cause]);
         }
     }
 

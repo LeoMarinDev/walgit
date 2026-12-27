@@ -922,6 +922,38 @@ async fn an_audit_from_before_the_record_starts_no_repair() {
     }
 }
 
+/// The test writes the report itself, because an audit in this process sets the same gauges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_pass_shows_the_stored_audit_in_the_gauges() {
+    let src = source();
+    let started = Server::start_with_tweak(|c| {
+        c.maintenance.checkpoints = false;
+        c.packs.enabled = false;
+    });
+    let server = step("start", started).await.unwrap();
+    let handle = store_with(&server, &src, "stored", &[]).await;
+    point(&handle, MAIN, &src.c3).await;
+    for (repaired_seq, gauges) in [(0, [Some(2), Some(3)]), (1, [Some(0), Some(0)])] {
+        let report = FsckReport {
+            missing_total: 2,
+            problems: 3,
+            repaired_seq,
+            ..Default::default()
+        };
+        let body = report.encode_to_vec();
+        let write = handle
+            .store()
+            .put_bytes(keys::FSCK, body, PutMode::Overwrite);
+        step("write finding", write).await.unwrap();
+        next(&server, &handle).await;
+        assert_eq!(
+            fsck_gauges(&server, "stored").await,
+            gauges,
+            "{repaired_seq}"
+        );
+    }
+}
+
 /// The range of a ref can start at a commit that the ref no longer reaches.
 /// `git fsck` follows the refs only, so it cannot see the absent blob.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1450,6 +1482,72 @@ async fn a_record_can_come_during_git_fsck_of_an_audit() {
         assert_eq!(value["seq"], before, "{name}");
         for file in ["started", "go"] {
             std::fs::remove_file(tools.join(file)).unwrap();
+        }
+    }
+}
+
+/// In its own process, because a `git` script comes first in its `PATH`. For `fsck`, the script
+/// runs the text of a file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_that_git_does_not_finish_is_not_clean() {
+    let path = std::env::var("PATH").unwrap();
+    let stop = PathBuf::from(path.split(':').next().unwrap()).join("stop-fsck");
+    if !stop.exists() {
+        let tools = tempfile::tempdir().unwrap();
+        let dir = tools.path().display();
+        std::fs::write(tools.path().join("stop-fsck"), ":").unwrap();
+        let text = format!(
+            "PATH=\"${{PATH#*:}}\"\ncase \" $* \" in *\" fsck \"*) . '{dir}/stop-fsck';; esac\n\
+             exec git \"$@\""
+        );
+        script(&tools.path().join("git"), &text);
+        let test = "an_audit_that_git_does_not_finish_is_not_clean";
+        run_in_own_process(test, "PATH", &format!("{dir}:{path}"));
+        return;
+    }
+    let src = source();
+    let server = start().await;
+    let handle = store_with(&server, &src, "unfinished", &[]).await;
+    point(&handle, MAIN, &src.c3).await;
+    let code = "the lines of git fsck do not explain its exit code 16";
+    for (text, cause) in [
+        ("kill -KILL $$", Some("a signal stopped git fsck")),
+        ("exit 16", Some(code)),
+        // The real `git fsck` runs, and the repository is clean.
+        (":", None),
+    ] {
+        std::fs::write(&stop, text).unwrap();
+        for flags in BOTH_MODES {
+            let (value, log) = op(&server.state, "unfinished", "fsck", flags).await;
+            let problems = u64::from(cause.is_some());
+            if let Some(cause) = cause {
+                let error = value.unwrap_err();
+                assert!(error.contains("found 1 problem(s) (0 missing"), "{error}");
+                assert!(log.iter().any(|l| l == cause), "{text}: {log:#?}");
+            } else {
+                assert_eq!(value.unwrap()["ok"], true, "{log:#?}");
+            }
+            let found = step("read finding", ops::read_fsck(&handle)).await;
+            let found = found.unwrap().unwrap();
+            assert_eq!(
+                (found.problems, found.missing_total),
+                (problems, 0),
+                "{text}"
+            );
+
+            let page = server.get_text("/o/unfinished/api/overview", &[]);
+            let page = step("read overview", page).await.unwrap();
+            let page: Value = serde_json::from_str(&page).unwrap();
+            let health = &page["health"];
+            let deep = health["deep"].as_str().unwrap();
+            assert_eq!(deep.starts_with("clean"), cause.is_none(), "{text}: {deep}");
+            assert_eq!(
+                health["status"] == "error",
+                cause.is_some(),
+                "{text}: {health}"
+            );
+            let gauges = fsck_gauges(&server, "unfinished").await;
+            assert_eq!(gauges, [Some(0), Some(problems)], "{text}");
         }
     }
 }
@@ -5178,13 +5276,29 @@ async fn a_content_that_a_range_needs_is_not_excluded() {
     assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
 }
 
-/// The value of the counter for refused pushes. All tests of this program share it.
-async fn refusals(server: &Server, reason: &str) -> u64 {
+/// The value of one metric. All tests of this program share the metrics.
+async fn metric(server: &Server, name: &str) -> Option<u64> {
     let text = step("read metrics", server.get_text("/metrics", &[])).await;
-    let name = format!("walgit_push_refused_total{{reason=\"{reason}\"}} ");
     let text = text.unwrap();
-    let value = text.lines().find_map(|line| line.strip_prefix(&name));
-    value.map_or(0, |value| value.parse().unwrap())
+    let mut lines = text.lines();
+    let value = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+    value.map(|value| value.parse().unwrap())
+}
+
+/// The value of the counter for refused pushes.
+async fn refusals(server: &Server, reason: &str) -> u64 {
+    let name = format!("walgit_push_refused_total{{reason=\"{reason}\"}}");
+    metric(server, &name).await.unwrap_or(0)
+}
+
+/// The gauges of the last audit: the absent objects and the problems.
+async fn fsck_gauges(server: &Server, name: &str) -> [Option<u64>; 2] {
+    let missing = format!("walgit_repo_missing_objects{{repo=\"o/{name}\"}}");
+    let problems = format!("walgit_repo_fsck_problems{{repo=\"o/{name}\"}}");
+    [
+        metric(server, &missing).await,
+        metric(server, &problems).await,
+    ]
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
