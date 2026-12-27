@@ -52,9 +52,11 @@ impl MaintenanceInput {
 pub async fn reopen(
     root: PathBuf,
     packs: Vec<PackRef>,
-    refs: RefSnapshot,
+    refs: impl Into<Arc<RefSnapshot>>,
 ) -> Result<MaintenanceInput, GitError> {
+    let refs = refs.into();
     tokio::task::spawn_blocking(move || {
+        let refs = Arc::unwrap_or_clone(refs);
         let lock = lock_attempt(&root)?;
         walgit_proto::snapshot::validate(&refs)
             .map_err(|e| GitError::InvalidInput(e.to_string()))?;
@@ -232,10 +234,12 @@ pub async fn prepare<P: Send + 'static>(
     source: PathBuf,
     scratch_parent: PathBuf,
     packs: Vec<PackRef>,
-    refs: RefSnapshot,
+    refs: impl Into<Arc<RefSnapshot>>,
     reader_pin: P,
 ) -> Result<MaintenanceInput, GitError> {
+    let refs = refs.into();
     tokio::task::spawn_blocking(move || {
+        let refs = Arc::unwrap_or_clone(refs);
         let _pin = reader_pin;
         prepare_blocking(&source, &scratch_parent, packs, refs)
     })

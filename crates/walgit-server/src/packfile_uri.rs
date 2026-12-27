@@ -4,7 +4,9 @@ use axum::response::Response;
 
 use crate::{AppState, error::ApiError, repo::RepoRoute, smart, static_object};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 use walgit_git::packfile_uri::{PackfileUri, Selection};
+use walgit_git::stop::task_failed;
 use walgit_proto::v1::{PackAudience, PackGroupCoverage, PackKind, RefSnapshot};
 use walgit_wal::{FetchView, RepoHandle};
 
@@ -34,7 +36,7 @@ pub async fn select(
     {
         return None;
     }
-    let view = handle.fetch_view().await.ok()?;
+    let view = Arc::new(handle.fetch_view().await.ok()?);
     let policy = view.config.refs.policy_identity();
     let mut candidates: Vec<_> = view
         .manifest
@@ -51,6 +53,7 @@ pub async fn select(
         .into_iter()
         .collect();
     candidates.reverse();
+    let request = Arc::new(request.clone());
     // Shared request budget, not three attempts per group or dependency.
     for (seq, key) in candidates.into_iter().take(3) {
         let snapshot = match handle.read_coverage_snapshot(&view, &key, seq).await {
@@ -60,7 +63,13 @@ pub async fn select(
                 continue;
             }
         };
-        if let Some(mut selection) = select_snapshot(&view, request, &snapshot, &key, base_url) {
+        let (task_view, task_request) = (view.clone(), request.clone());
+        let base = base_url.to_string();
+        let selection = tokio::task::spawn_blocking(move || {
+            select_snapshot(&task_view, &task_request, &snapshot, &key, &base)
+        });
+        let selection = selection.await.map_err(task_failed).ok()?;
+        if let Some(mut selection) = selection {
             if request.packfile_indexes {
                 for pack in &mut selection.packs {
                     pack.index = local_index_uri(handle, pack, base_url).await;

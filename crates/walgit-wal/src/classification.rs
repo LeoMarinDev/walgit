@@ -174,7 +174,7 @@ pub(crate) async fn validate_certificates(
         .flat_map(|p| &p.group_coverages)
         .collect();
     let mut validated = BTreeSet::new();
-    let mut snapshots: BTreeMap<String, walgit_proto::v1::RefSnapshot> = BTreeMap::new();
+    let mut snapshots: BTreeMap<String, Arc<walgit_proto::v1::RefSnapshot>> = BTreeMap::new();
     for checksum in changed {
         let pack = live
             .get(checksum.as_str())
@@ -276,13 +276,13 @@ pub(crate) async fn validate_certificates(
                             "coverage snapshot is not committed or supplied by its producer",
                         ));
                     }
-                    crate::snapshots::read_snapshot(
+                    let read = crate::snapshots::read_snapshot(
                         &handle.store,
                         &proof.refs_key,
                         proof.covers_seq,
                         &before.object_format,
-                    )
-                    .await?
+                    );
+                    Arc::new(read.await?)
                 };
                 snapshots.insert(proof.refs_key.clone(), snapshot.clone());
                 if snapshot.seq != proof.covers_seq

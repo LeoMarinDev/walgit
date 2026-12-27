@@ -24,7 +24,84 @@ pub enum Work {
 #[cfg(test)]
 mod planner_tests {
     use super::*;
-    use walgit_proto::v1::{AbsentBlobsRef, BaseRebuild};
+    use walgit_proto::v1::{AbsentBlobsRef, BaseRebuild, Ref, RefSnapshot};
+
+    /// Runs `work` while the only blocking thread is busy. The result is true if `work` waited for it.
+    async fn waits_for_blocking_thread<T>(work: impl Future<Output = T>) -> (bool, T) {
+        let (started, start) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = wait.recv();
+        });
+        start.await.unwrap();
+        let mut work = std::pin::pin!(work);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut work).await;
+        drop(release);
+        busy.await.unwrap();
+        match early {
+            Ok(done) => (false, done),
+            Err(_) => (true, work.await),
+        }
+    }
+
+    #[test]
+    fn a_journal_check_does_not_block_a_worker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let snapshot = |oid: &str| RefSnapshot {
+            seq: 1,
+            object_format: "sha1".into(),
+            refs: vec![Ref {
+                name: "refs/heads/main".into(),
+                oid: oid.repeat(40),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let manifest = Manifest {
+            repo: "test/journal".into(),
+            head_seq: 1,
+            object_format: "sha1".into(),
+            format_version: walgit_proto::WAL_FORMAT_VERSION,
+            ..Default::default()
+        };
+        let config = Arc::new(Config::default());
+        let journal = |refs: &RefSnapshot| Journal {
+            root: PathBuf::new(),
+            manifest: manifest.encode_to_vec(),
+            refs: refs.encode_to_vec(),
+            policy: config.refs.policy_identity(),
+            tuning: "tuning".into(),
+            selected: Vec::new(),
+            tier: 0,
+            global: false,
+            metadata: false,
+            receipts: Vec::new(),
+            request: 0,
+        };
+        let current = PublicationView {
+            manifest: Arc::new(manifest.clone()),
+            version: None,
+            refs: Arc::new(snapshot("1")),
+            config: config.clone(),
+        };
+        runtime.block_on(async {
+            let same = journal(&current.refs);
+            let work = compatible(&same, &current, "tuning");
+            let (waited, captured) = waits_for_blocking_thread(work).await;
+            assert_eq!(captured.unwrap().refs, current.refs);
+            assert!(waited, "the check ran on the worker");
+
+            let changed = journal(&snapshot("2"));
+            let result = compatible(&changed, &current, "tuning").await;
+            let error = result.err().expect("different refs");
+            assert_eq!(error.to_string(), "scratch refs changed");
+        });
+    }
 
     #[test]
     fn count_trigger_does_not_rewrite_a_disproportionately_large_buffer() {
@@ -410,6 +487,7 @@ use crate::ops::Log;
 use anyhow::{Context, ensure};
 use prost::Message;
 use std::path::{Path, PathBuf};
+use walgit_git::stop::task_failed;
 use walgit_git::{AbsentSet, GitError, maintenance_input, pack_segments};
 use walgit_proto::v1::{PackAudience, PackGroupCoverage};
 use walgit_store::StoreError;
@@ -562,7 +640,7 @@ async fn save_journal(path: &Path, journal: &Journal) -> anyhow::Result<()> {
     tokio::fs::rename(tmp, path).await?;
     Ok(())
 }
-fn compatible(
+async fn compatible(
     journal: &Journal,
     current: &PublicationView,
     tuning: &str,
@@ -577,15 +655,20 @@ fn compatible(
         manifest.repo == current.manifest.repo,
         "scratch repository changed"
     );
-    let refs = walgit_proto::v1::RefSnapshot::decode(journal.refs.as_slice())?;
-    walgit_proto::snapshot::validate(&refs)?;
-    ensure!(
-        refs.refs == current.refs.refs
-            && refs.head_target == current.refs.head_target
-            && refs.object_format == current.refs.object_format
-            && refs.seq <= current.refs.seq,
-        "scratch refs changed"
-    );
+    let (bytes, live) = (journal.refs.clone(), current.refs.clone());
+    let refs = tokio::task::spawn_blocking(move || {
+        let refs = walgit_proto::v1::RefSnapshot::decode(bytes.as_slice())?;
+        walgit_proto::snapshot::validate(&refs)?;
+        ensure!(
+            refs.refs == live.refs
+                && refs.head_target == live.head_target
+                && refs.object_format == live.object_format
+                && refs.seq <= live.seq,
+            "scratch refs changed"
+        );
+        anyhow::Ok(refs)
+    });
+    let refs = Arc::new(refs.await.map_err(task_failed)??);
     // Every original input remains exact and committed. Additive outputs from
     // this attempt are harmless; other new inputs require a fresh capture.
     let output_ids = journal
@@ -860,7 +943,7 @@ async fn run_unit(
                 journal.request == *request,
                 "the stopped unit belongs to a different base rebuild request"
             );
-            let captured = compatible(&journal, &current, &tuning)?;
+            let captured = compatible(&journal, &current, &tuning).await?;
             // The record of the captured packs, which can be older than the current one.
             let absent = permitted(handle, &captured.manifest).await?;
             let mut input = maintenance_input::reopen(
@@ -965,10 +1048,14 @@ async fn run_unit(
         };
         let physical =
             pack_segments::plan(input, planning_ids, cfg.refs.clone(), resources).await?;
+        let refs = current.refs.clone();
+        let refs = tokio::task::spawn_blocking(move || refs.encode_to_vec())
+            .await
+            .map_err(task_failed)?;
         let journal = Journal {
             root: scratch,
             manifest: current.manifest.encode_to_vec(),
-            refs: current.refs.encode_to_vec(),
+            refs,
             policy: cfg.refs.policy_identity(),
             tuning,
             selected,
@@ -1256,10 +1343,12 @@ async fn repair_metadata(
         lease.lock().await.heartbeat(cfg.packs.lease_ttl).await?;
         handle.reclassify_packs(batch, &[]).await?;
     }
-    let roots = walgit_git::pack_groups::resolve_groups(
-        &cfg.refs,
-        &walgit_git::RefSnapshotData::from(captured.refs.clone()),
-    )?;
+    let (groups, refs) = (cfg.refs.clone(), captured.refs.clone());
+    let roots = tokio::task::spawn_blocking(move || {
+        let refs = walgit_git::RefSnapshotData::from(Arc::unwrap_or_clone(refs));
+        walgit_git::pack_groups::resolve_groups(&groups, &refs)
+    });
+    let roots = roots.await.map_err(task_failed)??;
     let members: BTreeMap<String, Vec<String>> = cfg
         .refs
         .packfiles

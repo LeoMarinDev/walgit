@@ -2,6 +2,7 @@
 //! not publication evidence. Callers bind these mappings to their CAS snapshot.
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 
 use gix_hash::ObjectId;
 use walgit_git::stop::task_failed;
@@ -91,7 +92,7 @@ impl ReplacementInventory {
         handle: &RepoHandle,
         current: &Manifest,
         result: &Manifest,
-        refs: &RefSnapshot,
+        refs: &Arc<RefSnapshot>,
     ) -> Result<Self, WalError> {
         let reporter = Reporter::for_repo(handle.progress.clone());
         reporter.notice(if self.conserved {

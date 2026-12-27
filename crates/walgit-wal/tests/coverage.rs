@@ -1190,3 +1190,57 @@ async fn canonical_checkpoint_and_strict_format_validation() {
     assert!(reader.open(&id()).await.is_err());
     assert!(h.sync_refs().await.is_err());
 }
+
+/// Runs `work` while the only blocking thread is busy. The result is true if `work` waited for it.
+async fn waits_for_blocking_thread<T>(work: impl Future<Output = T>) -> (bool, T) {
+    let (started, start) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let busy = tokio::task::spawn_blocking(move || {
+        let _ = started.send(());
+        let _ = wait.recv();
+    });
+    start.await.unwrap();
+    let mut work = std::pin::pin!(work);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut work).await;
+    drop(release);
+    busy.await.unwrap();
+    match early {
+        Ok(done) => (false, done),
+        Err(_) => (true, work.await),
+    }
+}
+
+#[test]
+fn stored_ref_snapshots_do_not_block_a_worker() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let store = MemoryStore::shared();
+        let d = tempfile::tempdir().unwrap();
+        let registry = Registry::new(store.clone(), Arc::new(config(d.path())));
+        let h = registry.create(&id(), ObjectFormat::Sha1).await.unwrap();
+        h.publish_settings("", "test", "generation one")
+            .await
+            .unwrap();
+        let mut manifest = (*h.manifest()).clone();
+        manifest.packs = vec![pack(1)];
+        manifest.revision += 1;
+        seed(&store, &manifest).await;
+        let view = h.publication_view().await.unwrap();
+        let snapshot = h.prepare_coverage_snapshot(&view).await.unwrap();
+        let policy = view.config.refs.policy_identity();
+        let c = classify(&pack(1), "code", &policy, &snapshot, &[pack(1)]);
+        h.reclassify_packs(&[c], std::slice::from_ref(&snapshot))
+            .await
+            .unwrap();
+
+        let (read, refs) = waits_for_blocking_thread(h.pin_coverage_refs(1)).await;
+        assert_eq!(refs.unwrap(), *snapshot.snapshot());
+        let (encode, again) = waits_for_blocking_thread(h.prepare_coverage_snapshot(&view)).await;
+        assert_eq!(again.unwrap().key(), snapshot.key());
+        assert_eq!([read, encode], [true; 2], "read, encode");
+    });
+}

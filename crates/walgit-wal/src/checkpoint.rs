@@ -139,9 +139,9 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
 
     // Build refs snapshot from local repo
     let snap = &view.refs;
-    let snap_bytes =
-        walgit_proto::snapshot::encode(snap).map_err(|e| WalError::Corrupt(e.to_string()))?;
-    let refs_key = walgit_proto::snapshot::key(&snap_bytes);
+    let (refs_key, snap_bytes) = crate::snapshots::encode_snapshot(snap.clone())
+        .await?
+        .map_err(|e| WalError::Corrupt(e.to_string()))?;
 
     // Provenance for the slot planner (D22): the earliest state ever (carried forward) and the
     // time of the newest folded entry — from what this writer already applied (`first_entry_time`

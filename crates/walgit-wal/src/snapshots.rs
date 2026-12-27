@@ -14,7 +14,7 @@ use crate::{RepoHandle, WalError};
 pub struct PublicationView {
     pub manifest: Arc<Manifest>,
     pub version: Option<Version>,
-    pub refs: RefSnapshot,
+    pub refs: Arc<RefSnapshot>,
     pub config: Arc<walgit_config::Config>,
 }
 
@@ -30,7 +30,7 @@ pub struct FetchView {
 #[derive(Clone, Debug)]
 pub struct CoverageSnapshot {
     pub(crate) key: String,
-    pub(crate) snapshot: RefSnapshot,
+    pub(crate) snapshot: Arc<RefSnapshot>,
     pub(crate) repo: String,
 }
 
@@ -112,13 +112,26 @@ pub(crate) async fn read_snapshot(
         .get_bytes(key)
         .await?
         .ok_or_else(|| WalError::Corrupt(format!("missing committed refs snapshot {key}")))?;
+    let (key, format) = (key.to_string(), format.to_string());
+    tokio::task::spawn_blocking(move || decode_snapshot(&key, seq, &format, &bytes))
+        .await
+        .map_err(task_failed)?
+}
+
+/// Decodes and checks all refs of a stored snapshot. Call it on a blocking thread.
+fn decode_snapshot(
+    key: &str,
+    seq: u64,
+    format: &str,
+    bytes: &[u8],
+) -> Result<RefSnapshot, WalError> {
     let mut snapshot = if key.starts_with("checkpoints/refs/") {
-        walgit_proto::snapshot::decode_verified(key, &bytes)
+        walgit_proto::snapshot::decode_verified(key, bytes)
             .map_err(|e| WalError::Corrupt(format!("refs snapshot: {e}")))?
     } else {
         // Old snapshots did not consistently carry seq/object_format. The
         // committed checkpoint supplies those facts; never infer its refs key.
-        let mut s = RefSnapshot::decode(bytes.as_ref())
+        let mut s = RefSnapshot::decode(bytes)
             .map_err(|e| WalError::Corrupt(format!("refs snapshot decode: {e}")))?;
         if s.seq == 0 {
             s.seq = seq;
@@ -138,6 +151,17 @@ pub(crate) async fn read_snapshot(
     }
     snapshot.created_at = None;
     Ok(snapshot)
+}
+
+/// The canonical bytes of a snapshot and their key, made on a blocking thread.
+pub(crate) async fn encode_snapshot(
+    refs: Arc<RefSnapshot>,
+) -> Result<anyhow::Result<(String, Vec<u8>)>, WalError> {
+    let done = tokio::task::spawn_blocking(move || {
+        let bytes = walgit_proto::snapshot::encode(&refs)?;
+        Ok((walgit_proto::snapshot::key(&bytes), bytes))
+    });
+    Ok(done.await.map_err(task_failed)?)
 }
 
 pub(crate) async fn checkpoint_snapshot(
@@ -235,13 +259,18 @@ impl RepoHandle {
         let _sync = self.sync_mutex.lock().await;
         self.sync_locked_inner(&tracing::Span::current()).await?;
         let (manifest, version) = self.manifest_pair();
-        let refs = self.read_refs(LocalRepo::refs).await?;
-        let mut snapshot: RefSnapshot = refs.into();
-        snapshot.seq = manifest.head_seq;
-        snapshot.object_format.clone_from(&manifest.object_format);
-        snapshot.created_at = None;
-        let refs = walgit_proto::snapshot::canonicalize(&snapshot)
+        let captured = manifest.clone();
+        let refs = self
+            .read_refs(move |local| {
+                let mut snapshot: RefSnapshot = local.refs()?.into();
+                snapshot.seq = captured.head_seq;
+                snapshot.object_format.clone_from(&captured.object_format);
+                snapshot.created_at = None;
+                Ok(walgit_proto::snapshot::canonicalize(&snapshot))
+            })
+            .await?
             .map_err(|e| WalError::Corrupt(e.to_string()))?;
+        let refs = Arc::new(refs);
         let config = self.validated_config_for_manifest(&manifest)?;
         Ok(PublicationView {
             manifest,
@@ -264,9 +293,9 @@ impl RepoHandle {
                 "coverage view does not match repository/generation".into(),
             ));
         }
-        let bytes = walgit_proto::snapshot::encode(&view.refs)
+        let (key, bytes) = encode_snapshot(view.refs.clone())
+            .await?
             .map_err(|e| WalError::Invalid(e.to_string()))?;
-        let key = walgit_proto::snapshot::key(&bytes);
         put_snapshot(&self.store, &key, bytes).await?;
         Ok(CoverageSnapshot {
             key,

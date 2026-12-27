@@ -519,17 +519,8 @@ impl Scratch {
         let mut command = self.command(git_dir)?;
         command.args(["for-each-ref", "--format=%(refname)", prefix]);
         let old = output(command, "for-each-ref").await?;
-        let new: Vec<String> = (0..ids.len()).map(|n| format!("{prefix}{n}")).collect();
-        let kept: HashSet<&[u8]> = new.iter().map(String::as_bytes).collect();
-        let mut input = Vec::new();
-        for name in text_lines(&old).filter(|name| !kept.contains(name)) {
-            input.extend_from_slice(b"delete ");
-            input.extend_from_slice(name);
-            input.push(b'\n');
-        }
-        for (name, id) in new.iter().zip(ids) {
-            input.extend_from_slice(format!("update {name} {id}\n").as_bytes());
-        }
+        let (prefix, ids) = (prefix.to_string(), ids.to_vec());
+        let input = blocking(move || Ok(ref_commands(&prefix, &ids, &old))).await?;
         if input.is_empty() {
             return Ok(());
         }
@@ -538,6 +529,23 @@ impl Scratch {
         filter(command, "update-ref", input, Stdio::piped()).await?;
         Ok(())
     }
+}
+
+/// The input of `git update-ref` that replaces the refs `old` with `<prefix><n>` for each of
+/// `ids`. It examines all refs, so call it on a blocking thread.
+fn ref_commands(prefix: &str, ids: &[ObjectId], old: &[u8]) -> Vec<u8> {
+    let new: Vec<String> = (0..ids.len()).map(|n| format!("{prefix}{n}")).collect();
+    let kept: HashSet<&[u8]> = new.iter().map(String::as_bytes).collect();
+    let mut input = Vec::new();
+    for name in text_lines(old).filter(|name| !kept.contains(name)) {
+        input.extend_from_slice(b"delete ");
+        input.extend_from_slice(name);
+        input.push(b'\n');
+    }
+    for (name, id) in new.iter().zip(ids) {
+        input.extend_from_slice(format!("update {name} {id}\n").as_bytes());
+    }
+    input
 }
 
 impl Scratch {
