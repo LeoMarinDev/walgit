@@ -2824,3 +2824,136 @@ async fn empty_pack_push_is_refused_with(check_connectivity: bool) -> TestResult
     );
     Ok(())
 }
+
+/// Stops the next read of `packed-refs`. A thread calls `stopped` when the read has started,
+/// and the read ends after the return of `stopped`.
+fn stop_ref_read<T: Send + 'static>(
+    packed: std::path::PathBuf,
+    stopped: impl FnOnce() -> T + Send + 'static,
+) -> anyhow::Result<std::thread::JoinHandle<anyhow::Result<T>>> {
+    let bytes = std::fs::read(&packed).unwrap_or_default();
+    let fifo = packed.with_extension("fifo");
+    let made = Command::new("mkfifo").arg(&fifo).status()?;
+    anyhow::ensure!(made.success(), "mkfifo {}", fifo.display());
+    std::fs::rename(&fifo, &packed)?;
+    Ok(std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut writer = loop {
+            if let Some(writer) = harness::fifo_writer(&packed)? {
+                break writer;
+            }
+            anyhow::ensure!(start.elapsed().as_secs() < 30, "no request reads the refs");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        // Only this read stops. The later ones get a normal file.
+        std::fs::remove_file(&packed)?;
+        std::fs::write(&packed, &bytes)?;
+        writer.write_all(&bytes)?;
+        let result = stopped();
+        drop(writer);
+        Ok(result)
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn work_on_all_refs_does_not_block_a_worker() -> TestResult {
+    // The commit-graph task of the push also starts git, which reads the refs.
+    let server = Server::start_with_tweak(|cfg| cfg.git.commit_graph = false).await?;
+    server.put_repo("t", "r").await?;
+    let url = server.repo_url("t", "r");
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["push", &url, "HEAD:refs/heads/main"])?;
+    let id = git_in(&src, &["rev-parse", "HEAD"])?;
+    let line = format!("{} refs/heads/main", id.trim());
+    let repo = walgit_git::RepoId::new("t", "r")?;
+    let repo = server.state.registry.open(&repo).await?;
+    let packed = repo.local().path().join("packed-refs");
+
+    let v0 = reqwest::Client::new().get(format!("{url}/info/refs?service=git-upload-pack"));
+    let ls_refs = || post_upload_pack(&url, "version=2", "0014command=ls-refs\n00010000");
+    let mut served = Vec::new();
+    // The last request finds its lines in the cache, but it still reads the refs.
+    for request in [v0, ls_refs(), ls_refs()] {
+        let (started, start) = tokio::sync::oneshot::channel();
+        let (answered, answer) = std::sync::mpsc::channel();
+        let thread = stop_ref_read(packed.clone(), move || {
+            let _ = started.send(());
+            // Not a timer of the runtime: it stops together with the worker.
+            answer
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok()
+        })?;
+        let health = async {
+            start.await?;
+            let status = server.get_status("/healthz").await?;
+            let _ = answered.send(());
+            anyhow::Ok(status)
+        };
+        let (response, health) = tokio::join!(request.send(), health);
+        served.push(thread.join().unwrap()?);
+        assert_eq!(health?, 200);
+        let text = response?.text().await?;
+        assert!(text.contains(&line), "{text}");
+    }
+    assert_eq!(served, [true; 3], "v0, ls-refs, ls-refs from the cache");
+    Ok(())
+}
+
+/// The read of the refs continues after its client goes away. It needs the packs for the tags,
+/// and it counts against the limit of the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ref_read_without_its_client_keeps_the_packs_and_its_permit() -> TestResult {
+    use futures::FutureExt;
+    use std::time::Duration;
+    let server = Server::start_with_tweak(|cfg| {
+        cfg.cache.max_bytes = bytesize::ByteSize::b(0);
+        cfg.cache.evict_idle_after = Duration::ZERO;
+        // The commit-graph task of the push has a pin, which also keeps the packs.
+        cfg.git.commit_graph = false;
+        cfg.server.max_concurrent_per_repo = 1;
+    })
+    .await?;
+    server.put_repo("t", "r").await?;
+    let src = TestRepo::synthetic(1, 1)?;
+    let url = server.repo_url("t", "r");
+    git_in(&src, &["push", &url, "HEAD:refs/heads/main"])?;
+    let registry = &server.state.registry;
+    let repo = registry.open(&walgit_git::RepoId::new("t", "r")?).await?;
+    drop(repo.sync().await?);
+
+    let (started, start) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let thread = stop_ref_read(repo.local().path().join("packed-refs"), move || {
+        let _ = started.send(());
+        let _ = wait.recv();
+    })?;
+    // Without a connection, the test itself can stop the request and see its end.
+    let mut app = walgit_server::router(server.state.clone());
+    let request = axum::http::Request::get("/t/r.git/info/refs?service=git-upload-pack")
+        .body(axum::body::Body::empty())?;
+    let request = tokio::spawn(tower::Service::call(&mut app, request));
+    start.await?;
+    request.abort();
+    // The runtime drops the handler before it gives this result.
+    let stopped = tokio::time::timeout(Duration::from_secs(10), request).await?;
+    assert!(stopped.is_err_and(|e| e.is_cancelled()));
+
+    let permit = || server.state.semaphores.acquire("t/r");
+    let free = permit().now_or_never().is_some();
+    assert!(!free, "the permit ended under a read");
+    let report = registry.evict_idle().await?;
+    assert_eq!(report.evicted, 0, "the cache removed packs under a read");
+
+    release.send(())?;
+    thread.join().unwrap()?;
+    // Only the read kept them.
+    drop(tokio::time::timeout(Duration::from_secs(30), permit()).await?);
+    let evicted = async {
+        while registry.evict_idle().await?.evicted == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(30), evicted).await??;
+    Ok(())
+}

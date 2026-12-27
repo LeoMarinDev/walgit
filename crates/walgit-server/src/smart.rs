@@ -31,12 +31,32 @@ fn no_cache_headers() -> [(axum::http::HeaderName, &'static str); 3] {
         (axum::http::header::PRAGMA, "no-cache"),
     ]
 }
+/// Runs work on all refs on a blocking thread, because it can read all of them from the disk.
+/// The task continues after the client disconnects. It thus owns the permit of the repository
+/// and its own pin, because the request and its guard end then.
+async fn on_refs_thread(
+    handle: &Arc<walgit_wal::RepoHandle>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    work: impl FnOnce(&walgit_wal::RepoHandle) -> Result<Vec<u8>, ApiError> + Send + 'static,
+) -> Result<Vec<u8>, ApiError> {
+    let pin = handle.pin_local_objects().await;
+    let handle = handle.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _pin = pin;
+        work(&handle)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("refs: {}", task_failed(e))))?
+}
+
 /// `GET /{owner}/{repo}[.git]/info/refs?service=git-upload-pack|git-receive-pack`
 pub async fn info_refs(
     st: &AppState,
     route: &RepoRoute,
     headers: &HeaderMap,
     query: &str,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response, ApiError> {
     let service_param = parse_query(query, "service").unwrap_or_default();
     // Auth: read for upload-pack, write for receive-pack advertisement.
@@ -105,18 +125,21 @@ pub async fn info_refs(
         {
             buf.extend_from_slice(&cached);
         } else {
-            let start = buf.len();
-            let cfg = handle.validated_effective_config().map_err(wal_err)?;
-            // D50: a thin pack can have a delta against a blob that is absent here.
-            let guarded = is_receive && handle.manifest().absent_blobs.is_some();
-            let extra: &[&str] = if guarded { &["no-thin"] } else { &[] };
-            handle
-                .local()
-                .advertise_refs_v0_with(service, &mut buf, Some(&cfg.refs.advertise), extra)
-                .map_err(git_err)?;
-            st.caches
-                .ref_advert
-                .insert_v0(&repo_key, ver.as_ref(), service, &buf[start..]);
+            let cache = st.caches.ref_advert.clone();
+            buf = on_refs_thread(&handle, permit, move |handle| {
+                let start = buf.len();
+                let cfg = handle.validated_effective_config().map_err(wal_err)?;
+                // D50: a thin pack can have a delta against a blob that is absent here.
+                let guarded = is_receive && handle.manifest().absent_blobs.is_some();
+                let extra: &[&str] = if guarded { &["no-thin"] } else { &[] };
+                handle
+                    .local()
+                    .advertise_refs_v0_with(service, &mut buf, Some(&cfg.refs.advertise), extra)
+                    .map_err(git_err)?;
+                cache.insert_v0(&repo_key, ver.as_ref(), service, &buf[start..]);
+                Ok(buf)
+            })
+            .await?;
         }
     }
 
@@ -171,6 +194,7 @@ pub async fn upload_pack(
     route: &RepoRoute,
     headers: &HeaderMap,
     body: Body,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response, ApiError> {
     st.auth.require_read(headers).await.map_err(auth_err)?;
 
@@ -188,7 +212,9 @@ pub async fn upload_pack(
     // sync() is deferred to each handler path so the ReadGuard lives for the
     // entire streaming response (packs must not be removed mid-clone).
     match protocol {
-        walgit_git::pkt::Protocol::V2 => upload_pack_v2(st, route, headers, &handle, reader).await,
+        walgit_git::pkt::Protocol::V2 => {
+            upload_pack_v2(st, route, headers, &handle, reader, permit).await
+        }
         walgit_git::pkt::Protocol::V0 => upload_pack_v0(st, route, headers, &handle, reader).await,
     }
 }
@@ -233,6 +259,7 @@ async fn upload_pack_v2(
     headers: &HeaderMap,
     handle: &Arc<walgit_wal::RepoHandle>,
     reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response, ApiError> {
     let mut reader: RequestReader = reader.take(MAX_V2_COMMAND + 1);
     let cmd = walgit_git::pkt::read_command(&mut reader)
@@ -260,47 +287,48 @@ async fn upload_pack_v2(
                 peel: req.peel,
                 unborn: req.unborn,
             };
-            let repo_key = route.id.to_string();
-            let version = handle.manifest_version();
-            let mut lines = if let Some(lines) =
-                st.caches
-                    .ref_advert
-                    .get_v2_ls_refs(&repo_key, version.as_ref(), &args)
-            {
-                lines
-            } else {
-                let lines = handle.local().ls_refs(&args).map_err(git_err)?;
-                st.caches
-                    .ref_advert
-                    .insert_v2_ls_refs(&repo_key, version.as_ref(), &args, &lines);
-                lines
-            };
             let all_refs = cmd.cap("server-option") == Some("ref-view=all")
                 || cmd
                     .args
                     .iter()
                     .any(|arg| arg == "server-option=ref-view=all");
-            if !all_refs {
-                let cfg = handle.validated_effective_config().map_err(wal_err)?;
-                let refs = handle.local().ref_view().map_err(git_err)?;
-                lines.retain(|line| {
-                    let name = if line.name == "HEAD" {
-                        refs.head_target()
+            let repo_key = route.id.to_string();
+            let cache = st.caches.ref_advert.clone();
+            let buf = on_refs_thread(handle, permit, move |handle| {
+                // Before the refs: a publish sets the version after them.
+                let version = handle.manifest_version();
+                let mut lines =
+                    if let Some(lines) = cache.get_v2_ls_refs(&repo_key, version.as_ref(), &args) {
+                        lines
                     } else {
-                        &line.name
+                        let lines = handle.local().ls_refs(&args).map_err(git_err)?;
+                        cache.insert_v2_ls_refs(&repo_key, version.as_ref(), &args, &lines);
+                        lines
                     };
-                    walgit_config::refs::selectors_match(
-                        &cfg.refs.advertise,
-                        name,
-                        refs.head_target(),
-                    )
-                });
-            }
-            let mut buf = Vec::with_capacity(1024);
-            for line in &lines {
-                pktline::encode_text(&mut buf, &line.render(&args));
-            }
-            pktline::encode_flush(&mut buf);
+                if !all_refs {
+                    let cfg = handle.validated_effective_config().map_err(wal_err)?;
+                    let refs = handle.local().ref_view().map_err(git_err)?;
+                    lines.retain(|line| {
+                        let name = if line.name == "HEAD" {
+                            refs.head_target()
+                        } else {
+                            &line.name
+                        };
+                        walgit_config::refs::selectors_match(
+                            &cfg.refs.advertise,
+                            name,
+                            refs.head_target(),
+                        )
+                    });
+                }
+                let mut buf = Vec::with_capacity(1024);
+                for line in &lines {
+                    pktline::encode_text(&mut buf, &line.render(&args));
+                }
+                pktline::encode_flush(&mut buf);
+                Ok(buf)
+            })
+            .await?;
             Ok(text_response(
                 "application/x-git-upload-pack-result",
                 no_cache_headers(),

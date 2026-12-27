@@ -418,12 +418,12 @@ pub(crate) async fn dispatch_route(
                 packfile_uri::get(st, route, &method, &headers, peer).await
             }
             (&Method::GET, "info/refs") => {
-                let _permit = acquire(st, route).await;
-                smart::info_refs(st, route, &headers, &query).await
+                let permit = acquire(st, route).await;
+                smart::info_refs(st, route, &headers, &query, permit).await
             }
             (&Method::POST, "git-upload-pack") => {
-                let _permit = acquire(st, route).await;
-                smart::upload_pack(st, route, &headers, body.take().unwrap()).await
+                let permit = acquire(st, route).await;
+                smart::upload_pack(st, route, &headers, body.take().unwrap(), permit).await
             }
             (&Method::POST, "git-receive-pack") => {
                 let _permit = acquire(st, route).await;
