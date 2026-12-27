@@ -96,7 +96,8 @@ async fn warm(st: &Arc<AppState>, repo: &str) -> Result<String, String> {
     let span = task.span();
     let res: Result<String, String> = async {
         let guard = handle.sync_refs().await.map_err(|e| e.to_string())?;
-        let head = handle.local().refs().map_err(|e| e.to_string())?;
+        let refs = handle.read_refs(walgit_git::LocalRepo::refs_arc).await;
+        let refs = refs.map_err(|e| e.to_string())?;
         drop(guard);
         // Placement: a repository this host does not serve is warm at refs
         // level only (what the read-only fallback needs); no packs, no indexes.
@@ -107,7 +108,7 @@ async fn warm(st: &Arc<AppState>, repo: &str) -> Result<String, String> {
         {
             return Ok(format!(
                 "warm: refs only (not served here), {} refs",
-                head.refs.len()
+                refs.refs.len()
             ));
         }
         // The serving copy for git (Serve level: packs that fit, base side-
@@ -137,11 +138,7 @@ async fn warm(st: &Arc<AppState>, repo: &str) -> Result<String, String> {
             walgit_wal::ObjectAccess::Remote(_) => "remote pack indexes",
         };
         // Touch HEAD's root tree so the first page render is warm too.
-        let head_sha = head
-            .refs
-            .iter()
-            .find(|r| r.name == head.head_target)
-            .map(|r| r.oid.clone());
+        let head_sha = walgit_git::RefView::new(refs).head_oid();
         if let (Some(sha), walgit_wal::ObjectAccess::Remote(packs)) = (head_sha.as_deref(), &access)
             && let Ok(oid) = gix_hash::ObjectId::from_hex(sha.as_bytes())
         {

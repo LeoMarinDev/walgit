@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use prost::Message;
 use walgit_git::stop::task_failed;
+use walgit_git::{GitError, LocalRepo};
 use walgit_proto::v1::{Checkpoint, CheckpointRef, Manifest, RefSnapshot};
 use walgit_store::{ObjectStoreExt, Prefixed, PutMode, StoreError, Version};
 
@@ -165,6 +166,23 @@ pub(crate) async fn checkpoint_snapshot(
 }
 
 impl RepoHandle {
+    /// Reads the local refs on a blocking thread, because it can read all of them from the disk.
+    /// The read continues after its caller goes away. It thus owns a pin, because it can need
+    /// the packs for the tags. The caller holds the guard of a sync, or `sync_mutex`. The pin
+    /// is a second read lock, which is safe only because each writer uses `try_write()`.
+    pub async fn read_refs<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&LocalRepo) -> Result<T, GitError> + Send + 'static,
+    ) -> Result<T, WalError> {
+        let pin = self.pin_local_objects().await;
+        let local = self.local.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            let _pin = pin;
+            read(&local)
+        });
+        Ok(done.await.map_err(task_failed)??)
+    }
+
     /// All local refs and the manifest of the same state, without a request to the store.
     /// A publish and a sync change the refs before the manifest, both under this lock.
     pub async fn refs_and_manifest(
@@ -172,20 +190,14 @@ impl RepoHandle {
     ) -> Result<(Arc<walgit_git::RefSnapshotData>, Arc<Manifest>), WalError> {
         let _sync = self.sync_mutex.lock().await;
         let manifest = self.manifest();
-        let local = self.local.clone();
-        let refs = tokio::task::spawn_blocking(move || local.refs_arc())
-            .await
-            .map_err(task_failed)??;
+        let refs = self.read_refs(LocalRepo::refs_arc).await?;
         Ok((refs, manifest))
     }
 
     pub async fn fetch_view(&self) -> Result<FetchView, WalError> {
         let _sync = self.sync_mutex.lock().await;
         let manifest = self.manifest();
-        let local = self.local.clone();
-        let refs = tokio::task::spawn_blocking(move || local.ref_view())
-            .await
-            .map_err(task_failed)??;
+        let refs = self.read_refs(LocalRepo::ref_view).await?;
         let config = self.validated_config_for_manifest(&manifest)?;
         Ok(FetchView {
             manifest,
@@ -223,10 +235,7 @@ impl RepoHandle {
         let _sync = self.sync_mutex.lock().await;
         self.sync_locked_inner(&tracing::Span::current()).await?;
         let (manifest, version) = self.manifest_pair();
-        let local = self.local.clone();
-        let refs = tokio::task::spawn_blocking(move || local.refs())
-            .await
-            .map_err(task_failed)??;
+        let refs = self.read_refs(LocalRepo::refs).await?;
         let mut snapshot: RefSnapshot = refs.into();
         snapshot.seq = manifest.head_seq;
         snapshot.object_format.clone_from(&manifest.object_format);

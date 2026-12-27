@@ -28,6 +28,7 @@ use axum::{
 };
 use futures::StreamExt;
 use serde::Serialize;
+use walgit_git::stop::task_failed;
 use walgit_store::{GetOptions, ObjectStore, Prefixed, PutBody, PutMode};
 use walgit_wal::{ObjectAccess, RepoHandle, Reporter};
 
@@ -329,7 +330,8 @@ async fn view(
     // thread-safe and subsequent git commands read its synced state.
     let local = handle.local().clone();
     let id = handle.id().to_string();
-    let index = RefIndex::new(local.refs_arc().map_err(internal)?);
+    let refs = handle.read_refs(walgit_git::LocalRepo::refs_arc).await;
+    let index = RefIndex::new(refs.map_err(internal)?);
     drop(guard);
     let shared = shared_cache(st, &handle, &access);
     Ok(Repo {
@@ -524,9 +526,32 @@ async fn ref_list(
     let wants_sse = crate::sse::wants_sse(&headers);
     let handle = open(&st, &headers, &owner, &repo_name).await?;
     let r = view(&st, handle, Need::Refs, Reporter::none()).await?;
-    let list = match kind.as_str() {
-        "branches" => r.index.branches(),
-        "tags" => r.index.tags(),
+    let page = tokio::task::spawn_blocking(move || ref_page(&r.index, &kind, &q)).await;
+    let RefPage { refs, more } = page.map_err(|e| internal(task_failed(e)))??;
+    if wants_sse {
+        // Streamed form: one `ref` packet per ref, then `done` (web/API.md).
+        let mut items: Vec<Result<bytes::Bytes, std::convert::Infallible>> =
+            Vec::with_capacity(refs.len() + 1);
+        for r in &refs {
+            items.push(Ok(crate::sse::packet("ref", r)));
+        }
+        items.push(Ok(crate::sse::packet(
+            "done",
+            &serde_json::json!({ "more": more }),
+        )));
+        let mut resp = crate::sse::sse_response(futures::stream::iter(items));
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, SWR.parse().unwrap());
+        return Ok(resp);
+    }
+    Ok(json_swr(&RefPage { refs, more }, None).into_response(&headers))
+}
+
+/// One page of the branches or of the tags. With `q`, it can examine each name.
+fn ref_page(index: &RefIndex, kind: &str, q: &RefListQuery) -> Result<RefPage, ApiError> {
+    let list = match kind {
+        "branches" => index.branches(),
+        "tags" => index.tags(),
         _ => return Err(not_found("ref namespace")),
     };
     let n = q.n.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
@@ -572,23 +597,7 @@ async fn ref_list(
             sha: sha.to_string(),
         });
     }
-    if wants_sse {
-        // Streamed form: one `ref` packet per ref, then `done` (web/API.md).
-        let mut items: Vec<Result<bytes::Bytes, std::convert::Infallible>> =
-            Vec::with_capacity(refs.len() + 1);
-        for r in &refs {
-            items.push(Ok(crate::sse::packet("ref", r)));
-        }
-        items.push(Ok(crate::sse::packet(
-            "done",
-            &serde_json::json!({ "more": more }),
-        )));
-        let mut resp = crate::sse::sse_response(futures::stream::iter(items));
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, SWR.parse().unwrap());
-        return Ok(resp);
-    }
-    Ok(json_swr(&RefPage { refs, more }, None).into_response(&headers))
+    Ok(RefPage { refs, more })
 }
 
 // ---- resolve -----------------------------------------------------------------

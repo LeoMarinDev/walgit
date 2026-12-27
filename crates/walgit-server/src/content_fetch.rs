@@ -661,7 +661,8 @@ struct Base {
 
 impl Fetch<'_> {
     /// Synchronizes and links the live packs. The guard of the sync keeps the packs until
-    /// the links exist. A second guard here can block forever behind a waiting writer.
+    /// the links exist. `refs_and_manifest` takes a second read lock under this guard. This is
+    /// safe only because each writer uses `try_write()`, so no writer waits between the two.
     /// Another request can bring a manifest whose packs are not here yet: then this syncs
     /// again. A sync does not bring a base pack that this host reads from the store.
     async fn base(&self) -> Result<Base, Stop> {
@@ -688,8 +689,12 @@ impl Fetch<'_> {
                 return Err(ref_conflict(&r.name).into());
             }
         }
-        let refs = snapshot.refs.iter();
-        let refs = refs.filter_map(|r| ObjectId::from_hex(r.oid.as_bytes()).ok());
+        let refs = blocking(move || {
+            let refs = snapshot.refs.iter();
+            let refs = refs.filter_map(|r| ObjectId::from_hex(r.oid.as_bytes()).ok());
+            Ok(refs.collect::<Vec<_>>())
+        })
+        .await?;
         let staging = self.req.refs.iter().map(FetchRef::staging);
         let staging = staging.filter_map(|name| view.get(&name).map(|id| (name, id)));
 
@@ -699,7 +704,7 @@ impl Fetch<'_> {
             tips: HashMap::new(),
             paths: Vec::new(),
             absent: Arc::default(),
-            refs: refs.collect(),
+            refs,
             staging: staging.collect(),
         };
         if let Some(record) = record {

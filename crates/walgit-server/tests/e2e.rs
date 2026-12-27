@@ -2885,6 +2885,34 @@ fn stop_ref_read<T: Send + 'static>(
     }))
 }
 
+/// Runs `work`, whose read of `packed-refs` stops. The result is true if the server answered
+/// a different request during the read.
+async fn serves_during_ref_read<T>(
+    server: &Server,
+    packed: &std::path::Path,
+    work: impl Future<Output = T>,
+) -> anyhow::Result<(bool, T)> {
+    let (started, start) = tokio::sync::oneshot::channel();
+    let (answered, answer) = std::sync::mpsc::channel();
+    let thread = stop_ref_read(packed.to_path_buf(), move || {
+        let _ = started.send(());
+        // Not a timer of the runtime: it stops together with the worker.
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok()
+    })?;
+    let health = async {
+        start.await?;
+        let status = server.get_status("/healthz").await?;
+        let _ = answered.send(());
+        anyhow::Ok(status)
+    };
+    let (done, health) = tokio::join!(work, health);
+    let served = thread.join().unwrap()?;
+    assert_eq!(health?, 200);
+    Ok((served, done))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn work_on_all_refs_does_not_block_a_worker() -> TestResult {
     // The commit-graph task of the push also starts git, which reads the refs.
@@ -2904,24 +2932,8 @@ async fn work_on_all_refs_does_not_block_a_worker() -> TestResult {
     let mut served = Vec::new();
     // The last request finds its lines in the cache, but it still reads the refs.
     for request in [v0, ls_refs(), ls_refs()] {
-        let (started, start) = tokio::sync::oneshot::channel();
-        let (answered, answer) = std::sync::mpsc::channel();
-        let thread = stop_ref_read(packed.clone(), move || {
-            let _ = started.send(());
-            // Not a timer of the runtime: it stops together with the worker.
-            answer
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .is_ok()
-        })?;
-        let health = async {
-            start.await?;
-            let status = server.get_status("/healthz").await?;
-            let _ = answered.send(());
-            anyhow::Ok(status)
-        };
-        let (response, health) = tokio::join!(request.send(), health);
-        served.push(thread.join().unwrap()?);
-        assert_eq!(health?, 200);
+        let (free, response) = serves_during_ref_read(&server, &packed, request.send()).await?;
+        served.push(free);
         let text = response?.text().await?;
         assert!(text.contains(&line), "{text}");
     }
@@ -2985,5 +2997,63 @@ async fn a_ref_read_without_its_client_keeps_the_packs_and_its_permit() -> TestR
         anyhow::Ok(())
     };
     tokio::time::timeout(Duration::from_secs(30), evicted).await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn other_work_on_all_refs_does_not_block_a_worker() -> TestResult {
+    use std::sync::atomic::Ordering;
+    let main = "refs/heads/main";
+    // The commit-graph task of the push also starts git, which reads the refs.
+    let upstream = Server::start_with_tweak(|cfg| cfg.git.commit_graph = false).await?;
+    upstream.put_repo("t", "r").await?;
+    let url = upstream.repo_url("t", "r");
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["push", &url, "HEAD:refs/heads/main"])?;
+    let id = git_in(&src, &["rev-parse", "HEAD"])?.trim().to_string();
+    // The same store, thus the same refs: the follow finds nothing to publish.
+    let server = upstream
+        .start_sibling_with(|cfg| {
+            cfg.git.commit_graph = false;
+            cfg.cache.prewarm = vec!["t/r".into()];
+            cfg.upstream.git = Some(url.clone());
+            cfg.upstream.follow = vec![main.into()];
+        })
+        .await?;
+    let state = server.state.clone();
+    let repo = walgit_git::RepoId::new("t", "r")?;
+    let repo = state.registry.open(&repo).await?;
+    // The first sync can start git. It must end before the read stops.
+    drop(repo.sync().await?);
+    let packed = repo.local().path().join("packed-refs");
+
+    let work = server.get_text("/t/r/api/refs", &[]);
+    let (web, text) = serves_during_ref_read(&server, &packed, work).await?;
+    let text = text?;
+    assert!(text.contains(&id), "{text}");
+
+    // The body of a test does not run on a worker, so the round needs its own task. The task
+    // starts at the first poll of `work`, thus after the change of `packed-refs`.
+    let round = state.clone();
+    let work =
+        async { tokio::spawn(async move { walgit_server::follow::run_pass(&round).await }).await };
+    let (follow, report) = serves_during_ref_read(&server, &packed, work).await?;
+    let report = report??;
+    assert_eq!((report.repos, report.behind, report.failed), (1, 0, 0));
+    let status = state.follow.get("t/r").context("no round")?;
+    assert_eq!(status.ours.get(main), Some(&id));
+
+    let work = async {
+        walgit_server::prewarm::spawn(state.clone());
+        while !state.readiness.done.load(Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    let (prewarm, ()) = serves_during_ref_read(&server, &packed, work).await?;
+    let tasks = state.registry.tasks().recent("t/r");
+    let task = tasks.iter().find(|t| t.kind == "prewarm");
+    assert_eq!(task.context("no prewarm")?.summary, "warm: local packs");
+
+    assert_eq!([web, follow, prewarm], [true; 3], "web, follow, prewarm");
     Ok(())
 }

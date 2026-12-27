@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::{Instrument, debug, info, warn};
-use walgit_git::{IngestOptions, RepoId};
+use walgit_git::{IngestOptions, LocalRepo, RefView, RepoId};
 use walgit_proto::v1::{RefTransaction, RefUpdate};
 
 use crate::AppState;
@@ -149,7 +149,7 @@ pub async fn run_pass(state: &Arc<AppState>) -> anyhow::Result<FollowReport> {
             // Hold the read guard through the fetch: nothing removes a pack under
             // the scratch's alternates while git reads them.
             let guard = handle.sync().await?;
-            let have = current(&handle, &cfg.upstream.follow)?;
+            let have = current(&handle, &cfg.upstream.follow).await?;
             let token = token_for(state, &cfg).await?;
             let delta = walgit_git::follow::fetch_refs(
                 &upstream,
@@ -310,7 +310,7 @@ pub(crate) async fn op(
         ));
     }
     let local = handle.local().clone();
-    let have = current(handle, &refs).map_err(|e| format!("{e:#}"))?;
+    let have = current(handle, &refs).await.map_err(|e| format!("{e:#}"))?;
     let scratch = scratch_dir(state, id);
     let delta = if prefetched {
         walgit_git::follow::read_scratch(&scratch)
@@ -486,17 +486,15 @@ pub(crate) async fn op(
 }
 
 /// The WAL's current values of `refs` (from the synced local copy).
-fn current(
+async fn current(
     handle: &walgit_wal::RepoHandle,
     refs: &[String],
 ) -> anyhow::Result<HashMap<String, String>> {
-    let snapshot = handle.local().refs()?;
-    Ok(snapshot
-        .refs
-        .into_iter()
-        .filter(|r| refs.contains(&r.name))
-        .map(|r| (r.name, r.oid))
-        .collect())
+    let present = RefView::new(handle.read_refs(LocalRepo::refs_arc).await?);
+    let found = refs
+        .iter()
+        .filter_map(|name| Some((name.clone(), present.get(name)?)));
+    Ok(found.collect())
 }
 
 async fn token_for(

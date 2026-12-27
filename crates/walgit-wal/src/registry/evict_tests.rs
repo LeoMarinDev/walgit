@@ -390,3 +390,42 @@ async fn an_open_waits_while_a_pass_takes_the_old_directory() -> Result<()> {
     ensure!(f.has_pack(), "the repository has no packs after the open");
     Ok(())
 }
+
+/// The caller can go away during the read, for example with a web client.
+#[tokio::test]
+async fn a_ref_read_without_its_caller_keeps_the_packs() -> Result<()> {
+    let f = Fixture::new(Duration::ZERO).await?;
+    let handle = f.reader.open(&f.id).await?;
+    let (started, start) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let read = move |_: &walgit_git::LocalRepo| {
+        let _ = started.send(());
+        let _ = wait.recv_timeout(LIMIT);
+        Ok(())
+    };
+    let caller = tokio::spawn(async move { handle.read_refs(read).await });
+    tokio::time::timeout(LIMIT, start).await??;
+    caller.abort();
+    let stopped = tokio::time::timeout(LIMIT, caller).await?;
+    ensure!(
+        stopped.is_err_and(|e| e.is_cancelled()),
+        "the read blocked its caller"
+    );
+    let report = f.reader.evict_idle().await?;
+    ensure!(
+        report.evicted == 0 && f.has_pack(),
+        "the pass took the packs under a read: {report:?}"
+    );
+
+    drop(release);
+    // Only the read kept them.
+    let evicted = async {
+        while f.reader.evict_idle().await?.evicted == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(LIMIT, evicted).await??;
+    ensure!(!f.has_pack(), "the packs stay after the read");
+    Ok(())
+}
