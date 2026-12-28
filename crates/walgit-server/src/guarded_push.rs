@@ -85,6 +85,32 @@ struct Tested {
     refused: Refusals,
 }
 
+/// The number of contents that a publish refuses for the first time.
+#[derive(Default)]
+pub(crate) struct NewRefusals(BTreeMap<RefusalReason, u64>);
+
+impl NewRefusals {
+    pub(crate) fn of(old: &Refusals, new: &Refusals) -> Self {
+        let mut counts = BTreeMap::new();
+        for (_, refusal) in new.iter().filter(|(id, _)| !old.contains_key(*id)) {
+            *counts.entry(refusal.reason).or_default() += 1;
+        }
+        Self(counts)
+    }
+
+    pub(crate) fn total(&self) -> u64 {
+        self.0.values().sum()
+    }
+
+    /// Call it after the publish.
+    pub(crate) fn count(&self) {
+        for (reason, count) in &self.0 {
+            metrics::counter!("walgit_contents_refused_total", "reason" => reason.as_str())
+                .increment(*count);
+        }
+    }
+}
+
 fn object_id(hex: &str) -> Result<ObjectId, Stop> {
     ObjectId::from_hex(hex.as_bytes())
         .map_err(|e| Stop::Refused("connectivity", format!("connectivity: {e}")))
@@ -273,12 +299,7 @@ impl<'a> Push<'a> {
             let old = record.blobs.as_slice().iter();
             let kept_names = old.filter(|id| next.blobs.contains(id)).count();
             let absent_added = next.blobs.len() - kept_names;
-            let mut new_refused: BTreeMap<RefusalReason, u64> = BTreeMap::new();
-            for (id, refusal) in next.refused.iter() {
-                if !record.refused.contains_key(id) {
-                    *new_refused.entry(refusal.reason).or_default() += 1;
-                }
-            }
+            let new_refused = NewRefusals::of(&record.refused, &next.refused);
             // Both are off only if the rule went away during the push.
             let plain = manifest.absent_blobs.is_none() && !config.is_on();
             let update = AbsentUpdate::new(&manifest, next).tested(config);
@@ -308,10 +329,7 @@ impl<'a> Push<'a> {
                     return Err(wal_err(e).into());
                 }
             };
-            for (reason, count) in &new_refused {
-                metrics::counter!("walgit_contents_refused_total", "reason" => reason.as_str())
-                    .increment(*count);
-            }
+            new_refused.count();
             tracing::info!(
                 repo = %self.handle.id(),
                 seq = published.seq,
@@ -323,7 +341,7 @@ impl<'a> Push<'a> {
                 received_bytes = received.received_bytes,
                 result_bytes,
                 ms = started.elapsed().as_millis() as u64,
-                refused = new_refused.values().sum::<u64>(),
+                refused = new_refused.total(),
                 "receive-pack filtered"
             );
             for (name, result) in published.per_ref {

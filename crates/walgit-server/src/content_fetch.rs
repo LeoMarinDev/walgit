@@ -23,8 +23,8 @@ use tokio::time::Instant;
 use tracing::Instrument;
 use walgit_config::{Config, ContentFetchConfig, Role};
 use walgit_git::content_fetch::{FetchError, Scratch, Watch};
-use walgit_git::content_rule::{PathList, missing_contents, select_contents};
-use walgit_git::content_test::Refusals;
+use walgit_git::content_rule::{ContentRule, PathList, missing_contents, select_contents};
+use walgit_git::content_test::{Refusals, refused_contents};
 use walgit_git::live_packs::live_packs;
 use walgit_git::remote_access::{
     Credential, Limit, OpenRemote, RemoteAccess, RemoteError, RemoteUrl, base_command_in,
@@ -39,6 +39,7 @@ use walgit_wal::{AbsentRecord, AbsentUpdate, Begin, RefError, RepoHandle, Report
 
 use crate::AppState;
 use crate::error::ApiError;
+use crate::guarded_push::NewRefusals;
 use crate::remote_refs::access_dir;
 
 /// The kind of the task. `ops.rs` does not know it: its handler logs all parameters.
@@ -515,6 +516,7 @@ struct Totals {
     bytes: u64,
     blobs_fetched: usize,
     absent_count: usize,
+    refused: u64,
 }
 
 /// `Ok(None)`: a drain stopped the work.
@@ -552,6 +554,7 @@ pub async fn run(
         blobs_fetched = totals.blobs_fetched,
         absent_count = totals.absent_count,
         elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        refused = totals.refused,
         "content fetch"
     );
     result
@@ -899,6 +902,7 @@ struct Ready {
     txn: RefTransaction,
     absent: AbsentUpdate,
     moves: Vec<Move>,
+    new_refused: NewRefusals,
 }
 
 impl Fetch<'_> {
@@ -948,40 +952,59 @@ impl Fetch<'_> {
 
         let ranges = self.ranges(&base, &set, &commits, &fetched).await?;
         let paths = self.req.paths.clone().unwrap_or_else(|| base.paths.clone());
+        let config = self.handle.contents_for(&base.manifest)?;
+        let rule = ContentRule::parse(&config)?;
         let list = PathList::parse(&paths).map_err(|e| FetchFailure::internal(&e))?;
+        let list = rule.paths_with(&list);
         let new_list = paths != base.paths;
+        // The rule permits a content that it refused before.
+        let wider = base.refused.values().any(|r| !rule.still_refuses(r));
 
         let named: HashSet<&str> = set.iter().map(|r| r.name.as_str()).collect();
         let wanted: Vec<Span> = set.iter().map(|r| (r.content_from, r.sha)).collect();
         let mut checked = wanted.clone();
+        // Only a new path list makes the contents of a range that stays necessary: another
+        // remote can have them.
+        let mut examined: Vec<Span> = Vec::new();
         let mut others: Vec<[Span; 2]> = Vec::new();
         let stay = base.ranges.iter();
         let stay = stay.filter(|r| !named.contains(r.name.as_str()));
-        for range in stay.filter(|_| new_list) {
+        for range in stay.filter(|_| new_list || wider) {
             let Some(tip) = base.tips.get(&range.name) else {
                 continue;
             };
             let from = parse_id(&range.content_from)?;
-            checked.push((from, *tip));
+            let spans = if new_list {
+                &mut checked
+            } else {
+                &mut examined
+            };
+            spans.push((from, *tip));
             if range.remote == remote {
                 others.push([(from, parse_id(&range.fetched)?), (from, *tip)]);
             }
         }
 
         self.reporter.notice("fetching contents");
-        let (dir, rule) = (self.scratch.fetch_dir(), list.clone());
+        let (dir, paths_rule) = (self.scratch.fetch_dir(), list.clone());
+        // The remote sends a known refused content only one time.
+        let known = base.refused.iter().filter(|(_, r)| rule.still_refuses(r));
+        let known = AbsentSet::from_unsorted(known.map(|(id, _)| *id).collect());
         let deadline = Some(watch.deadline.into_std());
         let (required, missing) = stoppable(deadline, move |stop| {
-            let (mut required, _) = required_contents(&dir, &wanted, &rule, stop)?;
+            let (mut required, _) = required_contents(&dir, &wanted, &paths_rule, stop)?;
             // The remote learns no private ID, so a range that stays asks only for the
             // contents of its last fetch. After a rewrite, this can be the old history.
             for [fetched, present] in others {
-                let (fetched, _) = required_contents(&dir, &[fetched], &rule, stop)?;
-                let (present, _) = required_contents(&dir, &[present], &rule, stop)?;
+                let (fetched, _) = required_contents(&dir, &[fetched], &paths_rule, stop)?;
+                let (present, _) = required_contents(&dir, &[present], &paths_rule, stop)?;
                 let both = fetched.as_slice().iter().filter(|id| present.contains(id));
                 let ids = both.chain(required.as_slice()).copied();
                 required = AbsentSet::from_unsorted(ids.collect());
             }
+            // An earlier attempt can have received one of them.
+            let known = missing_contents(&dir, &known, stop)?;
+            let required = without(&required, |id| known.contains(id));
             let missing = missing_contents(&dir, &required, stop)?;
             Ok::<_, Stop>((required, missing))
         })
@@ -992,6 +1015,13 @@ impl Fetch<'_> {
         totals.blobs_fetched += missing.len();
 
         self.reporter.notice("checking");
+        let new = self.refused(&required, rule, deadline).await?;
+        let required = without(&required, |id| new.contains_key(id));
+        let mut refused = Arc::clone(&base.refused);
+        if !new.is_empty() {
+            Arc::make_mut(&mut refused).extend(new);
+        }
+
         let fsck = self.st.cfg.wal.fsck_objects;
         let (result, pack) = self
             .scratch
@@ -1005,12 +1035,16 @@ impl Fetch<'_> {
         })?;
 
         let (dir, old) = (result.path().to_path_buf(), Arc::clone(&base.absent));
+        let reasons = Arc::clone(&refused);
         let (blobs, special) = stoppable(deadline, move |stop| {
             let names = old.as_slice().iter().chain(collected.as_slice());
+            let names = names.chain(reasons.keys());
             let names = AbsentSet::from_unsorted(names.copied().collect());
             let blobs = missing_contents(&dir, &names, stop)?;
-            let (required, special) = required_contents(&dir, &checked, &list, stop)?;
-            let absent = required.as_slice().iter().filter(|id| blobs.contains(id));
+            let (required, mut special) = required_contents(&dir, &checked, &list, stop)?;
+            special.extend(required_contents(&dir, &examined, &list, stop)?.1);
+            let absent = required.as_slice().iter();
+            let absent = absent.filter(|id| blobs.contains(id) && !reasons.contains_key(*id));
             let absent: Vec<_> = absent.take(10).map(ToString::to_string).collect();
             if absent.is_empty() {
                 return Ok((blobs, special));
@@ -1034,18 +1068,40 @@ impl Fetch<'_> {
         let record = AbsentRecord {
             object_format: base.manifest.object_format.clone(),
             blobs: Arc::default(),
-            refused: Arc::clone(&base.refused),
+            refused,
             ranges,
             paths,
         };
-        let absent = AbsentUpdate::new(&base.manifest, record.with_blobs(blobs));
+        let record = record.with_blobs(blobs);
+        let new_refused = NewRefusals::of(&base.refused, &record.refused);
+        totals.refused = new_refused.total();
+        let absent = AbsentUpdate::new(&base.manifest, record).tested(config);
         let pack = self.install(pack).await?;
         Ok(Ready {
             pack,
             txn,
             absent,
             moves,
+            new_refused,
         })
+    }
+
+    /// The received contents of `required` that `rule` refuses.
+    async fn refused(
+        &self,
+        required: &AbsentSet,
+        rule: ContentRule,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Refusals, Stop> {
+        if !rule.tests_contents() {
+            return Ok(Refusals::new());
+        }
+        let received = self.scratch.received_contents(required).await?;
+        let dir = self.scratch.fetch_dir();
+        stoppable(deadline, move |stop| {
+            Ok(refused_contents(&dir, &received, &rule, stop)?)
+        })
+        .await
     }
 }
 
@@ -1130,6 +1186,7 @@ impl Fetch<'_> {
             txn,
             absent,
             moves,
+            new_refused,
         } = ready;
         let publish = self
             .handle
@@ -1145,6 +1202,7 @@ impl Fetch<'_> {
             }
             return Err(ref_conflict(name).into());
         }
+        new_refused.count();
         let refs = self.req.refs.iter().zip(&moves).map(|(r, kind)| {
             json!({ "name": r.name, "sha": r.sha.to_string(), "result": kind.result() })
         });
@@ -1161,6 +1219,11 @@ impl Fetch<'_> {
 /// An ID of the record, which its reader checked.
 fn parse_id(hex: &str) -> Result<ObjectId, FetchFailure> {
     ObjectId::from_hex(hex.as_bytes()).map_err(|e| FetchFailure::internal(&e))
+}
+
+fn without(ids: &AbsentSet, leave_out: impl Fn(&ObjectId) -> bool) -> AbsentSet {
+    let ids = ids.as_slice().iter().filter(|id| !leave_out(id));
+    AbsentSet::from_unsorted(ids.copied().collect())
 }
 
 /// The required contents of all spans, and the special files of their trees.

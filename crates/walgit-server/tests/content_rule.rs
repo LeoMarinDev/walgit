@@ -8271,3 +8271,182 @@ fn a_push_stops_the_test_of_its_contents_at_the_time_limit() {
     });
     walks.check_end(runtime, ended);
 }
+
+/// Another front of the same store, with its own rule.
+async fn sibling_front(server: &Server, tweak: impl FnOnce(&mut Config)) -> Server {
+    let sibling = server.start_sibling_with(|c| {
+        c.cache.mode = walgit_config::CacheMode::Disk;
+        c.packs.frozen_coverage_target = 0.0;
+        c.content_fetch.private_hosts = vec!["127.0.0.1".into(), "localhost".into()];
+        tweak(c);
+    });
+    step("start sibling", sibling).await.unwrap()
+}
+
+fn add_to_remote(src: &Source, url: &str, commits: &[&str]) {
+    for commit in commits {
+        let spec = format!("{commit}:refs/keep/{commit}");
+        git(src.dir.path(), &["push", "-q", url, &spec], "");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_records_each_refused_content_and_asks_one_time() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let long = "long\n".repeat(30);
+    let first = commit_files(&src, &src.c3, &[("gone.bin", Some("g\0"))]);
+    let second = commit_files(&src, &first, &[("gone.bin", None), ("x.bin", Some("a\0b"))]);
+    let third = commit_files(&src, &second, &[("long.txt", Some(&long))]);
+    add_to_remote(&src, &url, &[&third]);
+    let trace = Trace::new();
+    let (server, handle) = empty_front(|c| {
+        small_text(c);
+        c.git.binary = trace.git();
+    })
+    .await;
+    let body = request(&url, &[entry(MAIN, &second, "", &first)]);
+    let value = fetch(&server, "r", &body).await.unwrap();
+    assert_eq!(value["refs"][0]["result"], "updated");
+    let gone = blob(&src, &first, "gone.bin");
+    let binary = blob(&src, &second, "x.bin");
+    let mut expected = vec![(gone.clone(), "binary", 2), (binary.clone(), "binary", 3)];
+    expected.sort_unstable();
+    assert_eq!(refused(&handle).await, expected);
+    let stored = stored_ids(&handle).await;
+    assert!(!has(&stored, &gone) && !has(&stored, &binary));
+
+    // A push changes the record between the download and the publish.
+    trace.clear();
+    let (_state, link, base, _cache) = counted(&server).await;
+    let pushed = commit_files(&src, &second, &[("p.bin", Some("p\0p\0"))]);
+    let gate = link.gate_next("put", keys::MANIFEST);
+    let body = request(&url, &[entry(MAIN, &third, &second, &first)]);
+    let other = async {
+        step("publish", gate.entered()).await;
+        let pack = pack_without(&src, &pushed, &second, &[]);
+        let body = push_body(&[(WS, "", &pushed)], &pack);
+        assert_ok(&send_push(&server.base_url, "r", body).await, WS);
+        gate.release();
+    };
+    let (value, ()) = tokio::join!(fetch_at(&base, "r", &body), other);
+    value.unwrap();
+    let large = blob(&src, &third, "long.txt");
+    expected.push((blob(&src, &pushed, "p.bin"), "binary", 4));
+    expected.push((large.clone(), "too_large", 150));
+    expected.sort_unstable();
+    assert_eq!(refused(&handle).await, expected);
+    let packets = trace.text();
+    let wants = |id: &str| packets.matches(&format!("fetch> want {id}")).count();
+    assert_eq!([wants(&gone), wants(&binary), wants(&large)], [0, 0, 1]);
+    let stored = stored_ids(&handle).await;
+    assert!(expected.iter().all(|(id, ..)| !has(&stored, id)));
+
+    let events = Logs::get().fetches(&url);
+    let counts = events.iter().map(|e| e.contains(" refused=2"));
+    assert_eq!(counts.collect::<Vec<_>>(), [true, false], "{events:?}");
+    assert!(events[1].contains(" attempts=2 "), "{events:?}");
+    assert!(events[1].contains(" refused=1"), "{events:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_needs_a_path_that_both_lists_permit() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let files = [
+        ("one.log", Some("one\n")),
+        ("two.png", Some("two\n")),
+        ("both.log", Some("both\n")),
+        ("both.txt", Some("both\n")),
+        ("bin.log", Some("a\0b")),
+    ];
+    let tip = commit_files(&src, &src.c3, &files);
+    add_to_remote(&src, &url, &[&tip]);
+    let (server, handle) = empty_front(|c| {
+        small_text(c);
+        c.contents.paths = vec!["**".into(), "!*.log".into()];
+    })
+    .await;
+    let mut body = request(&url, &[entry(MAIN, &tip, "", &tip)]);
+    body["paths"] = json!(["**", "!*.png"]);
+    fetch(&server, "r", &body).await.unwrap();
+    let (saved, stored) = (record(&handle).await, stored_ids(&handle).await);
+    assert_eq!(saved.paths, ["**", "!*.png"]);
+    for name in ["one.log", "two.png", "bin.log"] {
+        let id = blob(&src, &tip, name);
+        assert!(saved.absent.contains(&id) && !has(&stored, &id), "{name}");
+    }
+    assert!(has(&stored, &blob(&src, &tip, "both.txt")));
+    assert_eq!(refused(&handle).await, []);
+}
+
+/// The request names only `main`, but the rule now permits a content of `side`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_after_a_wider_rule_gets_the_refused_contents_of_each_range() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (_other, other_url) = remote_with(&src, |_| {}).await;
+    let long = "long\n".repeat(30);
+    let mixed = "a\0b\n".repeat(30);
+    let files = [
+        ("long.txt", Some(&*long)),
+        ("mixed.txt", Some(&*mixed)),
+        ("x.bin", Some("a\0b")),
+        ("logo.png", Some("image\n")),
+    ];
+    let side = commit_files(&src, &src.c3, &files);
+    add_to_remote(&src, &url, &[&side]);
+    let [large, mixed, binary, logo] = files.map(|(name, _)| blob(&src, &side, name));
+    let (server, handle) = empty_front(|c| {
+        small_text(c);
+        c.contents.paths = vec!["**".into(), "!*.png".into()];
+    })
+    .await;
+    let main = entry(MAIN, &src.c3, "", &src.c3);
+    let body = request(&url, &[main, entry("refs/heads/side", &side, "", &side)]);
+    fetch(&server, "r", &body).await.unwrap();
+    assert_eq!(refused(&handle).await.len(), 3);
+
+    // Another remote cannot send the contents of `side`. This is no error.
+    let wide = sibling_front(&server, |c| c.contents.text_only = true).await;
+    let new = entry("refs/heads/new", &src.c4, "", &src.c4);
+    fetch(&wide, "r", &request(&other_url, &[new]))
+        .await
+        .unwrap();
+    assert_eq!(refused(&handle).await.len(), 3);
+
+    let same = entry(MAIN, &src.c3, &src.c3, &src.c3);
+    fetch(&wide, "r", &request(&url, &[same])).await.unwrap();
+    let mut expected = vec![(mixed, "binary", 120), (binary, "binary", 3)];
+    expected.sort_unstable();
+    assert_eq!(refused(&handle).await, expected);
+    let stored = stored_ids(&handle).await;
+    assert!(has(&stored, &large) && has(&stored, &logo));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wider_patterns_wait_for_a_fetch_that_names_the_ref() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let side = commit_files(&src, &src.c3, &[("logo.png", Some("image\n"))]);
+    add_to_remote(&src, &url, &[&side]);
+    let logo = blob(&src, &side, "logo.png");
+    let narrow = |c: &mut Config| c.contents.paths = vec!["**".into(), "!*.png".into()];
+    let (server, handle) = empty_front(narrow).await;
+    let name = "refs/heads/side";
+    let body = request(&url, &[entry(name, &side, "", &side)]);
+    fetch(&server, "r", &body).await.unwrap();
+
+    let trace = Trace::new();
+    trace.clear();
+    let off = sibling_front(&server, |c| c.git.binary = trace.git()).await;
+    let body = request(&url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+    fetch(&off, "r", &body).await.unwrap();
+    assert!(!trace.text().contains(&logo));
+    assert!(record(&handle).await.absent.contains(&logo));
+
+    let body = request(&url, &[entry(name, &side, &side, &side)]);
+    fetch(&off, "r", &body).await.unwrap();
+    assert!(!record(&handle).await.absent.contains(&logo));
+    assert!(has(&stored_ids(&handle).await, &logo));
+}

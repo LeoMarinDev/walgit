@@ -640,6 +640,18 @@ impl Scratch {
         watched(&dir, watch, work).await
     }
 
+    /// The IDs of `required` that a received pack has.
+    pub async fn received_contents(&self, required: &AbsentSet) -> Result<Vec<ObjectId>, GitError> {
+        let mut ids = Vec::new();
+        for pack in self.packs().await? {
+            let received = self.pack_ids(&pack).await?.into_iter();
+            ids.extend(received.filter(|id| required.contains(id)));
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
     /// Writes one pack with the received objects that no live pack has. Returns their
     /// number.
     async fn write_joined(&self, required: &AbsentSet, file: &Path) -> Result<u32, GitError> {
