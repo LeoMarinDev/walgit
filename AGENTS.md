@@ -774,6 +774,19 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   `walgit_http2_stream_timeout_total` counts it.
   - **Rejected.** A change in the body alone: hyper does not poll it. A close of the connection: it ends correct
     streams. A fork of hyper: the public executor is sufficient.
+- **D70 (2026-12-28): An S3 request ends when it makes no progress.** The SDK limits only the connect, and its check
+  for a stalled stream ignores an empty body and the wait after the last byte. A service that accepted a request and
+  did not answer thus stopped a publish until a restart. An attempt now ends after 30 s without a piece of the
+  request body taken, the head of the response or a piece of its body. The value is 5 min for a body above 1 MiB, a
+  part copy and the end of a multipart upload. Three attempts of 30 s let the heartbeat after a failed one end before
+  `packs.lease_ttl`. The result of such a write is unknown: the manifest CAS and the leases read back what is stored.
+  A delete repeats only after an answer, because a late first DELETE could remove a newer object.
+  The delete of a repository must not stop there: nothing finds its objects after the manifest is gone. It reads the
+  manifest after a lost answer, and it lists the objects again before it repeats a delete. One task owns it, so it
+  also continues when its client goes away. A stop of the process still leaves the objects.
+  - **Rejected.** A repeat of each delete without a version: the manifest and the policy have none. A limit for the
+    total time of an attempt: it ends a slow upload that makes progress. Only the check of the SDK: see above.
+    Configuration keys: the 30 s depend on the time of a lease.
 
 ## 5. Working rules
 

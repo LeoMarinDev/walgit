@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = ["gcs", "s3"]
 gcs = ["dep:google-cloud-storage", "dep:google-cloud-gax", "dep:google-cloud-auth", "dep:reqwest"]
-s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-types", "dep:reqwest"]
+s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "dep:http-body", "dep:reqwest"]
 
 [dependencies]
 walgit-proto.workspace = true
@@ -34,7 +34,10 @@ google-cloud-gax = { workspace = true, optional = true }
 google-cloud-auth = { workspace = true, optional = true }
 aws-config = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, optional = true }
+aws-smithy-http-client = { workspace = true, optional = true }
+aws-smithy-runtime-api = { workspace = true, optional = true }
 aws-smithy-types = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 [dev-dependencies]
 axum.workspace = true

@@ -80,7 +80,9 @@ bucket = "walgit"
 prefix = ""                       # global key prefix inside the bucket
 max_retries = 8                   # extra attempts for reads that fail with a transient error (jittered backoff; 0 = one attempt); writes do not use it.
                                   # A deadline applies to each attempt. If each attempt times out, 8 gives on GCS at most 99 s
-                                  # for a metadata read (10 s each) and 10 min for the start of a bulk read (60 s each)
+                                  # for a metadata read (10 s each) and 10 min for the start of a bulk read (60 s each).
+                                  # On S3 an attempt ends after 30 s without progress, so 8 gives at most about 5 min
+                                  # for a read
 multipart_threshold = "64MiB"     # PUTs above this use multipart/resumable uploads
 multipart_part_size = "32MiB"
 

@@ -3534,3 +3534,122 @@ async fn a_segment_answered_without_a_length_is_replayed() {
             .any(|r| r.name == "refs/heads/main")
     );
 }
+
+const STEP: Duration = Duration::from_secs(20);
+
+/// A repository with three more objects, behind a link that can fail.
+async fn repo_behind_a_link(
+    cache: &Path,
+) -> (
+    walgit_store::DynStore,
+    Arc<walgit_store::fault::FaultStore>,
+    Arc<Registry>,
+) {
+    use walgit_store::{ObjectStoreExt, PutMode};
+    let truth: walgit_store::DynStore = MemoryStore::shared();
+    let link = walgit_store::fault::FaultStore::new(truth.clone(), "delete", 1);
+    let registry = Registry::new(link.clone(), Arc::new(make_config(cache, 0)));
+    let id = repo_id("o", "gone");
+    registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+    for name in ["x/1", "x/2", "x/3"] {
+        let key = format!("{}{name}", id.store_prefix());
+        let put = truth.put_bytes(&key, b"x".to_vec(), PutMode::Create);
+        put.await.unwrap();
+    }
+    (truth, link, registry)
+}
+
+async fn objects_left(truth: &walgit_store::DynStore) -> usize {
+    let prefix = repo_id("o", "gone").store_prefix();
+    let keys = walgit_store::fault::snapshot_keys(truth, &prefix).await;
+    keys.unwrap().len()
+}
+
+#[tokio::test]
+async fn a_repo_delete_repeats_an_object_that_is_still_there() {
+    use walgit_store::fault::FaultPlan;
+    let cache = tempfile::tempdir().unwrap();
+    let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
+    let first = link.gate_next("delete", "x/2");
+    let delete = tokio::spawn(async move { registry.delete(&repo_id("o", "gone")).await });
+    tokio::time::timeout(STEP, first.entered()).await.unwrap();
+    let plan = FaultPlan {
+        p_err_before: 1.0,
+        ..Default::default()
+    };
+    link.set(plan.with_only(&["x/2"]));
+    let second = link.gate_next("delete", "x/2");
+    first.release();
+    let repeated = tokio::time::timeout(STEP, second.entered()).await;
+    repeated.expect("the delete stops after one lost answer");
+    link.heal();
+    second.release();
+    let deleted = tokio::time::timeout(STEP, delete).await.unwrap();
+    deleted.unwrap().unwrap();
+    assert_eq!(objects_left(&truth).await, 0);
+}
+
+#[tokio::test]
+async fn a_repo_delete_continues_after_a_delete_that_landed() {
+    use walgit_store::fault::FaultPlan;
+    let cache = tempfile::tempdir().unwrap();
+    let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
+    let plan = FaultPlan {
+        p_err_after: 1.0,
+        ..Default::default()
+    };
+    link.set(plan.with_only(&["manifest.pb", "x/2"]));
+    let id = repo_id("o", "gone");
+    let deleted = tokio::time::timeout(STEP, registry.delete(&id)).await;
+    deleted.unwrap().unwrap();
+    assert_eq!(objects_left(&truth).await, 0);
+    // One for each key: a delete that landed is not sent again.
+    let lost = &link.stats().err_after;
+    assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn a_repo_delete_that_did_not_start_keeps_the_repo() {
+    use walgit_store::fault::FaultPlan;
+    let cache = tempfile::tempdir().unwrap();
+    let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
+    let first = link.gate_next("delete", "manifest.pb");
+    let delete = tokio::spawn(async move { registry.delete(&repo_id("o", "gone")).await });
+    tokio::time::timeout(STEP, first.entered()).await.unwrap();
+    let plan = FaultPlan {
+        p_err_before: 1.0,
+        ..Default::default()
+    };
+    link.set(plan.with_only(&["manifest.pb"]));
+    let read = link.gate_next("get", "manifest.pb");
+    first.release();
+    let checked = tokio::time::timeout(STEP, read.entered()).await;
+    checked.expect("the delete does not read the manifest again");
+    link.heal();
+    read.release();
+    let deleted = tokio::time::timeout(STEP, delete).await.unwrap();
+    assert!(deleted.unwrap().is_err());
+    assert_eq!(objects_left(&truth).await, 4);
+}
+
+#[tokio::test]
+async fn a_repo_delete_continues_without_its_caller() {
+    let cache = tempfile::tempdir().unwrap();
+    let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
+    let id = repo_id("o", "gone");
+    let gate = link.gate_next("delete", "x/2");
+    let (first, name) = (registry.clone(), id.clone());
+    let caller = tokio::spawn(async move { first.delete(&name).await });
+    tokio::time::timeout(STEP, gate.entered()).await.unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    gate.release();
+    // The second delete waits until the first one ends.
+    let second = tokio::time::timeout(STEP, registry.delete(&id)).await;
+    assert!(matches!(
+        second.unwrap(),
+        Err(walgit_wal::WalError::NotFound)
+    ));
+    assert_eq!(objects_left(&truth).await, 0, "the delete stopped");
+    assert!(!id.local_dir(cache.path()).exists());
+}

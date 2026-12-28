@@ -4,12 +4,13 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use futures::StreamExt;
 use prost::Message;
 use tokio::sync::mpsc;
+use tracing::Instrument;
 use walgit_git::stop::task_failed;
 use walgit_git::{LocalRepo, ObjectFormat, RepoId};
 use walgit_proto::WAL_FORMAT_VERSION;
@@ -246,6 +247,9 @@ impl Registry {
     /// Delete a repository: every object under its store prefix, the cached
     /// handle and the local copy. Err(NotFound) if the manifest does not exist.
     /// Other instances notice on their next freshness check (manifest GET -> 404).
+    /// A lost answer does not end it while the manifest is gone, because nothing
+    /// finds the objects that stay. For the same reason it runs to its end when
+    /// the caller drops this future. A stop of the process ends it.
     pub async fn delete(&self, id: &RepoId) -> Result<(), WalError> {
         // Until the local directory is gone. A `create` of the same name would
         // otherwise lose its new directory to this removal.
@@ -262,35 +266,20 @@ impl Registry {
         // prefix that is being removed; in-flight requests hold their own Arc.
         self.repos.remove(id);
         self.invalidate_listing();
-        // Manifest first: it is the linearization point, so the repo disappears
-        // atomically for readers; remaining objects are unreferenced garbage.
-        prefixed.delete(keys::MANIFEST, None).await?;
-        let mut after: Option<String> = None;
-        loop {
-            let mut stream = prefixed.list("", after.as_deref());
-            let mut last = None;
-            while let Some(res) = stream.next().await {
-                let m = res?;
-                prefixed.delete(&m.key, None).await?;
-                last = Some(m.key);
+        // The task owns the gate and the work: when the client goes away, this future is
+        // dropped, but nothing would find the objects that a stopped delete leaves.
+        let work = delete_repository(prefixed, id.local_dir(&self.cache_root), gate);
+        let span = tracing::info_span!("wal.delete_repo", repo = %id);
+        let task = async move {
+            let deleted = work.await;
+            if let Err(error) = &deleted {
+                tracing::error!(%error, "the delete of a repository did not finish");
             }
-            match last {
-                Some(k) => after = Some(k),
-                None => break,
-            }
-        }
-        let local_dir = id.local_dir(&self.cache_root);
-        // The guard moves into the task: if the client stops the request, the
-        // removal continues and the gate stays closed until its end.
-        tokio::task::spawn_blocking(move || {
-            let _gate = gate;
-            match std::fs::remove_dir_all(&local_dir) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(WalError::Io(e)),
-                _ => Ok(()),
-            }
-        })
-        .await
-        .map_err(task_failed)?
+            deleted
+        };
+        tokio::spawn(task.instrument(span))
+            .await
+            .map_err(task_failed)?
     }
 
     /// CAS-create manifest.pb (`PutMode::Create`). Err(AlreadyExists) on 412.
@@ -688,6 +677,84 @@ impl Registry {
             report.remaining_bytes = report.remaining_bytes.saturating_sub(before) + after;
         }
         in_use
+    }
+}
+
+/// The part of [`Registry::delete`] that must run to its end. `gate` stays closed until the
+/// local directory is gone: a `create` of the same name would otherwise lose its new directory.
+async fn delete_repository(
+    store: Prefixed,
+    local_dir: std::path::PathBuf,
+    gate: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<(), WalError> {
+    // Manifest first: it is the linearization point, so the repo disappears
+    // atomically for readers; remaining objects are unreferenced garbage.
+    if let Err(error) = store.delete(keys::MANIFEST, None).await {
+        // Without an answer the manifest can be gone. A second delete would then find no
+        // repository, so only this one can remove the other objects.
+        let unknown = error.is_retryable();
+        if !unknown
+            || get_message::<Manifest>(&store, keys::MANIFEST)
+                .await?
+                .is_some()
+        {
+            return Err(error.into());
+        }
+    }
+    delete_objects(&store).await?;
+    // A shutdown can drop this future, but not the removal: the guard moves into it.
+    tokio::task::spawn_blocking(move || {
+        let _gate = gate;
+        match std::fs::remove_dir_all(&local_dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(WalError::Io(e)),
+            _ => Ok(()),
+        }
+    })
+    .await
+    .map_err(task_failed)?
+}
+
+/// Repeats after failures in a row while the objects of a deleted repository go.
+const SWEEP_REPEATS: u32 = 2;
+
+/// Delete every object of a repository whose manifest is gone. Nothing finds the objects that
+/// stay, so a lost answer must not end this. A new listing comes before each repeat: a delete
+/// that landed is not sent again, because it could remove an object of a new repository.
+async fn delete_objects(store: &Prefixed) -> Result<(), StoreError> {
+    let mut after: Option<String> = None;
+    let mut failures = 0;
+    loop {
+        let mut objects = store.list("", after.as_deref());
+        let mut found = false;
+        let mut failed = None;
+        while let Some(object) = objects.next().await {
+            let deleted = match object {
+                Ok(meta) => store.delete(&meta.key, None).await.map(|()| meta.key),
+                Err(error) => Err(error),
+            };
+            match deleted {
+                Ok(key) => {
+                    after = Some(key);
+                    found = true;
+                    failures = 0;
+                }
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        match failed {
+            Some(error) if !error.is_retryable() || failures == SWEEP_REPEATS => return Err(error),
+            Some(error) => {
+                tracing::warn!(%error, "repeating the delete of a repository's objects");
+                let (base, max) = (Duration::from_secs(1), Duration::from_secs(20));
+                tokio::time::sleep(walgit_store::util::backoff(failures, base, max)).await;
+                failures += 1;
+            }
+            None if found => {}
+            None => return Ok(()),
+        }
     }
 }
 

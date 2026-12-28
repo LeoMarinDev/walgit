@@ -25,6 +25,8 @@
 //! compare + DELETE, documenting the inherent check-then-act race: a
 //! concurrent writer could replace the object between HEAD and DELETE.
 //! Acceptable for walgit's lease-guarded semantics.
+//! A DELETE without an answer is not repeated: the first one could still run
+//! after another writer creates the object again.
 //!
 //! ## Multipart upload
 //!
@@ -45,7 +47,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use aws_sdk_s3::Client as S3Client;
-use aws_sdk_s3::config::Credentials;
+use aws_sdk_s3::config::{Credentials, StalledStreamProtectionConfig};
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream as S3ByteStream;
 use bytes::Bytes;
@@ -56,9 +58,13 @@ use crate::{
     Result, StoreError, Version, util,
 };
 
-/// Attempts for each write. No caller repeats a failed write, so one 503 must
-/// not end a push. A repeat can turn a landed conditional write into a 412;
-/// the manifest CAS and the leases read back what is stored to resolve it.
+mod silence;
+use silence::Limits;
+
+/// Attempts for each write. Most callers do not repeat a failed write, so one 503
+/// must not end a push. A repeat can turn a landed conditional write into a 412;
+/// the manifest CAS and the leases read back what is stored to resolve it. A
+/// delete repeats only after an answer of the service.
 const WRITE_ATTEMPTS: u32 = 3;
 
 /// S3-compatible object store.
@@ -73,6 +79,7 @@ pub struct S3Store {
     multipart_threshold: u64,
     multipart_part_size: u64,
     max_retries: u32,
+    limits: Limits,
 }
 
 /// The client for writes and the client for metadata reads.
@@ -80,6 +87,7 @@ fn clients(
     cfg: &walgit_config::S3Config,
     creds: &aws_sdk_s3::config::Credentials,
     max_retries: u32,
+    limits: Limits,
 ) -> (S3Client, S3Client) {
     let config = |retry_config| {
         let mut config = aws_sdk_s3::Config::builder()
@@ -87,6 +95,9 @@ fn clients(
             .credentials_provider(creds.clone())
             .force_path_style(cfg.force_path_style)
             .retry_config(retry_config)
+            .http_client(silence::client(limits))
+            // Its check needs 1 byte/s and does not see the wait for an answer.
+            .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
             .behavior_version_latest();
         if !cfg.endpoint.is_empty() {
             config = config.endpoint_url(&cfg.endpoint);
@@ -131,8 +142,10 @@ impl S3Store {
             &secret_key,
             std::env::var("AWS_SESSION_TOKEN").ok(),
         );
-        let (client, read_client) = clients(&cfg.s3, &creds, cfg.max_retries);
-        let http = reqwest::Client::builder().build()?;
+        let (client, read_client) = clients(&cfg.s3, &creds, cfg.max_retries, silence::LIMITS);
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
 
         Ok(S3Store {
             client,
@@ -142,6 +155,7 @@ impl S3Store {
             multipart_threshold: cfg.multipart_threshold.as_u64(),
             multipart_part_size: cfg.multipart_part_size.as_u64(),
             max_retries: cfg.max_retries,
+            limits: silence::LIMITS,
         })
     }
 
@@ -180,31 +194,25 @@ impl S3Store {
             for (name, value) in presigned.headers() {
                 req = req.header(name, value);
             }
-            match req.send().await {
-                Ok(response)
+            let sent = tokio::time::timeout(self.limits.silence, req.send()).await;
+            let error = match sent {
+                Ok(Ok(response))
                     if matches!(response.status().as_u16(), 429 | 500..=599)
                         && attempt < self.max_retries =>
                 {
-                    tracing::warn!(
-                        key,
-                        attempt,
-                        status = %response.status(),
-                        "retrying transient s3 get"
-                    );
+                    format!("status {}", response.status())
                 }
-                Ok(response) => return Ok(response),
+                Ok(Ok(response)) => return Ok(response),
                 // The text of the error has the signed URL, which gives access to the object.
-                Err(error) if attempt < self.max_retries => {
-                    let error = error.without_url();
-                    tracing::warn!(key, attempt, %error, "retrying failed s3 get");
-                }
-                Err(error) => {
-                    let error = error.without_url();
-                    return Err(StoreError::retryable(anyhow::anyhow!(
-                        "s3 get http: {error}"
-                    )));
-                }
+                Ok(Err(error)) => error.without_url().to_string(),
+                Err(_) => format!("no answer for {:?}", self.limits.silence),
+            };
+            if attempt >= self.max_retries {
+                return Err(StoreError::retryable(anyhow::anyhow!(
+                    "s3 get http: {error}"
+                )));
             }
+            tracing::warn!(key, attempt, %error, "retrying failed s3 get");
             let delay = util::backoff(
                 attempt,
                 std::time::Duration::from_millis(100),
@@ -215,7 +223,11 @@ impl S3Store {
         }
     }
 
-    fn get_result_from_response(key: &str, resp: reqwest::Response) -> Result<GetResult> {
+    fn get_result_from_response(
+        key: &str,
+        resp: reqwest::Response,
+        limit: Duration,
+    ) -> Result<GetResult> {
         let status = resp.status();
         let etag = resp
             .headers()
@@ -245,10 +257,7 @@ impl S3Store {
                     size: total.or(content_length).unwrap_or(0),
                     version,
                 };
-                let body = resp
-                    .bytes_stream()
-                    .map(|r| r.map_err(|e| StoreError::retryable(anyhow::anyhow!("s3 body: {e}"))))
-                    .boxed();
+                let body = limited_body(resp.bytes_stream(), limit);
                 Ok(GetResult::Object { meta, body })
             }
             304 => Ok(GetResult::NotModified {
@@ -265,6 +274,25 @@ impl S3Store {
             s => Err(StoreError::Other(anyhow::anyhow!("s3 get status {s}"))),
         }
     }
+}
+
+/// Ends the body with an error when no piece arrives for `limit`. The time
+/// counts only while the caller waits for a piece.
+fn limited_body(
+    body: impl futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+    limit: Duration,
+) -> crate::ByteStream {
+    futures::stream::unfold(Some(body.boxed()), move |body| async move {
+        let mut body = body?;
+        let error = match tokio::time::timeout(limit, body.next()).await {
+            Ok(Some(Ok(piece))) => return Some((Ok(piece), Some(body))),
+            Ok(Some(Err(error))) => anyhow::anyhow!("s3 body: {error}"),
+            Ok(None) => return None,
+            Err(_) => anyhow::anyhow!("s3 body: no data for {limit:?}"),
+        };
+        Some((Err(StoreError::retryable(error)), None))
+    })
+    .boxed()
 }
 
 // ---- PutBody → SDK ByteStream ------------------------------------------
@@ -345,11 +373,12 @@ fn is_retryable<E>(err: &aws_sdk_s3::error::SdkError<E>) -> bool
 where
     E: aws_sdk_s3::error::ProvideErrorMetadata,
 {
-    // No response at all: a timeout or a connection that never landed.
+    // No complete response: a time limit, a lost connection or a body that stops.
     if matches!(
         err,
         aws_sdk_s3::error::SdkError::TimeoutError(_)
             | aws_sdk_s3::error::SdkError::DispatchFailure(_)
+            | aws_sdk_s3::error::SdkError::ResponseError(_)
     ) {
         return true;
     }
@@ -403,7 +432,7 @@ impl ObjectStore for S3Store {
 
     async fn get(&self, key: &str, opts: GetOptions) -> Result<GetResult> {
         let resp = self.presigned_get(key, &opts).await?;
-        Self::get_result_from_response(key, resp)
+        Self::get_result_from_response(key, resp, self.limits.silence)
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>> {
@@ -513,13 +542,30 @@ impl ObjectStore for S3Store {
             }
         }
 
-        let resp = self
-            .client
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await;
+        // A repeat after a lost answer is not safe: the first request can still run, and then
+        // remove an object that another writer creates after the second one.
+        let once = aws_sdk_s3::config::Builder::new()
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled());
+        let mut attempt = 0;
+        let resp = loop {
+            let resp = self
+                .client
+                .delete_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .customize()
+                .config_override(once.clone())
+                .send()
+                .await;
+            attempt += 1;
+            match &resp {
+                Err(err @ aws_sdk_s3::error::SdkError::ServiceError(_))
+                    if attempt < WRITE_ATTEMPTS && is_retryable(err) => {}
+                _ => break resp,
+            }
+            let delay = util::backoff(attempt - 1, Duration::from_secs(1), Duration::from_secs(20));
+            tokio::time::sleep(delay).await;
+        };
 
         match resp {
             Ok(_) => Ok(()),
@@ -1145,6 +1191,7 @@ mod tests {
             multipart_threshold: u64::MAX,
             multipart_part_size: 8 * 1024 * 1024,
             max_retries,
+            limits: silence::LIMITS,
         }
     }
 
@@ -1223,7 +1270,12 @@ mod tests {
             force_path_style: true,
             ..Default::default()
         };
-        let (client, read_client) = clients(&cfg, &static_credentials("test", "test", None), 8);
+        let (client, read_client) = clients(
+            &cfg,
+            &static_credentials("test", "test", None),
+            8,
+            silence::LIMITS,
+        );
         let store = S3Store {
             client,
             read_client,
@@ -1475,5 +1527,121 @@ mod tests {
         assert_eq!(creds.access_key_id(), "access");
         assert_eq!(creds.secret_access_key(), "secret");
         assert_eq!(creds.session_token(), None);
+    }
+
+    const SHORT: silence::Limits = silence::Limits {
+        silence: Duration::from_millis(300),
+        long_silence: Duration::from_mins(10),
+    };
+
+    /// Reads each request, sends `answer` and then keeps the connection open.
+    async fn silent_s3(answer: &'static str) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let seen = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(answer.as_bytes()).await;
+                    while sock.read(&mut buf).await.is_ok_and(|read| read > 0) {}
+                });
+            }
+        });
+        (endpoint, connections)
+    }
+
+    /// The clients of production with short limits. `region` has its own retry quota.
+    fn quiet_store(endpoint: String, region: &str) -> S3Store {
+        let cfg = walgit_config::S3Config {
+            endpoint,
+            region: region.into(),
+            force_path_style: true,
+            ..Default::default()
+        };
+        let creds = static_credentials("test", "test", None);
+        let (client, read_client) = clients(&cfg, &creds, 1, SHORT);
+        S3Store {
+            client,
+            read_client,
+            limits: SHORT,
+            multipart_threshold: 1024,
+            ..store_for_attempts(&cfg.endpoint, 1)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_service_ends_each_request() {
+        let (endpoint, _) = silent_s3("").await;
+        let store = quiet_store(endpoint, "silent");
+        let put = |len: usize| {
+            let body = PutBody::Bytes(Bytes::from(vec![0u8; len]));
+            store.put("k", body, PutMode::Overwrite.into())
+        };
+        let all = Box::pin(async {
+            tokio::join!(
+                async { store.head("k").await.unwrap_err() },
+                async { store.list("p", None).next().await.unwrap().unwrap_err() },
+                async { store.list_prefixes("p").await.unwrap_err() },
+                async { put(1).await.unwrap_err() },
+                async { put(2048).await.unwrap_err() },
+                async { store.delete("k", None).await.unwrap_err() },
+                get_error(&store),
+            )
+        });
+        let (head, list, prefixes, small, large, delete, get) =
+            tokio::time::timeout(Duration::from_secs(20), all)
+                .await
+                .expect("a request has no limit");
+        for error in [head, list, prefixes, small, large, delete, get] {
+            assert!(error.is_retryable(), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_get_body_ends_only_without_progress() {
+        let pieces = futures::stream::iter(0..8).then(|_| async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(Bytes::from_static(b"x"))
+        });
+        let slow = limited_body(pieces, SHORT.silence);
+        assert_eq!(util::collect(slow, 8).await.unwrap().len(), 8);
+
+        let first = futures::stream::iter([Ok(Bytes::from_static(b"x"))]);
+        let mut stopped = limited_body(first.chain(futures::stream::pending()), SHORT.silence);
+        assert!(stopped.next().await.unwrap().is_ok());
+        let error = tokio::time::timeout(Duration::from_secs(20), stopped.next()).await;
+        let error = error.expect("the body has no limit").unwrap().unwrap_err();
+        assert!(error.is_retryable());
+        assert!(stopped.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_silent_list_body_is_retryable() {
+        let part = "HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n<?xml version=\"1.0\"?>";
+        let (endpoint, _) = silent_s3(part).await;
+        let store = quiet_store(endpoint, "silent-body");
+        let mut list = store.list("p", None);
+        let item = tokio::time::timeout(Duration::from_secs(20), list.next()).await;
+        let error = item.expect("the body has no limit").unwrap().unwrap_err();
+        assert!(error.is_retryable(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_delete_without_an_answer_is_not_repeated() {
+        let (endpoint, connections) = silent_s3("").await;
+        let store = quiet_store(endpoint, "silent-delete");
+        let deleted = tokio::time::timeout(Duration::from_secs(20), store.delete("k", None)).await;
+        assert!(
+            deleted
+                .expect("a request has no limit")
+                .unwrap_err()
+                .is_retryable()
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 }
