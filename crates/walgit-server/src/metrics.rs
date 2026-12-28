@@ -16,19 +16,14 @@ static HANDLE: OnceLock<Arc<PrometheusHandle>> = OnceLock::new();
 pub fn install() -> anyhow::Result<Arc<PrometheusHandle>> {
     use metrics_exporter_prometheus::PrometheusBuilder;
 
-    if let Some(h) = HANDLE.get() {
-        return Ok(h.clone());
-    }
-
-    let rec = PrometheusBuilder::new().build_recorder();
-    let handle = Arc::new(rec.handle());
-    // set_global_recorder fails if already set; ignore that race — the handle is
-    // what we actually need.
-    let _ = metrics::set_global_recorder(Box::new(rec));
-    // Two callers may race here; OnceLock keeps the first, both handles are
-    // identical (same recorder), so dropping the second is harmless.
-    let _ = HANDLE.set(handle.clone());
-    Ok(HANDLE.get().unwrap_or(&handle).clone())
+    // One caller builds the recorder and sets it, so the handle always reads the global recorder.
+    let handle = HANDLE.get_or_init(|| {
+        let rec = PrometheusBuilder::new().build_recorder();
+        let handle = Arc::new(rec.handle());
+        let _ = metrics::set_global_recorder(Box::new(rec));
+        handle
+    });
+    Ok(handle.clone())
 }
 
 /// `GET /metrics`
@@ -41,4 +36,31 @@ pub async fn metrics_route(State(st): State<Arc<AppState>>) -> impl IntoResponse
         )],
         body,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A second recorder would leave some handles without the counters of the process.
+    #[test]
+    fn each_caller_gets_the_handle_of_the_global_recorder() {
+        const CALLERS: usize = 16;
+        let start = std::sync::Barrier::new(CALLERS);
+        let handles: Vec<_> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        install().unwrap()
+                    })
+                })
+                .collect();
+            callers.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        metrics::counter!("walgit_test_install_total").increment(1);
+        for handle in handles {
+            assert!(handle.render().contains("walgit_test_install_total 1"));
+        }
+    }
 }
