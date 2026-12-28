@@ -126,6 +126,61 @@ fn an_absent_object_or_a_tree_is_an_error() {
     assert!(result.unwrap().is_empty());
 }
 
+/// A `git` that leaves out the last answer of `--batch-check` and reports no error.
+#[cfg(unix)]
+const GIT_WITHOUT_AN_ANSWER: &str = r#"#!/bin/sh
+PATH=${PATH#*:}
+case "$*" in
+*--batch-check*) git "$@" | sed '$d' ;;
+*) exec git "$@" ;;
+esac
+"#;
+
+/// The test runs again in a child process, so the other tests keep their `PATH`.
+#[cfg(unix)]
+#[test]
+fn an_object_without_an_answer_is_an_error() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+    const CHILD: &str = "CONTENT_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let repo = SourceRepo::empty("sha1");
+        let ids = [blob(&repo, b"first"), blob(&repo, b"second")];
+        for rule in [rule(Some(1), false), rule(None, true)] {
+            let git_dir = repo.dir.join(".git");
+            let result = refused_contents(&git_dir, &ids, &rule, &StopSignal::never());
+            let error = result.unwrap_err().to_string();
+            let text = format!("no answer for object {}", ids[1]);
+            assert!(error.contains(&text), "{error}");
+        }
+        return;
+    }
+    let tools = tempfile::tempdir().unwrap();
+    let git = tools.path().join("git");
+    std::fs::write(&git, GIT_WITHOUT_AN_ANSWER).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let path = format!("{}:{path}", tools.path().display());
+    // A child of another test can hold the file open for writing until its exec.
+    while let Err(e) = Command::new(&git)
+        .arg("version")
+        .env("PATH", &path)
+        .output()
+    {
+        assert_eq!(e.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "an_object_without_an_answer_is_an_error"])
+        .env(CHILD, "1")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&child.stdout);
+    let passed = child.status.success() && text.contains("1 passed");
+    assert!(passed, "{text}{}", String::from_utf8_lossy(&child.stderr));
+}
+
 #[tokio::test]
 async fn the_test_ends_at_its_time_limit() {
     let repo = SourceRepo::empty("sha1");

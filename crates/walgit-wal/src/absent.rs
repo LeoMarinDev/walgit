@@ -628,13 +628,16 @@ mod tests {
     #[test]
     fn wrong_refused_blobs_are_refused() {
         type Change = fn(&mut AbsentBlobs);
-        let cases: [(&str, Change); 8] = [
+        let cases: [(&str, Change); 9] = [
             ("does not agree", |m| m.version = 1),
             ("does not agree", |m| m.refused.clear()),
             ("unsupported version 3", |m| m.version = 3),
             ("after the last", |m| m.refused[1].index = 4),
             ("after the last", |m| m.refused[1].index = u32::MAX),
             ("not sorted and unique", |m| m.refused.reverse()),
+            ("not sorted and unique", |m| {
+                m.refused[1].index = m.refused[0].index;
+            }),
             ("unknown reason", |m| m.refused[0].reason = 0),
             ("unknown reason", |m| m.refused[0].reason = 3),
         ];

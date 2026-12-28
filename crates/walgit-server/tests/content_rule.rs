@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use walgit_config::{AuthMode, Config, StaticToken};
 use walgit_git::content_rule::{PathList, missing_contents, select_contents};
+use walgit_git::content_test::{Refusal, RefusalReason};
 use walgit_git::remote_access::{Credential, RemoteUrl};
 use walgit_git::stop::stoppable;
 use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, RepoId};
@@ -9218,5 +9219,43 @@ async fn the_host_of_a_push_does_not_serve_a_refused_content() {
         }
         assert_eq!(refused(&handle).await, [(id.clone(), "too_large", 380)]);
         assert_not_served(&base, &tip, &id, 380).await;
+    }
+}
+
+/// The record can name a content that a live pack has. The content then wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_content_that_the_record_names_stays_readable() {
+    let src = source();
+    let (server, handle) = front_with_rule(&src, |_| {}).await;
+    let long = "a line of the text\n".repeat(20);
+    let tip = commit_files(&src, &src.c3, &[("x.txt", Some(&long))]);
+    let id = blob(&src, &tip, "x.txt");
+    assert_ok(&push_commit(&server, &src, WS, "", &tip).await, WS);
+
+    let manifest = handle.manifest();
+    let refusal = Refusal {
+        reason: RefusalReason::TooLarge,
+        size: 380,
+    };
+    let record = AbsentRecord {
+        object_format: manifest.object_format.clone(),
+        blobs: Arc::new(set_of(&[&id])),
+        refused: Arc::new([(oid(&id), refusal)].into_iter().collect()),
+        ranges: Vec::new(),
+        paths: Vec::new(),
+    };
+    let update = AbsentUpdate::new(&manifest, record);
+    let txn = ref_update(TAG, "", &tip);
+    let published = handle.publish_push_with_absent(None, txn, HashMap::new(), update, true);
+    step("publish record", published).await.unwrap();
+    assert_eq!(refused(&handle).await, [(id.clone(), "too_large", 380)]);
+    assert!(has(&stored_ids(&handle).await, &id));
+
+    for at in [tip.as_str(), "ws"] {
+        let (status, _, text) = blob_answer(&server, &format!("{at}/x.txt")).await;
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((status, &value["contents"]), (200, &json!(long)), "{value}");
+        let (status, _, text) = blob_answer(&server, &format!("{at}/x.txt?raw")).await;
+        assert_eq!((status, &*text), (200, &*long));
     }
 }
