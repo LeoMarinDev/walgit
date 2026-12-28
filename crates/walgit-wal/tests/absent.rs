@@ -160,6 +160,7 @@ fn record(blobs: &[&str]) -> AbsentRecord {
     AbsentRecord {
         object_format: "sha1".into(),
         blobs: Arc::new(AbsentSet::from_unsorted(ids.map(Result::unwrap).collect())),
+        refused: Arc::default(),
         ranges: vec![ContentRange {
             name: MAIN.into(),
             content_from: Z.into(),

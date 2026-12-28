@@ -246,6 +246,7 @@ async fn permit_range(
     let record = AbsentRecord {
         object_format: manifest.object_format.clone(),
         blobs: Arc::new(set_of(blobs)),
+        refused: Arc::default(),
         ranges: vec![range],
         paths: paths.iter().map(ToString::to_string).collect(),
     };
@@ -2224,6 +2225,7 @@ async fn a_fetch_does_not_read_the_history_of_the_present_refs() {
     let record = AbsentRecord {
         object_format: manifest.object_format.clone(),
         blobs: Arc::new(set_of(&[&src.a1])),
+        refused: Arc::default(),
         ranges: vec![ContentRange {
             name: MAIN.into(),
             content_from: src.c3.clone(),
@@ -2312,6 +2314,7 @@ async fn publish_without(handle: &RepoHandle, src: &Source, txn: RefTransaction,
     let record = AbsentRecord {
         object_format: old.object_format.clone(),
         blobs: Arc::new(AbsentSet::from_unsorted(kept.collect())),
+        refused: Arc::default(),
         ranges: old.ranges.clone(),
         paths: old.paths.clone(),
     };
@@ -2890,6 +2893,7 @@ async fn an_absent_commit_in_the_record_does_not_stop_a_fetch() {
             remote,
         }],
         blobs: Arc::default(),
+        refused: Arc::default(),
         paths: Vec::new(),
     };
     let update = AbsentUpdate::new(&manifest, present);

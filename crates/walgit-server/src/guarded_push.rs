@@ -431,10 +431,8 @@ impl<'a> Push<'a> {
         let old = record.blobs.as_slice().iter();
         let stay = old.filter(|id| !selected.required.contains(id));
         let new = excluded.iter().filter(|id| !stored.contains(id));
-        Ok(AbsentRecord {
-            blobs: Arc::new(AbsentSet::from_unsorted(stay.chain(new).copied().collect())),
-            ..record.clone()
-        })
+        let blobs = AbsentSet::from_unsorted(stay.chain(new).copied().collect());
+        Ok(record.with_blobs(blobs))
     }
 }
 

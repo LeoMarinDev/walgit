@@ -564,6 +564,7 @@ mod tests {
         let record = walgit_wal::AbsentRecord {
             object_format: "sha1".into(),
             blobs: Arc::default(),
+            refused: Arc::default(),
             ranges: vec![],
             paths: vec![],
         };

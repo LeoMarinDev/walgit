@@ -24,6 +24,7 @@ use tracing::Instrument;
 use walgit_config::{Config, ContentFetchConfig, Role};
 use walgit_git::content_fetch::{FetchError, Scratch, Watch};
 use walgit_git::content_rule::{PathList, missing_contents, select_contents};
+use walgit_git::content_test::Refusals;
 use walgit_git::live_packs::live_packs;
 use walgit_git::remote_access::{
     Credential, Limit, OpenRemote, RemoteAccess, RemoteError, RemoteUrl, base_command_in,
@@ -653,6 +654,7 @@ struct Base {
     tips: HashMap<String, ObjectId>,
     paths: Vec<String>,
     absent: Arc<AbsentSet>,
+    refused: Arc<Refusals>,
     /// All present refs.
     refs: Vec<ObjectId>,
     /// The present commits of the staging refs that belong to the request.
@@ -704,12 +706,14 @@ impl Fetch<'_> {
             tips: HashMap::new(),
             paths: Vec::new(),
             absent: Arc::default(),
+            refused: Arc::default(),
             refs,
             staging: staging.collect(),
         };
         if let Some(record) = record {
             base.paths.clone_from(&record.paths);
             base.absent = Arc::clone(&record.blobs);
+            base.refused = Arc::clone(&record.refused);
             for range in &record.ranges {
                 let tip = view.get(&range.name);
                 if let Some(tip) = tip.and_then(|hex| ObjectId::from_hex(hex.as_bytes()).ok()) {
@@ -1029,11 +1033,12 @@ impl Fetch<'_> {
         result.fill_peeled(&mut txn);
         let record = AbsentRecord {
             object_format: base.manifest.object_format.clone(),
-            blobs: Arc::new(blobs),
+            blobs: Arc::default(),
+            refused: Arc::clone(&base.refused),
             ranges,
             paths,
         };
-        let absent = AbsentUpdate::new(&base.manifest, record);
+        let absent = AbsentUpdate::new(&base.manifest, record.with_blobs(blobs));
         let pack = self.install(pack).await?;
         Ok(Ready {
             pack,

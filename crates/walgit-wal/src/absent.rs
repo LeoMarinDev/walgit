@@ -9,10 +9,13 @@ use gix_pack::index::File;
 use prost::Message;
 use walgit_git::AbsentSet;
 use walgit_git::content_rule::PathList;
+use walgit_git::content_test::{Refusal, RefusalReason, Refusals};
 use walgit_git::object_links::verified_index;
 use walgit_git::stop::task_failed;
 use walgit_proto::keys;
-use walgit_proto::v1::{AbsentBlobs, AbsentBlobsRef, ContentRange, Manifest, PackRef};
+use walgit_proto::v1::{
+    self, AbsentBlobs, AbsentBlobsRef, ContentRange, Manifest, PackRef, RefusedBlob,
+};
 use walgit_store::ObjectStoreExt;
 
 use crate::publish::{PublishRequest, pack_ref_from_ingested};
@@ -20,6 +23,8 @@ use crate::snapshots::put_snapshot;
 use crate::{RepoHandle, Reporter, WalError};
 
 const RECORD_VERSION: u32 = 1;
+/// Only for a record with a refused blob, so an older reader can read each other one.
+const RECORD_VERSION_REFUSED: u32 = 2;
 /// About 13 million SHA-1 IDs.
 const MAX_RECORD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_REMOTE_BYTES: usize = 2048;
@@ -30,6 +35,8 @@ pub struct AbsentRecord {
     /// Equal to `Manifest.object_format`.
     pub object_format: String,
     pub blobs: Arc<AbsentSet>,
+    /// The IDs of `blobs` that failed the test of their content.
+    pub refused: Arc<Refusals>,
     pub ranges: Vec<ContentRange>,
     /// Ordered path list, see [`PathList`].
     pub paths: Vec<String>,
@@ -110,12 +117,18 @@ impl AbsentRecord {
             }
             oids.extend_from_slice(id.as_slice());
         }
+        let refused = encode_refused(&record.blobs, &record.refused).map_err(invalid)?;
         let message = AbsentBlobs {
-            version: RECORD_VERSION,
+            version: if refused.is_empty() {
+                RECORD_VERSION
+            } else {
+                RECORD_VERSION_REFUSED
+            },
             object_format: record.object_format.clone(),
             oids: oids.into(),
             ranges: record.ranges.clone(),
             paths: record.paths.clone(),
+            refused,
         };
         if message.encoded_len() as u64 > MAX_RECORD_BYTES {
             return Err(invalid(format!("larger than {MAX_RECORD_BYTES} bytes")));
@@ -141,8 +154,13 @@ impl AbsentRecord {
             return Err("the content does not give the key".into());
         }
         let message = AbsentBlobs::decode(bytes).map_err(|e| e.to_string())?;
-        if message.version != RECORD_VERSION {
-            return Err(format!("unsupported version {}", message.version));
+        let version = match message.version {
+            RECORD_VERSION => message.refused.is_empty(),
+            RECORD_VERSION_REFUSED => !message.refused.is_empty(),
+            other => return Err(format!("unsupported version {other}")),
+        };
+        if !version {
+            return Err("the version does not agree with the refused blobs".into());
         }
         if message.object_format != object_format {
             return Err("another object format".into());
@@ -162,9 +180,11 @@ impl AbsentRecord {
             .map(|id| gix_hash::oid::try_from_bytes(id).map(ToOwned::to_owned))
             .collect::<Result<Vec<ObjectId>, _>>()
             .map_err(|e| e.to_string())?;
+        let refused = decode_refused(&ids, &message.refused)?;
         let record = Self {
             object_format: message.object_format,
             blobs: Arc::new(AbsentSet::from_unsorted(ids)),
+            refused: Arc::new(refused),
             ranges: message.ranges,
             paths: message.paths,
         };
@@ -202,20 +222,76 @@ impl AbsentRecord {
         Ok(hash)
     }
 
+    /// The record with other blobs. Each blob that stays keeps its reason.
+    #[must_use]
+    pub fn with_blobs(&self, blobs: AbsentSet) -> Self {
+        let mut refused = Arc::clone(&self.refused);
+        if refused.keys().any(|id| !blobs.contains(id)) {
+            Arc::make_mut(&mut refused).retain(|id, _| blobs.contains(id));
+        }
+        Self {
+            blobs: Arc::new(blobs),
+            refused,
+            ..self.clone()
+        }
+    }
+
     /// The record without the blobs that the packs have.
     fn encode_without(&self, indexes: &[Arc<File>]) -> Result<EncodedRecord, WalError> {
         let ids = self.blobs.as_slice().iter().copied();
         let absent = ids.filter(|id| !indexes.iter().any(|i| i.lookup(id).is_some()));
         let blobs = AbsentSet::from_unsorted(absent.collect());
         let removed = self.blobs.len() - blobs.len();
-        let mut encoded = Self {
-            blobs: Arc::new(blobs),
-            ..self.clone()
-        }
-        .encode()?;
+        let mut encoded = self.with_blobs(blobs).encode()?;
         encoded.removed = removed;
         Ok(encoded)
     }
+}
+
+fn encode_refused(blobs: &AbsentSet, refused: &Refusals) -> Result<Vec<RefusedBlob>, String> {
+    if refused.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut message = Vec::with_capacity(refused.len());
+    for (index, id) in (0..).zip(blobs.as_slice()) {
+        if let Some(refusal) = refused.get(id) {
+            let reason = match refusal.reason {
+                RefusalReason::TooLarge => v1::RefusalReason::TooLarge,
+                RefusalReason::Binary => v1::RefusalReason::Binary,
+            };
+            message.push(RefusedBlob {
+                index,
+                reason: reason.into(),
+                size: refusal.size,
+            });
+        }
+    }
+    if message.len() != refused.len() {
+        return Err("a refused blob that is not in the record".into());
+    }
+    Ok(message)
+}
+
+/// `ids` has the order of the message.
+fn decode_refused(ids: &[ObjectId], message: &[RefusedBlob]) -> Result<Refusals, String> {
+    let next = message.iter().skip(1);
+    if message.iter().zip(next).any(|(a, b)| a.index >= b.index) {
+        return Err("the refused blobs are not sorted and unique".into());
+    }
+    let refusal = |blob: &RefusedBlob| {
+        let index = usize::try_from(blob.index).ok();
+        let id = index.and_then(|index| ids.get(index));
+        let id = id.ok_or("a refused blob after the last object ID")?;
+        let reason = match v1::RefusalReason::try_from(blob.reason) {
+            Ok(v1::RefusalReason::TooLarge) => RefusalReason::TooLarge,
+            Ok(v1::RefusalReason::Binary) => RefusalReason::Binary,
+            _ => return Err("a refused blob with an unknown reason"),
+        };
+        let size = blob.size;
+        Ok((*id, Refusal { reason, size }))
+    };
+    let refused = message.iter().map(refusal).collect::<Result<_, _>>()?;
+    Ok(refused)
 }
 
 impl RepoHandle {
@@ -443,8 +519,26 @@ mod tests {
         AbsentRecord {
             object_format: "sha1".into(),
             blobs: Arc::new(AbsentSet::from_unsorted(vec![id(2), id(1)])),
+            refused: Arc::default(),
             ranges: vec![range("refs/heads/b"), range("refs/heads/a")],
             paths: vec!["docs/**".into()],
+        }
+    }
+
+    fn refusal(reason: RefusalReason, size: u64) -> Refusal {
+        Refusal { reason, size }
+    }
+
+    /// Four blobs, two of them with a reason.
+    fn refused_record() -> AbsentRecord {
+        let refused = Refusals::from([
+            (id(4), refusal(RefusalReason::Binary, 0)),
+            (id(2), refusal(RefusalReason::TooLarge, u64::MAX)),
+        ]);
+        AbsentRecord {
+            blobs: Arc::new(AbsentSet::from_unsorted((1..=4).map(id).collect())),
+            refused: Arc::new(refused),
+            ..record()
         }
     }
 
@@ -481,6 +575,51 @@ mod tests {
     }
 
     #[test]
+    fn only_a_refused_blob_needs_the_second_version() {
+        let old = message();
+        assert_eq!((old.version, old.refused.len()), (1, 0));
+        assert!(decode(&old).unwrap().refused.is_empty());
+
+        let encoded = refused_record().encode().unwrap();
+        let new = AbsentBlobs::decode(encoded.bytes.as_slice()).unwrap();
+        let entries: Vec<_> = new.refused.iter().map(|r| (r.index, r.reason)).collect();
+        assert_eq!((new.version, entries), (2, vec![(1, 1), (3, 2)]));
+        assert_eq!(decode(&new).unwrap(), *encoded.record);
+
+        let blobs = |ids: &[u8]| AbsentSet::from_unsorted(ids.iter().copied().map(id).collect());
+        let one = refused_record().with_blobs(blobs(&[1, 4]));
+        let binary = refusal(RefusalReason::Binary, 0);
+        assert_eq!(*one.refused, Refusals::from([(id(4), binary)]));
+        assert_eq!(one.encode().unwrap().record.blobs.len(), 2);
+        let none = refused_record().with_blobs(blobs(&[1, 3]));
+        let bytes = none.encode().unwrap().bytes;
+        assert_eq!(AbsentBlobs::decode(bytes.as_slice()).unwrap().version, 1);
+    }
+
+    #[test]
+    fn wrong_refused_blobs_are_refused() {
+        type Change = fn(&mut AbsentBlobs);
+        let cases: [(&str, Change); 8] = [
+            ("does not agree", |m| m.version = 1),
+            ("does not agree", |m| m.refused.clear()),
+            ("unsupported version 3", |m| m.version = 3),
+            ("after the last", |m| m.refused[1].index = 4),
+            ("after the last", |m| m.refused[1].index = u32::MAX),
+            ("not sorted and unique", |m| m.refused.reverse()),
+            ("unknown reason", |m| m.refused[0].reason = 0),
+            ("unknown reason", |m| m.refused[0].reason = 3),
+        ];
+        let bytes = refused_record().encode().unwrap().bytes;
+        let good = AbsentBlobs::decode(bytes.as_slice()).unwrap();
+        for (reason, change) in cases {
+            let mut wrong = good.clone();
+            change(&mut wrong);
+            let error = decode(&wrong).unwrap_err();
+            assert!(error.contains(reason), "{reason}: {error}");
+        }
+    }
+
+    #[test]
     fn wrong_bytes_or_descriptor_are_refused() {
         let encoded = record().encode().unwrap();
         let good = encoded.descriptor(1);
@@ -509,7 +648,7 @@ mod tests {
         type Change = fn(&mut AbsentBlobs);
         assert!(decode(&message()).is_ok());
         let cases: [(&str, Change); 14] = [
-            ("unsupported version 2", |m| m.version = 2),
+            ("unsupported version 3", |m| m.version = 3),
             ("another object format", |m| {
                 m.object_format = "sha256".into();
             }),
@@ -551,7 +690,7 @@ mod tests {
     #[test]
     fn the_writer_refuses_what_a_reader_refuses() {
         type Change = fn(&mut AbsentRecord);
-        let cases: [(&str, Change); 5] = [
+        let cases: [(&str, Change); 6] = [
             ("unknown object format", |r| r.object_format = "md5".into()),
             ("wrong length", |r| {
                 let long = ObjectId::null(gix_hash::Kind::Sha256);
@@ -561,6 +700,10 @@ mod tests {
                 r.ranges = vec![range("a"), range("a")];
             }),
             ("only one of", |r| r.ranges[0].remote = SECRET.into()),
+            ("not in the record", |r| {
+                let binary = refusal(RefusalReason::Binary, 1);
+                r.refused = Arc::new(Refusals::from([(id(3), binary)]));
+            }),
             ("path pattern 1", |r| r.paths = vec!["/hidden-part".into()]),
         ];
         for (reason, change) in cases {

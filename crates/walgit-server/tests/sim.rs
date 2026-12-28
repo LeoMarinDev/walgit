@@ -2808,6 +2808,7 @@ async fn absent_record_round_trip_budgets() -> Result<()> {
         let record = walgit_wal::AbsentRecord {
             object_format: "sha1".into(),
             blobs: Arc::new(walgit_git::AbsentSet::from_unsorted(vec![id])),
+            refused: Arc::default(),
             ranges: vec![],
             paths: vec![],
         };

@@ -108,7 +108,7 @@ message BaseRebuild {
 // absent/<sha256>.pb, named by the SHA-256 of its bytes, immutable. A commit, a
 // tree or a ref target is never permitted to be absent.
 message AbsentBlobs {
-  // 1
+  // 1, or 2 if `refused` has an entry.
   uint32 version = 1;
   // Equal to Manifest.object_format.
   string object_format = 2;
@@ -118,6 +118,23 @@ message AbsentBlobs {
   repeated ContentRange ranges = 4;
   // Ordered path patterns, last match wins; empty = every path.
   repeated string paths = 5;
+  // The blobs that the contents rule refused, strictly ascending by index.
+  repeated RefusedBlob refused = 6;
+}
+
+message RefusedBlob {
+  // Position of the ID in `oids`.
+  uint32 index = 1;
+  RefusalReason reason = 2;
+  // Size of the full content in bytes.
+  uint64 size = 3;
+}
+
+enum RefusalReason {
+  REFUSAL_REASON_UNSPECIFIED = 0;
+  REFUSAL_REASON_TOO_LARGE = 1;
+  // A NUL byte or invalid UTF-8.
+  REFUSAL_REASON_BINARY = 2;
 }
 
 // The part of a ref's history whose contents the repository has.
