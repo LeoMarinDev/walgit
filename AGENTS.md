@@ -373,7 +373,8 @@ Unrelated constraints remain in force. The current design target and migration g
   `-Authorization` / `-Key` and the edge slices and caches. `deploy/nginx.conf.example` is the reference; nothing
   in `crates/` knows a hostname.
 - **D24** **Per-repo settings live in the WAL.** `RepoSettings {toml, revision, author, updated_at, message}` — a
-  TOML document restricted to `[bundles]`, `[maintenance]`, `[compaction]`, `[upstream]` (≤ 16 KiB) — is published
+  TOML document restricted to `[maintenance]`, `[packs]`, `[upstream]`, `[refs]`, `[packfile_uri]`, `[contents]`
+  (≤ 16 KiB) — is published
   as a `SETTINGS` log entry **and inline on `manifest.pb`** (every refs-level sync sees the effective config at no
   extra round trip). Effective config = host `walgit.toml` ⊕ env ⊕ settings (`Config::with_settings`). Validated at
   publish; invalid = 400, nothing published. Surface: `GET|PUT|DELETE /{o}/{r}/api/settings`, `…/effective`,
@@ -807,6 +808,30 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     Existing repositories stay at their place and keep their format.
   - **Rejected.** A DELETE of the entry after the removal: S3 has no conditional DELETE, so a late one could remove
     the manifest of a new repository. A migration of existing repositories: they work without one.
+- **D72 (2026-12-28): A repository can refuse contents.** `[contents]` has a largest size (`max_file_bytes`), a test
+  for text (`text_only`: no NUL byte, only valid UTF-8) and path patterns (`paths`). It is off by default, and it is a
+  setting of the host or of the repository (D24). Only the content decides about the size and the text, never the name
+  of the file. The commits and trees stay complete, and a refused blob is absent as in D50.
+  - **Before the store.** A push and a content fetch test the new contents in private files and make a pack without the
+    refused ones. The complete push fails if a ref points to a refused content. A repair does the same test. Upstream
+    follow, both imports and `wal add-pack` do not test contents, so they refuse such a repository. An LFS upload gets
+    the status 403, and an LFS download does not ask the upstream.
+  - **Record.** Version 2 of the absent-blob record has the reason and the size of each refused blob, and the blob API
+    shows them. The server writes version 2 only for a record with such a blob. A record keeps a refused blob until a
+    fetch or a push brings its content under a rule that permits it.
+  - **Publisher.** Each pack with new objects names the rule of its test. In each attempt, the publisher compares it
+    with the rule of the manifest that the CAS replaces. If they differ, the client pushes again. Settings that are not
+    readable refuse the pack: they do not turn the rule off.
+  - **Change of the rule.** It applies to new contents. A stored content stays, and the audit does not report it. After
+    a wider rule, a content fetch gets the refused contents of its ranges.
+  - **Limits.** A pack whose upload started before the rule can stay in the bucket, but no manifest names it. An LFS
+    write that already runs when the rule arrives can leave one object. So set the rule before the first push.
+  - **Older images.** An older image does not know the section `[contents]`: it ignores the settings of the repository
+    or refuses them, and does not apply the rule. It cannot read a record of version 2. Deploy the image on each host
+    first, then set the rule.
+  - **Rejected.** A list of file extensions: a name proves nothing about the content. A test after the store: the
+    refused bytes would already be there. A refusal of the complete push for each refused content: a client cannot
+    remove a file from its old commits.
 
 ## 5. Working rules
 

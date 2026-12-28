@@ -36,8 +36,7 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     pub events: EventsConfig,
     pub content_fetch: ContentFetchConfig,
-    // Not a key yet: some ways into a repository do not apply the rule.
-    #[serde(skip)]
+    /// Contents that a repository refuses to store (per repo via settings).
     pub contents: ContentsConfig,
 }
 
@@ -715,8 +714,14 @@ fn default_true() -> bool {
 }
 
 /// D24: the top-level sections a repository's settings may override.
-pub const SETTINGS_SECTIONS: &[&str] =
-    &["maintenance", "packs", "upstream", "refs", "packfile_uri"];
+pub const SETTINGS_SECTIONS: &[&str] = &[
+    "maintenance",
+    "packs",
+    "upstream",
+    "refs",
+    "packfile_uri",
+    "contents",
+];
 /// D24: maximum size of a settings document.
 pub const SETTINGS_MAX_BYTES: usize = 16 * 1024;
 
@@ -1781,9 +1786,26 @@ webhook_secret = "s"
         assert!(error.contains("pattern 2 is longer"), "{error}");
         assert!(!error.contains("bbb"), "{error}");
 
-        // The key comes only when each way into a repository applies the rule.
-        let error = Config::default().with_settings("[contents]\ntext_only = true\n");
-        assert!(error.is_err());
+        let mut host = Config::default();
+        host.store.bucket = "b".into();
+        host.contents.max_file_bytes = Some(7);
+        let rule = |text: &str| host.with_settings(text).map(|config| config.contents);
+        assert_eq!(rule("[packs]\nenabled = false\n").unwrap(), host.contents);
+        // The settings replace only the keys that they have.
+        let both = rule("[contents]\ntext_only = true\npaths = [\"**\", \"!*.png\"]\n").unwrap();
+        assert_eq!((both.max_file_bytes, both.text_only), (Some(7), true));
+        assert_eq!(both.paths, ["**", "!*.png"]);
+        for wrong in [
+            "max_file_bytes = 0",
+            "max_file_bytes = -1",
+            "max_file_bytes = \"2MiB\"",
+            "text_only = \"yes\"",
+            "paths = \"*\"",
+            "paths = [1]",
+            "max_bytes = 1",
+        ] {
+            assert!(rule(&format!("[contents]\n{wrong}\n")).is_err(), "{wrong}");
+        }
     }
 
     #[test]

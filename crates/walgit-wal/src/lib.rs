@@ -29,7 +29,7 @@ pub use base_rebuild::{
 pub use checkpoint::{CheckpointTrigger, checkpoint_due};
 pub use classification::{MAX_REPLACEMENT_PACKS, PackClassification};
 pub use error::{CoordError, RefError, WalError};
-pub use handle::{ObjectAccess, RepoHandle, contents_of};
+pub use handle::{ObjectAccess, RepoHandle, config_with_settings, contents_of};
 pub use progress::{Progress, Reporter};
 pub use publish::PublishResult;
 pub use registry::{

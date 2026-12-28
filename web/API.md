@@ -349,7 +349,7 @@ against in evaluation order: `{"source": "baseline", …}` only when the host ha
 `{"source": "repository", …}` (the `GET …/policy` document). An update must pass every layer. `no-store`.
 
 `GET|PUT|DELETE /{o}/{r}/api/settings` (D24, 2026-08-21) is the repository's **settings in the WAL**: a TOML document
-restricted to `[refs]`, `[packfile_uri]`, `[maintenance]`, `[packs]` and `[upstream]`, merged over the
+restricted to `[refs]`, `[packfile_uri]`, `[maintenance]`, `[packs]`, `[upstream]` and `[contents]`, merged over the
 host's config (`effective config`).
 `GET` → `{revision, author, updated_at, message, toml}` (`revision: 0` = none). `PUT` body = the TOML
 (`?message=` optional), validated against the serving host's build — 400 with the reason and nothing published
@@ -477,6 +477,12 @@ Directory listing (one round trip for the repo home).
 - Exactly one of: `contents` (UTF-8 text, no NUL bytes), `binary: true`,
   or `too_large: true` (walgit's limit is 2 MiB; the limit is the server's
   choice, the UI just shows "too large"/"binary" with `size`).
+- A content that `[contents]` of the settings refused is not in the repository.
+  The answer is 200 without `contents`, with the `size` of the full content, and
+  with `too_large: true` or `binary: true` as the reason. It has
+  `Cache-Control: no-store` and no ETag, also for a sha and with `?raw`, because
+  a later content fetch can bring the content. A content that is absent for
+  another reason, for example an excluded path, gives `404`.
 - `?raw`: when `contents` exists, respond `200 text/plain; charset=utf-8`
   with the bytes instead of JSON (the "Raw" link). Binary/too-large still
   return the JSON shape.
@@ -603,6 +609,8 @@ for it, because the body can have a credential.
     tag is such a move. `stage` (default) or `accept`, see below.
 - `paths`: which files get their contents. Without the field, the saved list of
   the repository applies. A new list applies to all refs of earlier fetches.
+  If the settings have `contents.paths`, a file needs a permitted path in both
+  lists.
 - `limits`: can only decrease `content_fetch.max_bytes` and
   `content_fetch.timeout` of the host.
 
@@ -624,6 +632,8 @@ and the record of the absent contents, so an error changes nothing. `result`:
 
 `result` of a ref is `updated`, `staged` or `unchanged`. `bytes` is the size of
 the new pack, `absent_count` is the number of absent contents in the repository.
+It includes the contents that `[contents]` of the settings refused. They are no
+error, and a later fetch asks for them again only if the rule changed.
 
 A move that is not a fast-forward replaces history:
 

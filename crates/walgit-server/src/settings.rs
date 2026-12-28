@@ -313,7 +313,7 @@ pub async fn http_validate(
     let bytes = crate::collect_body(body).await?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| ApiError::BadRequest("settings must be UTF-8 TOML".into()))?;
-    let out = match st.cfg.with_settings(text) {
+    let out = match walgit_wal::config_with_settings(&st.cfg, text) {
         Ok(eff) => {
             let preview = walgit_proto::v1::RepoSettings {
                 toml: text.to_string(),
@@ -327,7 +327,8 @@ pub async fn http_validate(
             d["errors"] = json!([]);
             d
         }
-        Err(e) => json!({"ok": false, "errors": [format!("{e:#}")]}),
+        Err(walgit_wal::WalError::Invalid(why)) => json!({"ok": false, "errors": [why]}),
+        Err(e) => return Err(ApiError::Internal(e.to_string())),
     };
     Ok((
         StatusCode::OK,

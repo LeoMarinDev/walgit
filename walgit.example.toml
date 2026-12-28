@@ -262,4 +262,14 @@ timeout = "30m"                   # upper limit for the time of one content fetc
                                   # repository with an absent-blob record: such a push is refused, such an audit has a problem
                                   # And the time without progress (no step of a walk, no CPU time of git) after which
                                   # the server stops the checks of any push and refuses it. A long check continues.
+                                  # Also the limit for the test of the contents of one push, fetch or repair ([contents])
                                   # Keep it below server.request_timeout
+
+# Contents that a repository refuses to store. Also a repository setting, which replaces only the keys that
+# it has. Off by default. A refused content is absent, and the push or the content fetch succeeds.
+# Set it before the first push: it does not remove stored contents.
+# [contents]
+# max_file_bytes = 2097152        # largest permitted content in bytes, a number above 0; default: no limit
+# text_only = false               # true refuses each content with a NUL byte or with invalid UTF-8
+# paths = []                      # ordered patterns as in a content fetch, for example ["**", "!*.png"]; the last match
+#                                 # wins, "!" excludes; [] permits each path; at most 1024 patterns of 256 bytes

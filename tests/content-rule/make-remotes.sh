@@ -33,6 +33,9 @@ fixture() {
 	echo a1-edited >a.txt; commit c5
 	git checkout -q side; echo s1 >side.txt; commit s1
 	git checkout -q rewritten; echo r1a >a.txt; commit r1
+	git checkout -q -b ruled
+	printf 'u\0\n' >data.bin; echo 0123456789 >long.txt; commit u1
+	git rm -q data.bin; printf 'w\0\n' >tree.bin; commit u2
 }
 
 bare() { # <name> <bitmaps: true or false>
@@ -58,6 +61,8 @@ fixture
 bare bitmap true
 bare plain false
 bare nofilter false
+bare ruled false
+git -C /tmp/work push -q -f /srv/git/ruled.git ruled:refs/heads/main
 git -C /srv/git/nofilter.git config uploadpack.allowFilter false
 : >/srv/log/packets
 chown -R git:git /srv/git /srv/log

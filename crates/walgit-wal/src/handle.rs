@@ -231,6 +231,21 @@ pub fn contents_of(
     }
 }
 
+/// The configuration that the settings `toml` would give on a host with the configuration
+/// `host`. It also examines the patterns of the contents rule, which the parser of the
+/// configuration does not know.
+pub fn config_with_settings(
+    host: &walgit_config::Config,
+    toml: &str,
+) -> Result<walgit_config::Config, WalError> {
+    let config = host
+        .with_settings(toml)
+        .map_err(|e| WalError::Invalid(format!("{e:#}")))?;
+    walgit_git::content_rule::ContentRule::parse(&config.contents)
+        .map_err(|e| WalError::Invalid(format!("settings: contents.paths: {e}")))?;
+    Ok(config)
+}
+
 fn validated_config(
     host: &walgit_config::Config,
     id: &RepoId,
@@ -1586,9 +1601,7 @@ impl RepoHandle {
         message: &str,
     ) -> Result<u64, WalError> {
         // Validate against THIS host's config (the effective config must load).
-        self.cfg
-            .with_settings(toml)
-            .map_err(|e| WalError::Invalid(format!("{e:#}")))?;
+        config_with_settings(&self.cfg, toml)?;
         crate::publish::publish_settings_impl(self, toml, author, message).await
     }
 

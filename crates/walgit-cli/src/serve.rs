@@ -8,11 +8,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::signal;
 use tracing::{info, warn};
 
 use walgit_config::{Config, Role};
+use walgit_git::content_rule::ContentRule;
 use walgit_server::{AppState, serve};
 use walgit_store::open_store;
 
@@ -20,6 +21,8 @@ use walgit_store::open_store;
 const EVICT_INTERVAL: Duration = Duration::from_mins(10);
 
 pub async fn run(cfg: &Arc<Config>) -> Result<()> {
+    // A wrong pattern of the host stops the start, not the first push.
+    ContentRule::parse(&cfg.contents).context("contents.paths")?;
     info!(backend = ?cfg.store.backend, "opening store");
     let store = open_store(cfg).await?;
     info!(backend = store.backend(), "store ready");

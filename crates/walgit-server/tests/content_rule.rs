@@ -8781,3 +8781,290 @@ async fn maintenance_keeps_a_refused_content_absent() {
     let manifest = handle.manifest();
     assert!(manifest.packs.iter().any(|p| p.tier > 0));
 }
+
+/// A request to the settings of `o/r`: the status and the text of the answer.
+async fn settings(server: &Server, method: &str, path: &str, text: &str) -> (u16, String) {
+    let url = format!("{}/o/r/api/settings{path}", server.base_url);
+    let request = reqwest::Client::new()
+        .request(method.parse().unwrap(), url)
+        .header("Content-Type", "application/toml")
+        .body(text.to_owned());
+    let answer = step("settings", request.send()).await.unwrap();
+    let status = answer.status().as_u16();
+    (status, step("read answer", answer.text()).await.unwrap())
+}
+
+async fn set_rule(server: &Server, text: &str) {
+    let (status, answer) = settings(server, "PUT", "", &format!("[contents]\n{text}\n")).await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_settings_accept_only_a_valid_contents_rule() {
+    let (server, handle) = empty_front(|_| {}).await;
+    let good = "[packs]\nenabled = false\n\n[contents]\nmax_file_bytes = 2097152\n\
+                text_only = true\npaths = [\"**\", \"!*.png\"]\n";
+    assert_eq!(settings(&server, "PUT", "", good).await.0, 200);
+    let before = manifest_bytes(&handle).await;
+    let many = format!("paths = [{}]", "\"a\",".repeat(1025));
+    let long = format!("paths = [\"{}\"]", "a".repeat(257));
+    for wrong in [
+        "max_file_bytes = 0",
+        "max_file_bytes = -1",
+        "max_file_bytes = \"2MiB\"",
+        "text_only = 1",
+        "paths = [\"!*.png\"]",
+        "paths = [\"\"]",
+        "extensions = [\"png\"]",
+        &many,
+        &long,
+    ] {
+        let text = format!("[contents]\n{wrong}\n");
+        let (status, answer) = settings(&server, "PUT", "", &text).await;
+        assert_eq!(status, 400, "{wrong}: {answer}");
+        let (status, answer) = settings(&server, "POST", "/validate", &text).await;
+        let value: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!((status, &value["ok"]), (200, &json!(false)), "{wrong}");
+        assert_eq!(value["errors"].as_array().unwrap().len(), 1, "{value}");
+    }
+    assert_eq!(manifest_bytes(&handle).await, before);
+
+    let (status, saved) = settings(&server, "GET", "", "").await;
+    assert!(status == 200 && saved.contains("max_file_bytes"), "{saved}");
+    let effective = async || {
+        let (status, text) = settings(&server, "GET", "/effective", "").await;
+        assert_eq!(status, 200, "{text}");
+        text.parse::<toml::Table>().unwrap()
+    };
+    let of = effective().await;
+    let rule = json!({"max_file_bytes": 2_097_152, "text_only": true, "paths": ["**", "!*.png"]});
+    assert_eq!(serde_json::to_value(&of["contents"]).unwrap(), rule);
+    assert_eq!(of["packs"]["enabled"].as_bool(), Some(false));
+
+    // Without the section the rule is off, and the other section stays.
+    let text = "[packs]\nenabled = false\n";
+    assert_eq!(settings(&server, "PUT", "", text).await.0, 200);
+    let of = effective().await;
+    let off = json!({"text_only": false, "paths": []});
+    assert_eq!(serde_json::to_value(&of["contents"]).unwrap(), off);
+    assert_eq!(of["packs"]["enabled"].as_bool(), Some(false));
+    set_rule(&server, "text_only = true").await;
+    assert_eq!(settings(&server, "DELETE", "", "").await.0, 200);
+    let of = effective().await;
+    assert_eq!(serde_json::to_value(&of["contents"]).unwrap(), off);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_that_comes_during_a_push_refuses_the_push() {
+    let src = source();
+    let tip = commit_files(&src, &src.c3, &[("x.bin", Some("a\0b"))]);
+    let binary = blob(&src, &tip, "x.bin");
+    let pack = pack_without(&src, &tip, &src.c3, &[]);
+    let body = push_body(&[(WS, "", &tip)], &pack);
+    let changed = format!("ng {WS} the repository changed during the push; push again");
+    for after_upload in [false, true] {
+        let (server, handle) = front_with_rule(&src, |_| {}).await;
+        let before = stored_keys(&handle, "pack").await;
+        let report = if after_upload {
+            let (_state, link, base, _cache) = counted(&server).await;
+            let gate = link.gate_next("put", keys::MANIFEST);
+            let rule = async {
+                step("publish", gate.entered()).await;
+                set_rule(&server, "text_only = true").await;
+                gate.release();
+            };
+            tokio::join!(send_push(&base, "r", body.clone()), rule).0
+        } else {
+            let half = HalfPush::send(&server, &handle, body.clone(), pack.len()).await;
+            set_rule(&server, "text_only = true").await;
+            half.end().await
+        };
+        assert!(report.contains(&changed), "{after_upload}: {report}");
+        // An upload from before the rule can stay, but no manifest names it.
+        let more = usize::from(after_upload);
+        let keys = stored_keys(&handle, "pack").await;
+        assert_eq!(keys.len(), before.len() + more, "{after_upload}");
+        drop(step("sync", handle.sync()).await.unwrap());
+        assert_eq!(handle.manifest().packs.len(), 1);
+        assert_eq!(ref_at(&handle, WS), None);
+
+        assert_ok(&send_push(&server.base_url, "r", body.clone()).await, WS);
+        assert_eq!(refused(&handle).await, [(binary.clone(), "binary", 3)]);
+        let named = handle.manifest().packs.clone();
+        let ids = stored_ids(&handle).await;
+        assert_eq!((named.len(), has(&ids, &binary)), (2, after_upload));
+        assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_that_comes_during_the_upload_of_an_added_pack_refuses_it() {
+    let src = source();
+    let (server, handle) = front_with_rule(&src, |_| {}).await;
+    let (state, link, _base, _cache) = counted(&server).await;
+    let copy = step("open", state.registry.open(handle.id()))
+        .await
+        .unwrap();
+    let id = git(src.dir.path(), &["hash-object", "-w", "--stdin"], "a\0b");
+    let dir = tempfile::tempdir().unwrap();
+    let (_, pack) = pack_files(&src, dir.path(), &[&id]);
+    let idx = pack.with_extension("idx");
+    let gate = link.gate_next("put", ".pack");
+    let rule = async {
+        step("upload", gate.entered()).await;
+        set_rule(&server, "text_only = true").await;
+        gate.release();
+    };
+    let (added, ()) = tokio::join!(copy.add_pack(&pack, &idx, 1, None), rule);
+    let error = added.unwrap_err();
+    assert!(
+        matches!(error, walgit_wal::WalError::AbsentConflict),
+        "{error}"
+    );
+    drop(step("sync", handle.sync()).await.unwrap());
+    assert_eq!(handle.manifest().packs.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_limit_applies_to_new_contents() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let long = "long\n".repeat(30);
+    let tip = commit_files(&src, &src.c3, &[("long.txt", Some(&long))]);
+    add_to_remote(&src, &url, &[&tip]);
+    let id = blob(&src, &tip, "long.txt");
+    let (server, handle) = empty_front(|_| {}).await;
+    set_rule(&server, "max_file_bytes = 100").await;
+    let body = request(&url, &[entry(MAIN, &tip, "", &tip)]);
+    fetch(&server, "r", &body).await.unwrap();
+    let kept = [(id.clone(), "too_large", 150)];
+    assert_eq!(refused(&handle).await, kept);
+
+    // A push cannot bring a content that the client does not send. A fetch brings it.
+    set_rule(&server, "max_file_bytes = 1000").await;
+    let second = commit_files(&src, &tip, &[("new.txt", Some("new\n"))]);
+    assert_ok(&push_commit(&server, &src, WS, "", &second).await, WS);
+    assert_eq!(refused(&handle).await, kept);
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+    let body = request(&url, &[entry(MAIN, &tip, &tip, &tip)]);
+    fetch(&server, "r", &body).await.unwrap();
+    assert_eq!(refused(&handle).await, []);
+    assert!(has(&stored_ids(&handle).await, &id));
+
+    // The smaller limit refuses only the content that is not stored.
+    set_rule(&server, "max_file_bytes = 10").await;
+    let other = "other text\n";
+    let files = [("copy.txt", Some(&*long)), ("other.txt", Some(other))];
+    let third = commit_files(&src, &second, &files);
+    let pack = pack_of(
+        &src,
+        &[
+            &third,
+            &tree_of(&src, &third),
+            &id,
+            &blob(&src, &third, "other.txt"),
+        ],
+    );
+    let body = push_body(&[(WS, &second, &third)], &pack);
+    assert_ok(&send_push(&server.base_url, "r", body).await, WS);
+    let new = [(blob(&src, &third, "other.txt"), "too_large", 11)];
+    assert_eq!(refused(&handle).await, new);
+    let body = request(&url, &[entry(MAIN, &tip, &tip, &tip)]);
+    fetch(&server, "r", &body).await.unwrap();
+    let (compacted, _) = op(&server.state, "r", "compact", &["force", "base"]).await;
+    compacted.unwrap();
+    assert_eq!(refused(&handle).await, new);
+    let stored = stored_ids(&handle).await;
+    assert!(has(&stored, &id) && !has(&stored, &new[0].0));
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    assert_eq!((found.missing.len(), found.problems), (0, 0));
+}
+
+/// The rule is in the manifest, so only a new record costs a request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rule_needs_no_request_of_its_own() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, _handle) = front_with_rule(&src, |_| {}).await;
+    let warm = commit_files(&src, &src.c3, &[("n.txt", Some("warm\n"))]);
+    let text = commit_files(&src, &warm, &[("n.txt", Some("text\n"))]);
+    let binary = commit_files(&src, &text, &[("n.bin", Some("n\0"))]);
+    let after = commit_files(&src, &binary, &[("n.txt", Some("after\n"))]);
+    add_to_remote(&src, &url, &[&after]);
+    let mut pushes = Vec::new();
+    let mut fetches = Vec::new();
+    for (name, rule) in [("off", false), ("on", true)] {
+        step("put repo", server.put_repo("o", name)).await.unwrap();
+        let handle = open(&server, name).await;
+        if rule {
+            let text = "[contents]\ntext_only = true\n";
+            step("settings", handle.publish_settings(text, "t", ""))
+                .await
+                .unwrap();
+        }
+        let (_state, link, base, _cache) = counted(&server).await;
+        let count = || link.stats().ops.load(Ordering::Relaxed);
+        let mut old = "";
+        for tip in [&src.c3, &warm, &text, &binary, &after] {
+            let ids = pack_for(&src, &["--revs"], &format!("{tip}\n"));
+            let before = count();
+            let report = send_push(&base, name, push_body(&[(WS, old, tip)], &ids)).await;
+            assert_ok(&report, WS);
+            pushes.push(count() - before);
+            old = tip;
+        }
+        let name = format!("{name}-fetch");
+        step("put repo", server.put_repo("o", &name)).await.unwrap();
+        let handle = open(&server, &name).await;
+        if rule {
+            let text = "[contents]\ntext_only = true\n";
+            step("settings", handle.publish_settings(text, "t", ""))
+                .await
+                .unwrap();
+        }
+        let mut old = "";
+        for tip in [&src.c3, &binary, &after, &after] {
+            let before = count();
+            let body = request(&url, &[entry(MAIN, tip, old, &src.c3)]);
+            fetch_at(&base, &name, &body).await.unwrap();
+            fetches.push(count() - before);
+            old = tip;
+        }
+    }
+    // The first request of each handle also reads the log entry of the settings.
+    let (off, on) = pushes.split_at(5);
+    assert_eq!(off[1..], [6, 6, 6, 6], "{pushes:?}");
+    assert_eq!(on[1..], [6, 6, 7, 6], "{pushes:?}");
+    let (off, on) = fetches.split_at(4);
+    assert_eq!(off[1..], on[1..], "{fetches:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_that_changes_during_a_push_tests_the_contents_again() {
+    let src = source();
+    let (server, handle) = front_with_rule(&src, |_| {}).await;
+    set_rule(&server, "max_file_bytes = 100").await;
+    let tip = commit_files(&src, &src.c3, &[("x.bin", Some("a\0b"))]);
+    let binary = blob(&src, &tip, "x.bin");
+    let body = push_body(&[(WS, "", &tip)], &pack_without(&src, &tip, &src.c3, &[]));
+    let (_state, link, base, _cache) = counted(&server).await;
+    let gate = link.gate_next("put", keys::MANIFEST);
+    let rule = async {
+        step("publish", gate.entered()).await;
+        set_rule(&server, "max_file_bytes = 100\ntext_only = true").await;
+        gate.release();
+    };
+    let (report, ()) = tokio::join!(send_push(&base, "r", body), rule);
+    assert_ok(&report, WS);
+    drop(step("sync", handle.sync()).await.unwrap());
+    assert_eq!(refused(&handle).await, [(binary.clone(), "binary", 3)]);
+    // The upload of the first attempt can stay, but no manifest names it.
+    let (_, link, base, _new_cache) = counted(&server).await;
+    drop(link);
+    let url = format!("{base}/o/r/api/blob/{tip}/x.bin");
+    let answer = step("read", reqwest::get(url)).await.unwrap();
+    let value: Value = answer.json().await.unwrap();
+    assert_eq!(value["binary"], json!(true), "{value}");
+    assert!(value.get("contents").is_none(), "{value}");
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}

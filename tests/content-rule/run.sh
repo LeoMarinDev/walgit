@@ -84,13 +84,16 @@ def one(m, f, d=0): return next((v for k, v in m if k == f), d)
 m = list(fields(sys.stdin.buffer.read())); t = lambda v: v.decode()
 if sys.argv[1] == "manifest":
     r = one(m, 1001, None); r = r and list(fields(r))
-    out = {"format": one(m, 1), "head": one(m, 4),
+    out = {"format": one(m, 1), "head": one(m, 4), "storage": t(one(m, 1003, b"")),
         "packs": sorted(t(one(list(fields(v)), 1)) for k, v in m if k == 8),
         "record": r and {"key": t(one(r, 1)), "count": one(r, 2), "size": one(r, 3), "seq": one(r, 4)}}
 else:
     n = 32 if one(m, 2) == b"sha256" else 20; o = one(m, 3, b"")
     out = {"oids": [o[i:i + n].hex() for i in range(0, len(o), n)], "paths": [t(v) for k, v in m if k == 5],
         "ranges": [[t(one(list(fields(v)), f, b"")) for f in (1, 2, 3, 4)] for k, v in m if k == 4]}
+    out["version"] = one(m, 1); out["refused"] = {}
+    for r in (list(fields(v)) for k, v in m if k == 6):
+        out["refused"][out["oids"][one(r, 1)]] = [["", "too_large", "binary"][one(r, 2)], one(r, 3)]
 json.dump(out, sys.stdout, sort_keys=True)' "$1"
 }
 
@@ -213,17 +216,20 @@ print(json.dumps(b))' "$@"
 object() { in_service minio mc cat "local/wgproto/repos/$1"; }
 manifest() { object "$1/manifest.pb" | decode manifest; }
 digest() { object "$1/manifest.pb" | sha256sum | cut -d' ' -f1; }
-record() { object "$1/$(manifest "$1" | json 'd["record"]["key"]')" | decode record; }
+# folder <repository>: the place of all objects except the manifest.
+folder() { manifest "$1" | R=$1 json '__import__("os").environ["R"] + (d["storage"] and "/storage/" + d["storage"])'; }
+record() { object "$(folder "$1")/$(manifest "$1" | json 'd["record"]["key"]')" | decode record; }
 absent() { record "$1" | json '" ".join(d["oids"])'; }
 in_bucket() { # each object ID in a live pack
-	local c
+	local c dir; dir=$(folder "$1")
 	for c in $(manifest "$1" | json '" ".join(d["packs"])'); do
-		object "$1/wal/$c.idx" | git -C "$ROOT" show-index | cut -d' ' -f2
+		object "$dir/wal/$c.idx" | git -C "$ROOT" show-index | cut -d' ' -f2
 	done | sort -u
 }
 in_cache() { # "<type> <ID>" of each object in the serving copy
 	op "$1" sync | pick '"synced"' >/dev/null
-	in_service walgit env GIT_NO_LAZY_FETCH=1 git -C "/var/lib/walgit/$1.git" cat-file \
+	local id; id=$(manifest "$1" | json 'd["storage"]')
+	in_service walgit env GIT_NO_LAZY_FETCH=1 git -C "/var/lib/walgit/$1${id:+@$id}.git" cat-file \
 		--batch-all-objects --batch-check='%(objecttype) %(objectname)' | sort -u
 }
 blobs() { in_cache "$1" | sed -n 's/^blob //p' | xargs; }
@@ -301,8 +307,8 @@ first_fetch() {
 	check "first fetch: commits and trees" "$(in_cache $r | sed -n '/^blob/!s/.* //p' | sort | xargs)" \
 		"$(from_remote bitmap rev-list --objects --no-object-names --filter=blob:none "${ID[c3]}" | sort | xargs)"
 	check "first fetch: bucket" "$(in_bucket $r)" "$(in_cache $r | cut -d' ' -f2 | sort -u)"
-	check "first fetch: manifest" "$(manifest $r | json '(d["format"], d["record"]["count"])')" "(1001, 3)"
-	check "first fetch: log" "$(in_service minio mc ls "local/wgproto/repos/$r/log/" | wc -l)" 1
+	check "first fetch: manifest" "$(manifest $r | json '(d["format"], d["record"]["count"])')" "(1002, 3)"
+	check "first fetch: log" "$(in_service minio mc ls "local/wgproto/repos/$(folder $r)/log/" | wc -l)" 1
 	check "first fetch: record" "$(absent $r)" "$(ids =a1 =a2 =old1)"
 	check "first fetch: tree" "$(get "/$r/api/tree/${ID[c3]}" | sed '$d' | json '" ".join(sorted(e["name"] for e in d["entries"]))')" "a.txt b.txt dir"
 	check "first fetch: read a.txt" "$(raw $r "${ID[c3]}" a.txt)" $'a3\n\n200'
@@ -315,7 +321,7 @@ first_fetch() {
 
 	create o/plain
 	client 'cd "$(mktemp -d)"; git clone -q "$1" w; git -C w push -q http://walgit:8080/o/plain.git "$2:refs/heads/main"' $HTTP/git/plain.git "${ID[c3]}"
-	check "first fetch: repository without a record" "$(manifest o/plain | json '(d["format"], d["record"])')" "(1, None)"
+	check "first fetch: repository without a record" "$(manifest o/plain | json '(d["format"], d["record"])')" "(1002, None)"
 	clean_cache
 }
 
@@ -334,7 +340,9 @@ maintenance() {
 	for i in 1 2; do
 		audit $r
 		check "maintenance: repair $i" "$(op $r repair | pick '"objects" in v')" False
-		n=$(compact $r); [[ $n = "('published', "[1-9]* ]] || { [ $i = 2 ] || fail "maintenance: first compaction: $n"; }
+		n=$(manifest $r | json 'd["packs"]')
+		check "maintenance: compaction $i" "$(compact $r)" "('served', None)"
+		[ $i = 2 ] || [ "$(manifest $r | json 'd["packs"]')" != "$n" ] || fail "maintenance: the first compaction kept all packs"
 		op $r checkpoint | pick '"at_seq" in v' >/dev/null
 	done
 	audit $r
@@ -357,11 +365,11 @@ new_server() { # continues with the repository and the cold server of maintenanc
 	check "new server: fetched" "$(record $r | json 'd["ranges"][0][:3]')" "['refs/heads/main', '${ID[c3]}', '${ID[c3]}']"
 	before=$(digest $r)
 	cold walgit-base cache-base
-	check "new server: base image, repository without a record" "$(SERVER=walgit-base status GET "/o/plain/api/tree/${ID[c3]}")" 200
-	for out in "/$r/api/tree/${ID[c5]}" "/$r.git/info/refs?service=git-upload-pack"; do
+	# Each new repository has a storage ID, so the older server refuses it with and without a record.
+	for out in "/o/plain/api/tree/${ID[c3]}" "/$r/api/tree/${ID[c5]}" "/$r.git/info/refs?service=git-upload-pack"; do
 		out=$(SERVER=walgit-base get "$out")
 		check "new server: base image, status" "${out##*$'\n'}" 500
-		[[ $out = *"unsupported manifest format 1001"* ]] || fail "new server: base image: $out"
+		[[ $out = *"unsupported manifest format 1002"* ]] || fail "new server: base image: $out"
 	done
 	check "new server: base image, manifest" "$(digest $r)" "$before"
 	compose rm -sf walgit-base >/dev/null 2>&1
@@ -400,6 +408,70 @@ filtered_push() {
 	check "push: manifest after step 8" "$(digest $r)" "$before"
 	client 'git -C /tmp/work push -q http://walgit:8080/o/plain.git "$1:refs/heads/ws"' "$q2"
 	contains "push: repository without a record" "$(blobs o/plain)" "$(ids =i1 =i2)"
+}
+
+# set_rule <repository>: at most 8 bytes, and only text.
+set_rule() {
+	check "$1: rule" "$(printf '[contents]\nmax_file_bytes = 8\ntext_only = true\n' |
+		AS=RULE_ADMIN_TOKEN call PUT "/$1/api/settings" --data-binary @- | tail -n 1)" 200
+}
+refusals() { record "$1" | json '(d["version"], sorted(d["refused"].items()))'; }
+# expect_refusals <ID>:<reason>:<size>...: the same form as refusals.
+expect_refusals() { python3 -c '
+import sys
+rows = (a.split(":") for a in sys.argv[1:])
+print((2, sorted((i, [r, int(s)]) for i, r, s in rows)))' "$@"; }
+# shown <repository> <commit> <path>: the fields of the blob API without the contents.
+shown() { get "/$1/api/blob/$2/$3" | sed '$d' | json '(d["size"], d.get("too_large"), d.get("binary"), "contents" in d)'; }
+
+contents_rule() {
+	local r=o/ruled url=$TLS/git/ruled.git data tree long push new out n
+	data=$(printf 'u\0\n' | git hash-object --stdin); tree=$(printf 'w\0\n' | git hash-object --stdin)
+	long=$(git hash-object --stdin <<<0123456789)
+	create $r; set_rule $r
+	# A fetch: refused contents in the range and in the tree of the tip.
+	check "rule: fetch u1" "$(body $url refs/heads/main "${ID[u1]}" "" "${ID[u1]}" | fetch $r | pick "$result")" updated
+	check "rule: record of u1" "$(refusals $r)" "$(expect_refusals "$data:binary:3" "$long:too_large:11")"
+	in_service remote sh -c ': >/srv/log/packets'
+	check "rule: fetch u2" "$(next $r $url u2 u1 u1 | pick "$result")" updated
+	check "rule: the remote got the new ID" "$(in_service remote grep -c "want $tree" /srv/log/packets)" 1
+	for n in $data $long; do
+		check "rule: no second request for $n" "$(in_service remote grep -c "want $n" /srv/log/packets || true)" 0
+	done
+	check "rule: record of u2" "$(refusals $r)" \
+		"$(expect_refusals "$data:binary:3" "$tree:binary:3" "$long:too_large:11")"
+	check "rule: file contents" "$(blobs $r)" "$(ids =r1a =x1)"
+	lacks "rule: bucket after the fetch" "$(in_bucket $r | xargs)" "$data $tree $long"
+	audit $r
+
+	# Reads: a refused, an excluded and a stored content.
+	check "rule: read a large content" "$(shown $r "${ID[u2]}" long.txt)" "(11, True, None, False)"
+	check "rule: read a binary content" "$(shown $r "${ID[u2]}" tree.bin)" "(3, None, True, False)"
+	out=$(get "/$r/api/blob/${ID[u2]}/tree.bin" -o /dev/null -D - | tr -d '\r' | sed -n 's/^cache-control: //Ip')
+	check "rule: no cache for a refused content" "$out" no-store
+	check "rule: read an excluded content" "$(status GET "/$r/api/blob/${ID[c1]}/a.txt")" 404
+	check "rule: read a stored content" "$(raw $r "${ID[u2]}" a.txt)" $'r1a\n\n200'
+
+	# A push to a repository without a record. The first refused content makes the record.
+	r=o/ruled-push
+	create $r; set_rule $r
+	client 'rm -rf /tmp/ruled; git clone -q "$1" /tmp/ruled
+		git -C /tmp/ruled push -q "http://walgit:8080/$2.git" HEAD:refs/heads/ws' $HTTP/git/plain.git $r
+	check "rule: a push of permitted contents" "$(manifest $r | json 'd["record"]')" None
+	push=$(client 'cd /tmp/ruled; printf "p\0\n" >code.ts; echo 9876543210 >notes.md; echo text >image.png
+		git add .; git commit -qm p; git push -q "http://walgit:8080/$1.git" HEAD:refs/heads/ws; git rev-parse HEAD' $r)
+	data=$(printf 'p\0\n' | git hash-object --stdin); long=$(git hash-object --stdin <<<9876543210)
+	new=$(git hash-object --stdin <<<text)
+	check "rule: ref after the push" "$(refs $r | sed -n 's|\trefs/heads/ws$||p')" "$push"
+	check "rule: record of the push" "$(refusals $r)" "$(expect_refusals "$data:binary:3" "$long:too_large:11")"
+	contains "rule: stored content of the push" "$(blobs $r)" "$new"
+	lacks "rule: bucket after the push" "$(in_bucket $r | xargs)" "$data $long"
+	check "rule: read a refused content of the push" "$(shown $r "$push" notes.md)" "(11, True, None, False)"
+	audit $r; compact $r >/dev/null; audit $r
+	cold walgit cache
+	lacks "rule: new server" "$(blobs $r)" "$data $long"
+	check "rule: read on the new server" "$(shown $r "$push" code.ts)" "(3, None, True, False)"
+	clean_cache
 }
 
 # list <url> [seconds]: "<status> <code>: <text>" of the list of refs, or "200 " and the JSON text.
@@ -569,7 +641,7 @@ git_behavior() { compose exec -T client bash -s <"$HERE/git-behavior.sh"; }
 
 run_tests() {
 	fixture; git_behavior
-	first_fetch; maintenance; new_server; filtered_push; remote_refs; credential_fetch; rewritten_ref
+	first_fetch; maintenance; new_server; filtered_push; remote_refs; credential_fetch; rewritten_ref; contents_rule
 	echo "ok   all tests"
 }
 
