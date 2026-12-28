@@ -11,7 +11,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use tokio::io::AsyncReadExt;
-use walgit_git::stop::task_failed;
+use walgit_git::stop::{pause, stoppable, task_failed, watched};
 
 use crate::AppState;
 use crate::error::ApiError;
@@ -1006,7 +1006,7 @@ pub async fn receive_pack(
     if !caps.side_band_64k {
         // No sideband: the response is the report alone, after the work.
         let guard = handle.sync().await.map_err(wal_err)?;
-        let report = receive_pack_process(
+        let report = receive_pack_watched(
             st,
             &handle,
             guard,
@@ -1062,7 +1062,7 @@ pub async fn receive_pack(
             ..Default::default()
         };
         let (pack_reader, upload) = UploadEnd::new(pack_reader);
-        let work = receive_pack_process(
+        let work = receive_pack_watched(
             &st_arc,
             &handle,
             guard,
@@ -1087,6 +1087,46 @@ pub async fn receive_pack(
         no_cache_headers(),
         body,
     ))
+}
+
+/// [`receive_pack_process`] with an end for checks that hang. The watch never ends a
+/// publish: there, the work is in a pause.
+async fn receive_pack_watched(
+    st: &AppState,
+    handle: &Arc<walgit_wal::RepoHandle>,
+    guard: walgit_wal::ReadGuard<'_>,
+    txn: walgit_proto::v1::RefTransaction,
+    caps: walgit_git::receive::ReceiveCaps,
+    pack_reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    principal: &crate::auth::Principal,
+    request_id: Option<String>,
+) -> Result<Vec<u8>, ApiError> {
+    let limit = st.cfg.content_fetch.timeout;
+    let refs = walgit_proto::v1::RefTransaction {
+        updates: txn.updates.clone(),
+        ..Default::default()
+    };
+    let for_report = caps.clone();
+    let work = Box::pin(receive_pack_process(
+        st,
+        handle,
+        guard,
+        txn,
+        caps,
+        pack_reader,
+        principal,
+        request_id,
+    ));
+    if let Some(result) = watched(limit, work).await {
+        return result;
+    }
+    tracing::warn!(repo = %handle.id(), ?limit, "receive-pack: the checks hang");
+    metrics::counter!("walgit_push_refused_total", "reason" => "hung").increment(1);
+    let text = format!(
+        "walgit: the checks of the push made no progress for {limit:?}; \
+         nothing was published, push again"
+    );
+    Ok(refusal_report(&for_report, &refs, &text).await)
 }
 
 /// Everything after the sync: unpack, connectivity, policy, publish → the
@@ -1167,15 +1207,18 @@ async fn receive_pack_process(
                     .await
                     .map_err(|e| format!("connectivity: {e}"))
             } else {
-                let repo = local.clone();
-                let tips = tips.clone();
-                tokio::task::spawn_blocking(move || {
-                    tips.iter()
-                        .find(|t| !repo.has_object(t))
-                        .map_or(Ok(()), |t| Err(format!("missing object {t}")))
+                let (repo, tips) = (local.clone(), tips.clone());
+                stoppable(None, move |stop| {
+                    for tip in &tips {
+                        stop.check()?;
+                        if !repo.has_object(tip) {
+                            return Ok(Err(format!("missing object {tip}")));
+                        }
+                    }
+                    Ok::<_, walgit_git::GitError>(Ok(()))
                 })
                 .await
-                .map_err(|e| ApiError::Internal(format!("tip check: {}", task_failed(e))))?
+                .map_err(|e| ApiError::Internal(format!("tip check: {e}")))?
             };
             if let Err(msg) = verdict {
                 // Every refusal names the reason on each ref: `unpack ng`
@@ -1221,12 +1264,15 @@ async fn receive_pack_process(
         let report = build_report(&caps, unpack_result, &ev.per_ref).await;
         return Ok(report);
     }
-    let mut txn = ev.publish;
+    let txn = ev.publish;
     let mut per_ref_policy = ev.per_ref;
 
     // Writer-side peel: replicas advertise annotated tags without objects. It reads
     // the packs, so it comes before the release of the guard.
-    local.fill_peeled(&mut txn);
+    let txn = local
+        .fill_peeled_async(txn)
+        .await
+        .map_err(|e| ApiError::Internal(format!("peel tags: {e}")))?;
 
     // Release the sync read guard before publishing. `publish_push_synced`
     // reuses this request's freshness check while still syncing after CAS
@@ -1238,6 +1284,8 @@ async fn receive_pack_process(
         Ok(Some(p)) => Some(p),
         _ => None,
     };
+    // From here, only the CAS decides about the result, so nothing may stop this push.
+    let _publish = pause();
     let publish = handle
         .publish_push_synced(pack_ref, txn, meta)
         .instrument(tracing::info_span!("receive.publish"))

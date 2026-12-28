@@ -256,3 +256,6 @@ max_bytes = "2GiB"                # upper limit for the received files of one co
 timeout = "30m"                   # upper limit for the time of one content fetch; a request can only decrease it.
                                   # Also the limit for the walks through the trees of one push, and of one audit, in a
                                   # repository with an absent-blob record: such a push is refused, such an audit has a problem
+                                  # And the time without progress (no step of a walk, no CPU time of git) after which
+                                  # the server stops the checks of any push and refuses it. A long check continues.
+                                  # Keep it below server.request_timeout

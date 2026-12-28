@@ -1828,6 +1828,8 @@ pub struct ContentFetchConfig {
     /// Upper limit for the time of one content fetch. A request can only decrease it.
     /// Also the limit for the walks through the trees of one push and of one audit in a
     /// repository with an absent-blob record.
+    /// And the time without progress after which the server stops the checks of any push.
+    /// Keep it below `server.request_timeout`, so that a push without side-band gets a report.
     #[serde(with = "humantime_serde")]
     pub timeout: Duration,
 }

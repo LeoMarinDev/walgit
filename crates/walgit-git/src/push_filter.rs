@@ -14,12 +14,12 @@ use gix_object::bstr::BString;
 use gix_object::{CommitRef, Find as _, Kind, TreeRefIter};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use crate::content_fetch::{IndexPackOptions, index_pack_with_absent};
+use crate::content_fetch::{IndexPackOptions, blocking, index_pack_with_absent};
 use crate::content_rule::PathList;
 use crate::live_packs::{LivePack, empty_dir, link_live_packs};
 use crate::remote_access::{PrivateDir, base_command, base_command_in};
 use crate::special_files::{self, SpecialFiles};
-use crate::stop::{StopSignal, stoppable, task_failed};
+use crate::stop::{StopSignal, child_output, pause, stoppable};
 use crate::{
     AbsentSet, GitError, IngestOptions, IngestedPack, Inner, LocalRepo, RefSnapshotData,
     RefsCached, check_configuration, ge, idx_object_count, peel_tip, refs_key,
@@ -31,8 +31,8 @@ pub const PUSH_PREFIX: &str = "push-";
 /// As the default of `core.maxTreeDepth` of `git`.
 const MAX_TREE_DEPTH: usize = 2048;
 
-const DELETE_ATTEMPTS: usize = 10;
-const DELETE_PAUSE: Duration = Duration::from_millis(100);
+pub(crate) const DELETE_ATTEMPTS: usize = 10;
+pub(crate) const DELETE_PAUSE: Duration = Duration::from_millis(100);
 
 /// Private directory of one push. Drop deletes it. Each blocking closure owns a clone of
 /// the `Arc`, so the directory stays until the last of them ends.
@@ -122,9 +122,8 @@ impl PushScratch {
             .arg(format!("--object-format={format}"))
             .arg(&git_dir)
             .current_dir(&self.root)
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        checked(command.output().await?, "init")?;
+            .stdin(Stdio::null());
+        checked(child_output(&mut command).await?, "init")?;
         let scratch = Arc::clone(self);
         blocking(move || {
             let info = git_dir.join("objects/info");
@@ -163,6 +162,8 @@ impl PushScratch {
         opts: IngestOptions,
     ) -> Result<ReceivedPack, GitError> {
         let raw = self.root.join("raw.pack");
+        // The upload is no check of this push.
+        let upload = pause();
         let mut file = tokio::fs::File::create(&raw).await?;
         let limit = opts.max_bytes.unwrap_or(u64::MAX);
         let mut pack = pack.take(limit.saturating_add(1));
@@ -174,6 +175,7 @@ impl PushScratch {
         }
         file.flush().await?;
         drop(file);
+        drop(upload);
 
         let mut indexed = None;
         if received_bytes > 0 {
@@ -246,7 +248,7 @@ impl PushScratch {
                 path,
                 format: self.serving.inner.format,
                 tsr: parking_lot::Mutex::new(tsr),
-                ingest_lock: tokio::sync::Mutex::new(()),
+                ingest_lock: Arc::default(),
                 refs_cache: parking_lot::Mutex::new(Some(cached)),
                 refs_gen: std::sync::atomic::AtomicU64::new(0),
                 refs_parses: std::sync::atomic::AtomicU64::new(0),
@@ -568,9 +570,8 @@ impl PushScratch {
             .arg("--delta-base-offset")
             .arg(self.result_dir().join("objects/pack/pack"))
             .current_dir(&self.root)
-            .stdin(stdin)
-            .kill_on_drop(true);
-        let out = checked(command.output().await?, "pack-objects")?;
+            .stdin(stdin);
+        let out = checked(child_output(&mut command).await?, "pack-objects")?;
         let checksum = ObjectId::from_hex(out.trim_ascii()).map_err(ge)?;
         let scratch = Arc::clone(self);
         blocking(move || {
@@ -679,14 +680,6 @@ fn checked(out: std::process::Output, name: &str) -> Result<Vec<u8>, GitError> {
         status: out.status.code(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, GitError> + Send + 'static,
-) -> Result<T, GitError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(task_failed)?
 }
 
 #[cfg(test)]

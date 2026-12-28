@@ -1,8 +1,10 @@
 //! The end of blocking work at a time limit, or when nobody waits for it any more.
 
+use std::convert::Infallible;
+use std::process::{Output, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::GitError;
 
@@ -12,6 +14,7 @@ use crate::GitError;
 pub struct StopSignal {
     deadline: Option<Instant>,
     dropped: Arc<AtomicBool>,
+    progress: Option<Arc<Progress>>,
 }
 
 impl StopSignal {
@@ -26,8 +29,129 @@ impl StopSignal {
         if late || self.dropped.load(Ordering::Relaxed) {
             return Err(GitError::TimeLimit);
         }
+        if let Some(progress) = &self.progress {
+            progress.step();
+        }
         Ok(())
     }
+}
+
+const CPU_INTERVAL: Duration = Duration::from_secs(1);
+
+tokio::task_local! {
+    static PROGRESS: Arc<Progress>;
+}
+
+/// The progress of the work in [`watched`].
+#[derive(Debug, Default)]
+struct Progress {
+    steps: AtomicU64,
+    pauses: AtomicUsize,
+}
+
+impl Progress {
+    fn current() -> Option<Arc<Self>> {
+        PROGRESS.try_with(Arc::clone).ok()
+    }
+
+    fn step(&self) {
+        self.steps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Ends after `limit` without a step and without a pause.
+    async fn stopped(&self, limit: Duration) {
+        let every = (limit / 10).clamp(Duration::from_millis(1), Duration::from_secs(1));
+        let mut seen = self.steps.load(Ordering::Relaxed);
+        let mut since = Instant::now();
+        while since.elapsed() < limit {
+            tokio::time::sleep(every).await;
+            let steps = self.steps.load(Ordering::Relaxed);
+            if steps != seen || self.pauses.load(Ordering::Relaxed) > 0 {
+                seen = steps;
+                since = Instant::now();
+            }
+        }
+    }
+}
+
+/// Runs `work`, and drops it after `limit` without progress. Then the result is None. One
+/// task polls both, so the drop cannot come between the start of a pause and its next step.
+pub async fn watched<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
+    let progress = Arc::new(Progress::default());
+    let work = PROGRESS.scope(Arc::clone(&progress), work);
+    tokio::select! {
+        biased;
+        result = work => Some(result),
+        () = progress.stopped(limit) => None,
+    }
+}
+
+/// The clock of [`watched`] stops until the drop of this value.
+#[must_use]
+pub struct Pause(Option<Arc<Progress>>);
+
+/// For a wait that is not a check of this work. Without [`watched`], it has no effect.
+pub fn pause() -> Pause {
+    let progress = Progress::current();
+    if let Some(progress) = &progress {
+        progress.pauses.fetch_add(1, Ordering::Relaxed);
+    }
+    Pause(progress)
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        if let Some(progress) = &self.0 {
+            // Also a pause between two looks of the clock starts it again.
+            progress.step();
+            progress.pauses.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Runs `command` to its end. The drop of the future ends the process.
+pub(crate) async fn child_output(command: &mut tokio::process::Command) -> std::io::Result<Output> {
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = command.kill_on_drop(true).spawn()?;
+    let pid = child.id();
+    with_cpu_steps(pid, Box::pin(child.wait_with_output())).await
+}
+
+/// Runs `work`, which waits for the process `pid`. Its CPU time is progress.
+pub(crate) async fn with_cpu_steps<T>(pid: Option<u32>, work: impl Future<Output = T>) -> T {
+    let Some(progress) = Progress::current() else {
+        return work.await;
+    };
+    progress.step();
+    tokio::select! {
+        biased;
+        result = work => result,
+        never = count_cpu(pid, &progress) => match never {},
+    }
+}
+
+async fn count_cpu(pid: Option<u32>, progress: &Progress) -> Infallible {
+    // Without `/proc`, nobody can see a hang, so the work must continue.
+    let readable = cpu_time(std::process::id()).is_some();
+    let mut seen = None;
+    loop {
+        tokio::time::sleep(CPU_INTERVAL).await;
+        let time = pid.and_then(cpu_time);
+        if !readable || (time.is_some() && time != seen) {
+            seen = time;
+            progress.step();
+        }
+    }
+}
+
+/// The user time and the system time of all threads, in clock ticks.
+fn cpu_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name of the program can have spaces and brackets.
+    let mut words = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
+    let user: u64 = words.next()?.parse().ok()?;
+    let system: u64 = words.next()?.parse().ok()?;
+    Some(user + system)
 }
 
 /// Lives in the future that waits for the work.
@@ -59,6 +183,7 @@ where
     let signal = StopSignal {
         deadline,
         dropped: Arc::default(),
+        progress: Progress::current(),
     };
     let _waiting = Waiting(Arc::clone(&signal.dropped));
     tokio::task::spawn_blocking(move || work(&signal))
@@ -80,5 +205,95 @@ mod tests {
         task.abort();
         let error = task_failed(task.await.unwrap_err());
         assert_eq!(error.to_string(), "task was cancelled");
+    }
+
+    const BOUND: Duration = Duration::from_secs(20);
+
+    async fn bounded<T>(work: impl Future<Output = T>) -> T {
+        let result = tokio::time::timeout(BOUND, work).await;
+        result.expect("the work has no end")
+    }
+
+    #[tokio::test]
+    async fn work_without_progress_ends() {
+        let limit = Duration::from_millis(300);
+        let start = Instant::now();
+        let result = bounded(watched(limit, std::future::pending::<()>())).await;
+        assert_eq!(result, None);
+        assert!(start.elapsed() >= limit);
+        assert_eq!(bounded(watched(limit, async { 1 })).await, Some(1));
+    }
+
+    /// Each part takes three times the limit.
+    #[tokio::test]
+    async fn progress_and_pauses_keep_the_work() {
+        const LIMIT: Duration = Duration::from_secs(1);
+        const PART: Duration = Duration::from_millis(100);
+        let walk = stoppable(None, |stop| {
+            for _ in 0..30 {
+                stop.check()?;
+                std::thread::sleep(PART);
+            }
+            Ok::<_, GitError>(())
+        });
+        assert!(bounded(watched(LIMIT, walk)).await.is_some(), "walk");
+
+        // The clock does not see these pauses, only their ends.
+        let short = async {
+            for _ in 0..30 {
+                drop(pause());
+                tokio::time::sleep(PART).await;
+            }
+        };
+        assert!(
+            bounded(watched(LIMIT, short)).await.is_some(),
+            "short pauses"
+        );
+
+        let task = crate::content_fetch::blocking(|| {
+            std::thread::sleep(3 * LIMIT);
+            Ok(())
+        });
+        assert!(
+            bounded(watched(LIMIT, task)).await.is_some(),
+            "blocking task"
+        );
+    }
+
+    /// The first child uses 5 s of CPU time, and then the kernel ends it.
+    #[tokio::test]
+    async fn a_child_needs_cpu_time() {
+        const LIMIT: Duration = Duration::from_secs(3);
+        let shell = |script: String| {
+            let mut command = tokio::process::Command::new("sh");
+            command.arg("-c").arg(script);
+            command
+        };
+        let mut busy = shell("ulimit -t 5; while :; do :; done".into());
+        let result = bounded(watched(LIMIT, child_output(&mut busy))).await;
+        assert!(result.is_some(), "a child with progress");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let mut idle = shell(format!("echo $$ > '{}'; exec sleep 60", file.display()));
+        let result = bounded(watched(LIMIT, child_output(&mut idle))).await;
+        assert!(result.is_none(), "a child without progress");
+        let pid: u32 = std::fs::read_to_string(&file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // A process without CPU counters is gone, or nobody waited for it yet.
+        let ended = || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+            stat.map_or(true, |stat| stat.contains(") Z "))
+        };
+        for _ in 0..500 {
+            if ended() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the child stays");
     }
 }

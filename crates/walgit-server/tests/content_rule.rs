@@ -7646,3 +7646,137 @@ async fn an_upload_that_hangs_gets_no_heartbeat() {
     assert!(!has_heartbeat(&bytes));
     assert!(!band_1(&bytes).contains("unpack"), "no report");
 }
+
+const NO_SIDE_BAND: &str = "\0report-status agent=raw/1";
+
+fn short_limit(c: &mut Config) {
+    c.content_fetch.timeout = Duration::from_secs(3);
+}
+
+/// A repository without a record and one with a record, and a push of `WS` for each.
+async fn two_pushes(server: &Server, src: &Source) -> [(Arc<RepoHandle>, String, Vec<u8>); 2] {
+    step("put repo", server.put_repo("o", "plain"))
+        .await
+        .unwrap();
+    let plain = open(server, "plain").await;
+    let guarded = repo_without_images(server, src, "guarded").await;
+    let tip = commit_files(src, &src.c3, &[("b.txt", Some("new\n"))]);
+    let all = pack_for(src, &["--revs"], &format!("{}\n", src.c3));
+    let new = pack_without(src, &tip, &src.c3, &[]);
+    [(plain, src.c3.clone(), all), (guarded, tip, new)]
+}
+
+/// The read of the policy never ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_whose_check_hangs_gets_a_refusal() {
+    let src = source();
+    let server = front_with(|_| {}).await;
+    let pushes = two_pushes(&server, &src).await;
+    let (_state, link, base, _cache) = counted_with(&server, short_limit).await;
+    let refused = refusals(&server, "hung").await;
+    for (name, (handle, tip, pack)) in ["plain", "guarded"].into_iter().zip(pushes) {
+        for caps in [NO_SIDE_BAND, SIDE_BAND] {
+            let before = manifest_bytes(&handle).await;
+            let body = push_body_with(caps, &[(WS, "", &tip)], &pack);
+            let gate = link.gate_next("get", "policy.json");
+            let answer = step("push", push_request(&base, name, body).send()).await;
+            let answer = answer.unwrap();
+            assert_eq!(answer.status(), 200);
+            let bytes = step("report", answer.bytes()).await.unwrap();
+            step("checks", gate.entered()).await;
+            let report = if caps == SIDE_BAND {
+                band_1(&bytes)
+            } else {
+                String::from_utf8(bytes.to_vec()).unwrap()
+            };
+            let line = report.lines().find(|l| l.contains(&format!("ng {WS} ")));
+            assert!(
+                line.is_some_and(|l| l.contains("no progress")),
+                "{name}: {report}"
+            );
+            assert_eq!(manifest_bytes(&handle).await, before);
+        }
+    }
+    assert!(refusals(&server, "hung").await >= refused + 4);
+}
+
+#[test]
+fn a_push_whose_git_hangs_leaves_nothing() {
+    let src = source();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (server, handle) = runtime.block_on(empty_front(short_limit));
+    let walks = Walks(server.state.cfg.cache.dir.clone());
+    let info = handle.local().path().join("objects/info");
+    std::fs::create_dir_all(&info).unwrap();
+    let fifo = info.join("alternates");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let pack = pack_for(&src, &["--revs"], &format!("{}\n", src.c3));
+    let body = push_body(&[(MAIN, "", &src.c3)], &pack);
+
+    let ended = runtime.block_on(async {
+        let first = send_push(&server.base_url, "r", body.clone());
+        let started = step("index-pack", walks.started("index-pack"));
+        let (report, ()) = tokio::join!(first, started);
+        assert!(report.contains("no progress"), "{report}");
+        wait_until("end of git", || walks.running().is_empty()).await;
+        let no_file = || push_files(&server, &handle).is_empty();
+        wait_until("delete of the files", no_file).await;
+
+        // The lock is free, and the push works again.
+        std::fs::remove_file(&fifo).unwrap();
+        let report = send_push(&server.base_url, "r", body).await;
+        assert!(report.contains(&format!("ok {MAIN}")), "{report}");
+        Instant::now()
+    });
+    walks.check_end(runtime, ended);
+}
+
+/// The write of the manifest takes longer than the limit, and it can still commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publish_longer_than_the_limit_is_a_success() {
+    let src = source();
+    let server = front_with(|_| {}).await;
+    let pushes = two_pushes(&server, &src).await;
+    let (_state, link, base, _cache) = counted_with(&server, short_limit).await;
+    for (name, (handle, tip, pack)) in ["plain", "guarded"].into_iter().zip(pushes) {
+        let gate = link.gate_next("put", keys::MANIFEST);
+        let slow = async {
+            step("publish", gate.entered()).await;
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            gate.release();
+        };
+        let body = push_body(&[(WS, "", &tip)], &pack);
+        let (report, ()) = tokio::join!(send_push(&base, name, body), slow);
+        assert!(report.contains("unpack ok"), "{name}: {report}");
+        assert!(report.contains(&format!("ok {WS}")), "{name}: {report}");
+        drop(step("sync", handle.sync()).await.unwrap());
+        assert_eq!(ref_at(&handle, WS), Some(tip), "{name}");
+    }
+}
+
+/// The client waits in the middle of its pack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_longer_than_the_limit_is_no_hang() {
+    let src = source();
+    let server = front_with(|_| {}).await;
+    let pushes = two_pushes(&server, &src).await;
+    let (_state, _link, base, _cache) = counted_with(&server, short_limit).await;
+    for (name, (_handle, tip, pack)) in ["plain", "guarded"].into_iter().zip(pushes) {
+        let mut start = push_body(&[(WS, "", &tip)], &pack);
+        let rest = start.split_off(start.len() - pack.len() / 2);
+        let start = futures::stream::iter([Ok::<_, std::io::Error>(start)]);
+        let rest = futures::stream::once(async move {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            Ok(rest)
+        });
+        let body = reqwest::Body::wrap_stream(start.chain(rest));
+        let report = push_report(push_request(&base, name, Vec::new()).body(body)).await;
+        assert!(report.contains(&format!("ok {WS}")), "{name}: {report}");
+    }
+}

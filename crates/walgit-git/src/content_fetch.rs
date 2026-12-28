@@ -19,7 +19,7 @@ use crate::remote_access::{
     Limit, PrivateDir, RemoteAccess, RemoteCommand, RemoteError, base_command, base_command_in,
 };
 use crate::special_files::{self, SpecialFiles};
-use crate::stop::task_failed;
+use crate::stop::{child_output, pause, task_failed, with_cpu_steps};
 use crate::{AbsentSet, GitError, IngestedPack, LocalRepo, ObjectId, RepoId, check_configuration};
 
 /// Name prefix of the directories of [`Scratch`], for
@@ -171,6 +171,8 @@ impl Scratch {
 pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, GitError> + Send + 'static,
 ) -> Result<T, GitError> {
+    // Nothing can end this task, and a refresh of a large repository can take many minutes.
+    let _pause = pause();
     tokio::task::spawn_blocking(work)
         .await
         .map_err(task_failed)?
@@ -182,7 +184,7 @@ pub(crate) async fn output(command: Command, name: &str) -> Result<Vec<u8>, GitE
 }
 
 async fn run(mut command: Command, name: &str, stdin: Stdio) -> Result<Vec<u8>, GitError> {
-    let out = command.stdin(stdin).output().await?;
+    let out = child_output(command.stdin(stdin)).await?;
     checked(out, name)
 }
 
@@ -197,6 +199,7 @@ pub(crate) async fn filter(
         .stdin(Stdio::piped())
         .stdout(stdout)
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
     let stdin = child.stdin.take();
     let write = async move {
@@ -209,7 +212,9 @@ pub(crate) async fn filter(
             other => other,
         }
     };
-    let (out, ()) = tokio::try_join!(child.wait_with_output(), write)?;
+    let pid = child.id();
+    let both = async { tokio::try_join!(child.wait_with_output(), write) };
+    let (out, ()) = with_cpu_steps(pid, Box::pin(both)).await?;
     checked(out, name)
 }
 

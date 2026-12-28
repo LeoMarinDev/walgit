@@ -751,6 +751,20 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Rejected.** A wrapper above TLS: TLS accepts bytes while the socket is full. A close in the layer of D65: it
     does not have the connection. A new key: a blocked write is also time without progress.
 
+- **D68 (2026-12-28): The server stops a push whose checks hang.** After the upload, a check that hung kept its `git`,
+  its lock and its files until a restart. `stop::watched` now drops the work of a push after
+  `content_fetch.timeout` without progress. Progress is a step of a walk or CPU time of a `git` child
+  (`/proc/<pid>/stat`). So a check of many hours continues. The client gets a refusal for each ref, and
+  `walgit_push_refused_total{reason="hung"}` counts it.
+  - **Publish.** The clock is in a pause from before the publish. A queued push can commit, so only the CAS
+    decides about its result. The upload, the wait for another ingest, a sync and a blocking task that nothing
+    can end are pauses also.
+  - **Files.** `IngestFiles` owns the temporary files and the ingest lock until the last blocking step ends.
+  - **Limit.** A process in a system call on a disk that does not answer ends only after this call. A loop that
+    uses CPU has progress. Without `/proc`, no `git` child counts as hung.
+  - **Rejected.** A total limit: nobody can calculate it for each size of a push. The output of `index-pack -v`:
+    it does not cover each phase. `server.request_timeout` as the limit: the report and the 504 would race.
+
 ## 5. Working rules
 
 - **No backwards compatibility (pre-1.0, banner at top):** change the shape and delete the old one in the same

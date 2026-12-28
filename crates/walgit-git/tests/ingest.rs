@@ -559,3 +559,42 @@ async fn ingest_failures_name_the_cause_and_leave_nothing_behind() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+#[tokio::test]
+async fn a_dropped_upload_leaves_no_file() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    let root = tempfile::TempDir::new().unwrap();
+    let id = RepoId::new("acme", "dropped").unwrap();
+    let repo = LocalRepo::init(root.path(), &id, ObjectFormat::Sha1).unwrap();
+    let opts = || IngestOptions {
+        fsck: true,
+        max_bytes: None,
+        thin: false,
+    };
+    let has_file = || {
+        let entries = std::fs::read_dir(repo.path().join("objects/pack")).unwrap();
+        let mut names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.any(|name| name.starts_with("tmp-ingest-"))
+    };
+
+    let (mut input, reader) = tokio::io::duplex(1024);
+    input.write_all(b"PACK").await.unwrap();
+    let mut ingest = Box::pin(repo.ingest_pack(reader, opts()));
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut ingest).await;
+    assert!(early.is_err() && has_file(), "the upload is open");
+    drop(ingest);
+    for _ in 0..1000 {
+        if !has_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!has_file(), "a file stays");
+
+    let pack = cm::SourceRepo::new().pack(&["HEAD"], &[], false);
+    let next = repo.ingest_pack(cm::cursor(pack), opts());
+    let next = tokio::time::timeout(Duration::from_secs(10), next).await;
+    assert!(next.expect("the lock is free").unwrap().is_some());
+}

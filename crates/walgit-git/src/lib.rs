@@ -34,7 +34,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::stop::{StopSignal, stoppable, task_failed};
+use crate::content_fetch::blocking;
+use crate::push_filter::{DELETE_ATTEMPTS, DELETE_PAUSE};
+use crate::stop::{StopSignal, child_output, pause, stoppable, task_failed};
 pub use gix_hash::{self, ObjectId};
 use gix_object::{FindExt, FindHeader, Kind as ObjKind};
 use gix_traverse::tree::Visit as TreeVisit;
@@ -581,7 +583,7 @@ struct Inner {
     path: PathBuf,
     format: ObjectFormat,
     tsr: parking_lot::Mutex<gix::ThreadSafeRepository>,
-    ingest_lock: tokio::sync::Mutex<()>,
+    ingest_lock: Arc<tokio::sync::Mutex<()>>,
     /// Parsed refs, shared by every reader until a ref write or a change of
     /// `packed-refs`/`HEAD` on disk (see [`LocalRepo::refs_arc`]).
     refs_cache: parking_lot::Mutex<Option<RefsCached>>,
@@ -687,7 +689,7 @@ impl LocalRepo {
                 path,
                 format,
                 tsr: parking_lot::Mutex::new(tsr),
-                ingest_lock: tokio::sync::Mutex::new(()),
+                ingest_lock: Arc::default(),
                 refs_cache: parking_lot::Mutex::new(None),
                 refs_gen: std::sync::atomic::AtomicU64::new(0),
                 refs_parses: std::sync::atomic::AtomicU64::new(0),
@@ -713,7 +715,7 @@ impl LocalRepo {
                 path,
                 format,
                 tsr: parking_lot::Mutex::new(tsr),
-                ingest_lock: tokio::sync::Mutex::new(()),
+                ingest_lock: Arc::default(),
                 refs_cache: parking_lot::Mutex::new(None),
                 refs_gen: std::sync::atomic::AtomicU64::new(0),
                 refs_parses: std::sync::atomic::AtomicU64::new(0),
@@ -777,9 +779,7 @@ impl LocalRepo {
     /// minutes while a history pack was installed).
     pub async fn refresh_async(&self) -> Result<(), GitError> {
         let this = self.clone();
-        tokio::task::spawn_blocking(move || this.refresh())
-            .await
-            .map_err(task_failed)?
+        blocking(move || this.refresh()).await
     }
 
     fn objects_pack_dir(&self) -> PathBuf {
@@ -807,7 +807,6 @@ impl LocalRepo {
             bytes = 0u64,
             engine = "git",
             thin = opts.thin,
-            feed_ms = 0u64,
             git_ms = 0u64,
         );
         // Instrument each awaited operation rather than carrying a thread-local
@@ -815,25 +814,11 @@ impl LocalRepo {
         // Pack installation and repository refresh are not safe concurrently
         // with gix's pack/index readers. Serialize ingestion per repository;
         // callers may still run ingests for different repositories in parallel.
-        let _ingest_guard = self.inner.ingest_lock.lock().instrument(span.clone()).await;
-
-        let pack_dir = self.objects_pack_dir();
-        std::fs::create_dir_all(&pack_dir).map_err(GitError::Io)?;
-
-        // Reserve the temporary path atomically. A timestamp suffix alone can
-        // collide when many ingest calls start in the same scheduler tick.
-        let (tmp_path, tmp_file) = loop {
-            let candidate = pack_dir.join(format!("tmp-ingest-{}.pack", unique_suffix()));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => break (candidate, file),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(GitError::Io(e)),
-            }
-        };
+        // The wait for another ingest and the upload are no checks of this push.
+        let upload = pause();
+        let lock = Arc::clone(&self.inner.ingest_lock).lock_owned();
+        let lock = lock.instrument(span.clone()).await;
+        let (files, tmp_file) = IngestFiles::create(&self.inner.path, lock)?;
         let mut tmp = tokio::fs::File::from_std(tmp_file);
         let mut total: u64 = 0;
         let mut buf = vec![0u8; 64 * 1024];
@@ -852,11 +837,7 @@ impl LocalRepo {
             if let Some(max) = opts.max_bytes
                 && total > max
             {
-                drop(
-                    tokio::fs::remove_file(&tmp_path)
-                        .instrument(span.clone())
-                        .await,
-                );
+                files.delete().instrument(span.clone()).await;
                 return Err(GitError::InvalidInput(format!(
                     "pack exceeds max_bytes {max}"
                 )));
@@ -878,11 +859,10 @@ impl LocalRepo {
             .await
             .map_err(GitError::Io)?;
         drop(tmp);
+        drop(upload);
         span.record("bytes", total);
         if empty_check {
-            let _ = tokio::fs::remove_file(&tmp_path)
-                .instrument(span.clone())
-                .await;
+            files.delete().instrument(span.clone()).await;
             return Ok(None);
         }
 
@@ -892,65 +872,54 @@ impl LocalRepo {
         // (a second object walk for fsck, no `.rev`, and a parser hole that
         // already fell back here). A large repository: 64,317 objects / 75 MB in 49.1 s
         // on that path (2026-08-21).
-        let repo_path = self.inner.path.clone();
-        let tmp_for_index = tmp_path.clone();
-        let fix_thin = opts.thin;
-        let fsck = opts.fsck;
         let index_span = tracing::info_span!(
             parent: &span,
             "git.ingest_pack.index",
-            feed_ms = 0u64,
             git_ms = 0u64,
             phases = tracing::field::Empty,
         );
-        let indexed = tokio::task::spawn_blocking(move || {
-            git_index_pack(&tmp_for_index, &repo_path, fix_thin, fsck)
-        })
-        .instrument(index_span.clone())
-        .await
-        .map_err(task_failed);
-        let _ = tokio::fs::remove_file(&tmp_path)
-            .instrument(span.clone())
+        let indexed = git_index_pack(&files, &self.inner.path, opts.thin, opts.fsck)
+            .instrument(index_span.clone())
             .await;
-        let outcome = indexed??;
-        index_span.record("feed_ms", outcome.feed_ms);
+        files.delete().instrument(span.clone()).await;
+        let outcome = indexed?;
         index_span.record("git_ms", outcome.git_ms);
         index_span.record("phases", outcome.phases.as_str());
-        span.record("feed_ms", outcome.feed_ms);
         span.record("git_ms", outcome.git_ms);
         tracing::info!(
             parent: &index_span,
-            feed_ms = outcome.feed_ms,
             git_ms = outcome.git_ms,
             phases = %outcome.phases,
             "git.index_pack.trace2"
         );
-        let checksum = outcome.checksum;
-        let pack_path = outcome.pack_path;
-        let idx_path = outcome.idx_path;
-        let object_count = outcome.object_count;
-        span.record("objects", object_count);
-        // A ref-only push (`git push origin main:feature` with nothing new)
-        // sends a 32-byte pack with zero objects. Nothing to publish.
-        if object_count == 0 {
-            let _ = std::fs::remove_file(&pack_path);
-            let _ = std::fs::remove_file(&idx_path);
-            let _ = std::fs::remove_file(pack_path.with_extension("rev"));
-            return Ok(None);
-        }
-        let pack_size = std::fs::metadata(&pack_path).map_or(0, |m| m.len());
-        let idx_size = std::fs::metadata(&idx_path).map_or(0, |m| m.len());
-        self.refresh_async()
+        span.record("objects", outcome.object_count);
+        let this = self.clone();
+        // The lock stays until the end of the refresh, also after a drop of this future.
+        let owner = Arc::clone(&files);
+        let install = move || {
+            let _owner = owner;
+            let (pack_path, idx_path) = (outcome.pack_path, outcome.idx_path);
+            // A ref-only push (`git push origin main:feature` with nothing new)
+            // sends a 32-byte pack with zero objects. Nothing to publish.
+            if outcome.object_count == 0 {
+                let _ = std::fs::remove_file(&pack_path);
+                let _ = std::fs::remove_file(&idx_path);
+                let _ = std::fs::remove_file(pack_path.with_extension("rev"));
+                return Ok(None);
+            }
+            this.refresh()?;
+            Ok(Some(IngestedPack {
+                checksum: outcome.checksum,
+                pack_size: std::fs::metadata(&pack_path).map_or(0, |m| m.len()),
+                idx_size: std::fs::metadata(&idx_path).map_or(0, |m| m.len()),
+                object_count: outcome.object_count,
+                pack_path,
+                idx_path,
+            }))
+        };
+        blocking(install)
             .instrument(tracing::info_span!(parent: &span, "git.ingest_pack.refresh"))
-            .await?;
-        Ok(Some(IngestedPack {
-            checksum,
-            pack_path,
-            idx_path,
-            pack_size,
-            idx_size,
-            object_count,
-        }))
+            .await
     }
 
     /// Atomically move downloaded files into `objects/pack/`, then refresh.
@@ -1867,11 +1836,10 @@ impl LocalRepo {
         tips: &[gix_hash::ObjectId],
         stop_at_existing_refs: bool,
     ) -> Result<(), GitError> {
-        let this = self.clone();
-        let tips = tips.to_vec();
-        tokio::task::spawn_blocking(move || this.check_connectivity(&tips, stop_at_existing_refs))
+        let (tips, mode) = (tips.to_vec(), AbsentMode::Strict);
+        self.check_connectivity_with_async(tips, stop_at_existing_refs, mode, None)
             .await
-            .map_err(task_failed)?
+            .map(|_| ())
     }
 
     /// [`Self::check_connectivity_with`] on a blocking thread. The walk ends at
@@ -2124,7 +2092,11 @@ impl LocalRepo {
     /// `git merge-base --is-ancestor old new`: true when `new` is a descendant of `old`.
     /// Missing objects or non-commit oids return `Ok(false)` (treat as not fast-forward).
     pub async fn is_ancestor(&self, old: &str, new: &str) -> Result<bool, GitError> {
-        let out = self.git(&["merge-base", "--is-ancestor", old, new]).await?;
+        let mut command = Command::from(git_command_in(&self.inner.path)?);
+        command
+            .current_dir(&self.inner.path)
+            .args(["merge-base", "--is-ancestor", old, new]);
+        let out = child_output(&mut command).await?;
         Ok(out.status.success())
     }
 
@@ -2906,24 +2878,39 @@ struct IndexPackOutcome {
     pack_path: PathBuf,
     idx_path: PathBuf,
     object_count: u64,
-    /// Time spent copying the pack into index-pack stdin.
-    feed_ms: u64,
     /// `exit.t_abs` from `GIT_TRACE2_EVENT` (whole child). index-pack itself
     /// emits no `region_leave` events today; any that appear (future git) are
     /// in `phases`.
     git_ms: u64,
-    /// Compact `k=ms` list: always `feed` + `git`, plus every TRACE2
+    /// Compact `k=ms` list: always `git`, plus every TRACE2
     /// `region_leave` (`category:label`).
     phases: String,
 }
 
-fn git_index_pack(
-    input: &Path,
+async fn git_index_pack(
+    files: &Arc<IngestFiles>,
     repo_path: &Path,
     fix_thin: bool,
     fsck: bool,
 ) -> Result<IndexPackOutcome, GitError> {
-    let file = std::fs::File::open(input).map_err(GitError::Io)?;
+    let (owner, repo) = (Arc::clone(files), repo_path.to_owned());
+    let prepare = move || index_pack_command(&owner.paths, &repo, fix_thin, fsck);
+    let mut command = blocking(prepare).await?;
+    let output = child_output(&mut command).await?;
+    // It holds the upload open.
+    drop(command);
+    let (owner, repo) = (Arc::clone(files), repo_path.to_owned());
+    blocking(move || finish_index_pack(&owner.paths, &repo, &output)).await
+}
+
+/// Makes the scratch git directory. The upload is stdin, so nothing has to feed the process.
+fn index_pack_command(
+    paths: &IngestPaths,
+    repo_path: &Path,
+    fix_thin: bool,
+    fsck: bool,
+) -> Result<Command, GitError> {
+    let file = std::fs::File::open(&paths.pack)?;
     // `--threads=0` = auto (ncpus). `--rev-index` writes `.rev` in the same
     // pass so the next pack-objects does not rebuild a reverse index in RAM.
     // `--fsck-objects` parses commits/trees/tags while resolving — one walk,
@@ -2941,15 +2928,12 @@ fn git_index_pack(
     if fsck {
         args.push("--fsck-objects");
     }
-    let suffix = unique_suffix();
-    let trace_path = std::env::temp_dir().join(format!("walgit-index-pack-{suffix}.jsonl"));
     // index-pack runs in a per-ingest scratch git dir whose objects/info/alternates points at the
     // repository: `--fix-thin` and `--fsck-objects` see the ODB, but everything index-pack writes —
     // the finished pack/idx/rev and, on failure, the `tmp_pack_*` it does not clean up (one
     // pack-sized leak per rejected push, on tmpfs) — lands under the scratch dir, which is removed
     // whole; the finished files are renamed into objects/pack (same filesystem, atomic).
-    let scratch = repo_path.join(format!("walgit-ingest-{suffix}"));
-    let _scratch_guard = ScratchDir(scratch.clone());
+    let scratch = &paths.scratch;
     let scratch_pack_dir = scratch.join("objects").join("pack");
     std::fs::create_dir_all(&scratch_pack_dir).map_err(GitError::Io)?;
     std::fs::create_dir_all(scratch.join("objects").join("info")).map_err(GitError::Io)?;
@@ -2964,27 +2948,23 @@ fn git_index_pack(
         format!("{}\n", repo_path.join("objects").display()),
     )
     .map_err(GitError::Io)?;
-    let mut child = git_command_in(&scratch)?
+    let mut command = Command::from(git_command_in(scratch)?);
+    command
         .current_dir(repo_path)
-        .env("GIT_TRACE2_EVENT", &trace_path)
+        .env("GIT_TRACE2_EVENT", &paths.trace)
         .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(GitError::Io)?;
-    let feed_started = std::time::Instant::now();
-    {
-        let mut stdin = child.stdin.take().ok_or_else(|| {
-            GitError::Io(std::io::Error::other("git index-pack stdin unavailable"))
-        })?;
-        let mut file = file;
-        std::io::copy(&mut file, &mut stdin).map_err(GitError::Io)?;
-    }
-    let feed_ms = u64::try_from(feed_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let output = child.wait_with_output().map_err(GitError::Io)?;
-    let trace = std::fs::read_to_string(&trace_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&trace_path);
+        .stdin(Stdio::from(file));
+    Ok(command)
+}
+
+/// Moves the finished files into the repository.
+fn finish_index_pack(
+    paths: &IngestPaths,
+    repo_path: &Path,
+    output: &std::process::Output,
+) -> Result<IndexPackOutcome, GitError> {
+    let trace = std::fs::read_to_string(&paths.trace).unwrap_or_default();
+    let scratch_pack_dir = paths.scratch.join("objects/pack");
     if !output.status.success() {
         return Err(GitError::Subprocess {
             cmd: "git index-pack".into(),
@@ -3013,23 +2993,114 @@ fn git_index_pack(
     let object_count = idx_object_count(&idx_path)?;
     let parsed = parse_index_pack_trace2(&trace);
     let git_ms = parsed.git_ms;
-    let phases = format_index_pack_phases(feed_ms, git_ms, &parsed.regions);
+    let phases = format_index_pack_phases(git_ms, &parsed.regions);
     Ok(IndexPackOutcome {
         checksum,
         pack_path,
         idx_path,
         object_count,
-        feed_ms,
         git_ms,
         phases,
     })
 }
 
-/// Removes the per-ingest scratch git dir on every exit path (success, refusal, panic).
-struct ScratchDir(PathBuf);
-impl Drop for ScratchDir {
+#[derive(Clone)]
+struct IngestPaths {
+    /// The upload.
+    pack: PathBuf,
+    /// The git directory of `index-pack`.
+    scratch: PathBuf,
+    trace: PathBuf,
+}
+
+impl IngestPaths {
+    /// False if a file stays.
+    fn delete(&self) -> bool {
+        let results = [
+            std::fs::remove_file(&self.pack),
+            std::fs::remove_dir_all(&self.scratch),
+            std::fs::remove_file(&self.trace),
+        ];
+        let stays = |e: std::io::Error| e.kind() != std::io::ErrorKind::NotFound;
+        !results.into_iter().any(|result| result.is_err_and(stays))
+    }
+}
+
+/// The temporary files of one ingest, and its lock. Drop deletes the files. Each blocking
+/// closure owns a clone of the `Arc`, so the files and the lock stay until the last one ends.
+struct IngestFiles {
+    paths: IngestPaths,
+    deleted: std::sync::atomic::AtomicBool,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl IngestFiles {
+    /// Also makes the empty file for the upload.
+    fn create(
+        repo: &Path,
+        lock: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(Arc<Self>, std::fs::File), GitError> {
+        let pack_dir = repo.join("objects/pack");
+        std::fs::create_dir_all(&pack_dir)?;
+        // Many ingests can start in the same tick, so a suffix alone can occur two times.
+        let (paths, file) = loop {
+            let suffix = unique_suffix();
+            let paths = IngestPaths {
+                pack: pack_dir.join(format!("tmp-ingest-{suffix}.pack")),
+                scratch: repo.join(format!("walgit-ingest-{suffix}")),
+                trace: std::env::temp_dir().join(format!("walgit-index-pack-{suffix}.jsonl")),
+            };
+            let mut options = std::fs::OpenOptions::new();
+            match options.write(true).create_new(true).open(&paths.pack) {
+                Ok(file) => break (paths, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(GitError::Io(e)),
+            }
+        };
+        let deleted = std::sync::atomic::AtomicBool::new(false);
+        Ok((
+            Arc::new(Self {
+                paths,
+                deleted,
+                _lock: lock,
+            }),
+            file,
+        ))
+    }
+
+    /// Deletes the files now. If this fails, the drop tries again.
+    async fn delete(self: &Arc<Self>) {
+        let files = Arc::clone(self);
+        let work = move || {
+            let deleted = files.paths.delete();
+            files
+                .deleted
+                .store(deleted, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        };
+        let _ = blocking(work).await;
+    }
+}
+
+impl Drop for IngestFiles {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let paths = self.paths.clone();
+        // A killed `git` can still end one system call, so the first delete can fail.
+        let delete = move || {
+            for _ in 0..DELETE_ATTEMPTS {
+                if paths.delete() {
+                    break;
+                }
+                std::thread::sleep(DELETE_PAUSE);
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(delete)),
+            Err(_) => delete(),
+        }
     }
 }
 
@@ -3096,8 +3167,8 @@ fn parse_index_pack_trace2(text: &str) -> Trace2Phases {
     Trace2Phases { git_ms, regions }
 }
 
-fn format_index_pack_phases(feed_ms: u64, git_ms: u64, regions: &[(String, u64)]) -> String {
-    let mut out = format!("feed={feed_ms},git={git_ms}");
+fn format_index_pack_phases(git_ms: u64, regions: &[(String, u64)]) -> String {
+    let mut out = format!("git={git_ms}");
     for (name, ms) in regions {
         out.push(',');
         out.push_str(name);
@@ -3285,6 +3356,19 @@ impl LocalRepo {
                 u.new_peeled = p.to_hex().to_string();
             }
         }
+    }
+
+    /// [`Self::fill_peeled`] on a blocking thread.
+    pub async fn fill_peeled_async(
+        &self,
+        mut txn: walgit_proto::v1::RefTransaction,
+    ) -> Result<walgit_proto::v1::RefTransaction, GitError> {
+        let this = self.clone();
+        blocking(move || {
+            this.fill_peeled(&mut txn);
+            Ok(txn)
+        })
+        .await
     }
 }
 
@@ -3851,15 +3935,15 @@ mod index_pack_trace_tests {
                 ("index-pack:fsck".into(), 250),
             ]
         );
-        let phases = format_index_pack_phases(3, p.git_ms, &p.regions);
+        let phases = format_index_pack_phases(p.git_ms, &p.regions);
         assert_eq!(
             phases,
-            "feed=3,git=2251,index-pack:resolve_deltas=1500,index-pack:fsck=250"
+            "git=2251,index-pack:resolve_deltas=1500,index-pack:fsck=250"
         );
     }
 
-    #[test]
-    fn successful_index_pack_records_non_zero_git_ms() {
+    #[tokio::test]
+    async fn successful_index_pack_records_non_zero_git_ms() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
@@ -3911,15 +3995,13 @@ mod index_pack_trace_tests {
             .output()
             .unwrap();
         assert!(o.status.success());
-        let input = dir.path().join("in.pack");
-        std::fs::write(&input, &pack).unwrap();
-        let outcome = git_index_pack(&input, &dest, false, true).expect("index-pack");
+        let lock = Arc::<tokio::sync::Mutex<()>>::default().lock_owned().await;
+        let (files, mut input) = IngestFiles::create(&dest, lock).unwrap();
+        input.write_all(&pack).unwrap();
+        let outcome = git_index_pack(&files, &dest, false, true).await;
+        let outcome = outcome.expect("index-pack");
         assert!(outcome.object_count > 0);
-        assert!(
-            outcome.git_ms > 0 || outcome.feed_ms > 0,
-            "expected a phase: {}",
-            outcome.phases
-        );
+        assert!(outcome.git_ms > 0, "expected a phase: {}", outcome.phases);
         assert!(
             outcome.phases.contains("git="),
             "phases must name git_ms: {}",
@@ -3927,6 +4009,32 @@ mod index_pack_trace_tests {
         );
         assert!(outcome.pack_path.exists());
         assert!(outcome.idx_path.exists());
+    }
+
+    #[tokio::test]
+    async fn the_files_of_an_ingest_end_with_its_last_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Arc::<tokio::sync::Mutex<()>>::default();
+        let guard = Arc::clone(&lock).lock_owned().await;
+        let (files, _input) = IngestFiles::create(dir.path(), guard).unwrap();
+        let paths = files.paths.clone();
+        std::fs::create_dir(&paths.scratch).unwrap();
+        std::fs::write(&paths.trace, "{}").unwrap();
+        let exists = || [&paths.pack, &paths.scratch, &paths.trace].map(|path| path.exists());
+
+        let last = Arc::clone(&files);
+        drop(files);
+        assert!(lock.try_lock().is_err(), "the last owner keeps the lock");
+        assert_eq!(exists(), [true; 3]);
+        drop(last);
+        assert!(lock.try_lock().is_ok());
+        for _ in 0..1000 {
+            if exists() == [false; 3] {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(exists(), [false; 3]);
     }
 }
 

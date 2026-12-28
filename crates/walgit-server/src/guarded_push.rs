@@ -16,7 +16,7 @@ use walgit_git::content_rule::{PathList, select_contents};
 use walgit_git::live_packs::{LivePack, live_packs};
 use walgit_git::push_filter::{PushScratch, PushSelection, ReceivedPack, in_live_packs};
 use walgit_git::receive::ReceiveCaps;
-use walgit_git::stop::{stoppable, task_failed};
+use walgit_git::stop::{pause, stoppable, task_failed};
 use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, LocalRepo, RefSnapshotData};
 use walgit_proto::v1::{Manifest, RefTransaction};
 use walgit_store::util::backoff;
@@ -158,6 +158,7 @@ impl<'a> Push<'a> {
             } else {
                 let wait = backoff(attempt, Duration::from_millis(50), Duration::from_secs(2));
                 tokio::time::sleep(wait).await;
+                let _sync = pause();
                 self.handle.sync().await.map_err(wal_err)?
             };
             // Also in the first attempt, because the upload can take minutes.
@@ -175,7 +176,7 @@ impl<'a> Push<'a> {
                 .ok_or_else(|| ApiError::Internal("the absent-blob record is gone".into()))?;
 
             let Eval {
-                publish: mut txn,
+                publish: txn,
                 mut per_ref,
             } = self.evaluate(&received.view).await?;
             if txn.updates.is_empty() {
@@ -215,7 +216,7 @@ impl<'a> Push<'a> {
             let pack = scratch.install(&filtered).await.map_err(internal)?;
             let result_bytes = pack.as_ref().map_or(0, |pack| pack.pack_size);
             // It reads the packs, so it comes before the release of the guard.
-            local.fill_peeled(&mut txn);
+            let txn = local.fill_peeled_async(txn).await.map_err(internal)?;
             // A guard that stays blocks no publish, but it delays the delete of replaced packs.
             drop(guard);
 
@@ -224,6 +225,8 @@ impl<'a> Push<'a> {
             let kept_names = old.filter(|id| next.blobs.contains(id)).count();
             let absent_added = next.blobs.len() - kept_names;
             let update = AbsentUpdate::new(&manifest, next);
+            // To the end of this attempt: only the CAS decides about the result.
+            let _publish = pause();
             let published = self
                 .handle
                 .publish_push_with_absent(pack, txn, meta, update, true)
@@ -273,10 +276,13 @@ impl<'a> Push<'a> {
             let state = self.handle.refs_and_manifest().await;
             let (refs, manifest) = state.map_err(wal_err)?;
             let (repo, named) = (self.handle.local().clone(), Arc::clone(&manifest));
-            let found = tokio::task::spawn_blocking(move || live_packs(&repo, &named.packs));
-            let found = found
-                .await
-                .map_err(|e| ApiError::Internal(format!("live packs: {}", task_failed(e))))?;
+            let found = {
+                let _found = pause();
+                let found = tokio::task::spawn_blocking(move || live_packs(&repo, &named.packs));
+                found
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("live packs: {}", task_failed(e))))?
+            };
             match found {
                 Ok(packs) => {
                     return Ok(Live {
@@ -294,7 +300,10 @@ impl<'a> Push<'a> {
             drop(guard);
             let wait = backoff(attempt, Duration::from_millis(50), Duration::from_secs(2));
             tokio::time::sleep(wait).await;
-            guard = self.handle.sync().await.map_err(wal_err)?;
+            guard = {
+                let _sync = pause();
+                self.handle.sync().await.map_err(wal_err)?
+            };
         }
     }
 
