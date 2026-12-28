@@ -609,3 +609,46 @@ async fn a_pass_removes_the_directory_of_an_old_storage_id() -> Result<()> {
     ensure!(next.exists(), "the pass took the open directory");
     Ok(())
 }
+
+/// A handle can end while the store still has its repository, for example after a wrong
+/// answer. An `open` then finds the directory that waits for its last reader.
+#[tokio::test]
+async fn an_open_does_not_use_a_directory_that_waits_for_its_last_reader() -> Result<()> {
+    let f = Fixture::new(Duration::ZERO).await?;
+    let handle = f.reader.open(&f.id).await?;
+    let dir = handle.local.path().to_path_buf();
+    let mut objects = Vec::new();
+    for key in walgit_store::fault::snapshot_keys(&f.store, "")
+        .await?
+        .into_keys()
+    {
+        let (_, body) = f.store.get_bytes(&key).await?.context("no object")?;
+        objects.push((key, body));
+    }
+    let guard = handle.sync().await?;
+    f.reader.delete(&f.id).await?;
+    // The same storage ID is live again.
+    for (key, body) in objects {
+        f.store.put_bytes(&key, body, PutMode::Overwrite).await?;
+    }
+
+    let opened = tokio::time::timeout(LIMIT, f.reader.open(&f.id)).await?;
+    let opened = opened.map(|h| h.local.path().to_path_buf());
+    ensure!(
+        matches!(opened, Err(WalError::Replaced)),
+        "an open under the last reader gives {opened:?}"
+    );
+    ensure!(dir.exists(), "the directory went under its reader");
+
+    drop(guard);
+    let removed = async {
+        while !f.reader.retired.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, removed).await?;
+    let next = tokio::time::timeout(LIMIT, f.reader.open(&f.id)).await??;
+    ensure!(!Arc::ptr_eq(&next, &handle), "the old handle is back");
+    ensure!(has_ref(next.local(), "refs/heads/main")?, "no refs");
+    Ok(())
+}

@@ -1798,6 +1798,49 @@ mod resume_tests {
         }
     }
 
+    /// Another delete can have removed the uploads, so the import must not publish over it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_does_not_publish_over_a_later_delete() {
+        let limit = std::time::Duration::from_mins(1);
+        let src = source();
+        for (n, deleted_before) in [(0, false), (1, true)] {
+            let store: walgit_store::DynStore = walgit_store::memory::MemoryStore::shared();
+            let repo = format!("t/later{n}");
+            let id = walgit_git::RepoId::new("t", format!("later{n}")).unwrap();
+            let name = Prefixed::new(store.clone(), id.store_prefix());
+            let cache = tempfile::tempdir().unwrap();
+            let other = registry(&store, cache.path());
+            let create_and_delete = async || {
+                let format = walgit_git::ObjectFormat::Sha1;
+                other.create(&id, format).await.unwrap();
+                other.delete(&id).await.unwrap();
+                manifest(&name).await
+            };
+            let mut first = Manifest::default();
+            if deleted_before {
+                first = create_and_delete().await;
+            }
+
+            let link = walgit_store::fault::FaultStore::new(store.clone(), "import", 1);
+            // The last write before the publish.
+            let gate = link.gate_next("put", keys::CHECKPOINTS_DIR);
+            let import = run_with_store(opts(src.path(), &repo), link.clone(), false);
+            let steps = async {
+                gate.entered().await;
+                let entry = create_and_delete().await;
+                gate.release();
+                entry
+            };
+            let both = Box::pin(async { tokio::join!(import, steps) });
+            let (result, entry) = tokio::time::timeout(limit, both).await.unwrap();
+            assert!(!entry.deleted.is_empty() && entry.deleted != first.deleted);
+            let after = manifest(&name).await;
+            assert_eq!(after, entry, "the import published over the delete");
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("manifest changed underneath"), "{error}");
+        }
+    }
+
     /// The process stops after its CAS and before it removes the marker. Then a delete
     /// removes the uploads that the marker names.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

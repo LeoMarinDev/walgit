@@ -812,4 +812,64 @@ mod tests {
         assert_eq!(names(true), ["small", "large", "bad"]);
         assert_eq!(names(false), ["clean", "small", "large", "bad"]);
     }
+
+    /// Another server deleted one of two repositories. A pack of each is absent.
+    #[tokio::test]
+    async fn a_failed_read_of_a_deleted_repository_gives_no_finding() {
+        let truth: walgit_store::DynStore = MemoryStore::shared();
+        let link = FaultStore::new(truth.clone(), "old", 1);
+        let caches = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [cfg, other_cfg] = caches.each_ref().map(|cache| {
+            let mut cfg = walgit_config::Config::default();
+            cfg.cache.dir = cache.path().to_path_buf();
+            cfg.wal.prefetch_packs = false;
+            Arc::new(cfg)
+        });
+        let state = AppState::new(cfg, link.clone()).await.unwrap();
+        let other = walgit_wal::Registry::new(truth.clone(), other_cfg);
+        let pack = "a".repeat(40);
+        let mut reads = Vec::new();
+        for name in ["live", "deleted"] {
+            let repo = walgit_git::RepoId::new("o", name).unwrap();
+            let format = walgit_git::ObjectFormat::Sha1;
+            let created = other.create(&repo, format).await.unwrap();
+            let mut manifest = (*created.manifest()).clone();
+            manifest.revision += 1;
+            manifest.packs.push(PackRef {
+                checksum: pack.clone(),
+                ..Default::default()
+            });
+            let store = Prefixed::new(truth.clone(), repo.store_prefix());
+            let put = store.put_bytes(keys::MANIFEST, manifest.encode_to_vec(), PutMode::Overwrite);
+            put.await.unwrap();
+            let handle = state.registry.open(&repo).await.unwrap();
+            assert_eq!(handle.manifest().packs.len(), 1);
+            reads.push(FailedRead {
+                repo,
+                pack: pack.clone(),
+                key: keys::pack_key(&pack),
+                offset: 0,
+            });
+        }
+        let findings = async || {
+            let keys = walgit_store::fault::snapshot_keys(&truth, "").await;
+            let mut keys: Vec<_> = keys.unwrap().into_keys().collect();
+            keys.retain(|key| key.ends_with(keys::PACK_CHECKS));
+            keys
+        };
+
+        check_read(&state, &reads[0]).await.unwrap();
+        let live = findings().await;
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert!(live[0].starts_with("repos/o/live/"), "{live:?}");
+
+        other.delete(&reads[1].repo).await.unwrap();
+        let requests = || link.stats().ops.load(Ordering::Relaxed);
+        let before = requests();
+        let result = check_read(&state, &reads[1]).await;
+        assert_eq!(findings().await, live, "a finding of a deleted repository");
+        assert!(result.is_err());
+        // The read of the manifest. No request goes to the folder of the deleted repository.
+        assert_eq!(requests() - before, 1);
+    }
 }

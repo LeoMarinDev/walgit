@@ -336,3 +336,58 @@ async fn a_failed_upstream_shows_no_signed_link_and_no_password() -> Result<()> 
     assert!(shown.is_empty(), "{shown:#?}");
     Ok(())
 }
+
+/// The other server deleted the repository. An object can still be in its folder, because
+/// the removal is not at its end or an upload came late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_handle_gives_no_lfs_data_of_a_deleted_repository() -> Result<()> {
+    let (first, second) = Server::start_pair().await?;
+    let store: walgit_store::DynStore = first.store.clone();
+    let client = reqwest::Client::new();
+    let body = b"lfs of a deleted repository".to_vec();
+    let oid = hex::encode(Sha256::digest(&body));
+    let mut wrong = Vec::new();
+    // The first refused request ends the handle, so each handler has its own repository.
+    for handler in ["batch", "get", "put", "verify"] {
+        let lfs = format!("{}/info/lfs", second.repo_url("o", handler));
+        let object = format!("{lfs}/objects/{oid}");
+        let put = || client.put(&object).body(body.clone()).send();
+        let send = async || match handler {
+            "batch" => {
+                let batch = batch_req("download", &[(&oid, body.len())]);
+                let url = format!("{lfs}/objects/batch");
+                client.post(url).json(&batch).send().await
+            }
+            "get" => client.get(&object).send().await,
+            "put" => put().await,
+            _ => {
+                let object = json!({"oid": oid, "size": body.len()});
+                let url = format!("{lfs}/verify");
+                client.post(url).json(&object).send().await
+            }
+        };
+        first.put_repo("o", handler).await?;
+        assert_eq!(put().await?.status(), StatusCode::OK, "{handler}");
+        assert_eq!(send().await?.status(), StatusCode::OK, "{handler}");
+        let id = walgit_git::RepoId::new("o", handler)?;
+        let old = second.state.registry.open(&id).await?;
+
+        let deleted = client.delete(first.repo_url("o", handler)).send().await?;
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        if handler != "put" {
+            let mode = walgit_store::PutMode::Create;
+            let key = keys::lfs_key(&oid);
+            old.store().put_bytes(&key, body.clone(), mode).await?;
+        }
+        let name = format!("repos/o/{handler}/");
+        let before = walgit_store::fault::snapshot_keys(&store, &name).await?;
+        let answer = send().await?;
+        let (status, text) = (answer.status(), answer.text().await?);
+        let after = walgit_store::fault::snapshot_keys(&store, &name).await?;
+        if status != StatusCode::NOT_FOUND || before != after {
+            wrong.push(format!("{handler}: {status} {text:?}, keys {after:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
