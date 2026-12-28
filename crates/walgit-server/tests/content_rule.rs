@@ -7874,3 +7874,400 @@ async fn an_upload_longer_than_the_limit_is_no_hang() {
         assert!(report.contains(&format!("ok {WS}")), "{name}: {report}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The contents rule
+// ---------------------------------------------------------------------------
+
+const TAG: &str = "refs/tags/content";
+
+/// Refuses binary contents and contents above 100 bytes.
+fn small_text(c: &mut Config) {
+    c.contents.text_only = true;
+    c.contents.max_file_bytes = Some(100);
+}
+
+/// The refused contents of the record: ID, reason and size.
+async fn refused(handle: &RepoHandle) -> Vec<(String, &'static str, u64)> {
+    drop(step("sync", handle.sync()).await.unwrap());
+    let loaded = step("load record", handle.load_absent(&handle.manifest())).await;
+    let record = loaded.unwrap();
+    let entries = record.iter().flat_map(|record| record.refused.iter());
+    let entries = entries.map(|(id, r)| (id.to_string(), r.reason.as_str(), r.size));
+    entries.collect()
+}
+
+async fn push_commit(server: &Server, src: &Source, name: &str, old: &str, tip: &str) -> String {
+    let base = if old.is_empty() { &src.c3 } else { old };
+    let body = push_body(&[(name, old, tip)], &pack_without(src, tip, base, &[]));
+    send_push(&server.base_url, "r", body).await
+}
+
+#[track_caller]
+fn assert_ok(report: &str, name: &str) {
+    assert!(report.contains(&format!("ok {name}\n")), "{report}");
+}
+
+/// A front with the rule whose repository has `c3` on `main`.
+async fn front_with_rule(
+    src: &Source,
+    tweak: impl FnOnce(&mut Config),
+) -> (Server, Arc<RepoHandle>) {
+    let (server, handle) = empty_front(tweak).await;
+    let pack = pack_for(src, &["--revs"], &format!("{}\n", src.c3));
+    let body = push_body(&[(MAIN, "", &src.c3)], &pack);
+    assert_ok(&send_push(&server.base_url, "r", body).await, MAIN);
+    (server, handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_content_decides_about_a_refusal() {
+    let src = source();
+    let (server, handle) = front_with_rule(&src, small_text).await;
+    let texts = ["x.png", "package-lock.json", "x.min.js", "x.map"];
+    let mut files: Vec<_> = texts.iter().map(|name| (*name, Some(*name))).collect();
+    files.push(("x.ts", Some("a\0b")));
+    let tip = commit_files(&src, &src.c3, &files);
+    assert_ok(&push_commit(&server, &src, WS, "", &tip).await, WS);
+    let binary = blob(&src, &tip, "x.ts");
+    assert_eq!(refused(&handle).await, [(binary.clone(), "binary", 3)]);
+    let ids = stored_ids(&handle).await;
+    assert!(!has(&ids, &binary) && !has(&objects(&handle), &binary));
+    for name in texts {
+        assert!(has(&ids, &blob(&src, &tip, name)), "{name}");
+    }
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_keeps_each_refused_content() {
+    let src = source();
+    let (server, handle) = front_with_rule(&src, small_text).await;
+    let first = commit_files(&src, &src.c3, &[("x.bin", Some("a\0b"))]);
+    assert_ok(&push_commit(&server, &src, WS, "", &first).await, WS);
+    let mut expected = vec![(blob(&src, &first, "x.bin"), "binary", 3)];
+    assert_eq!(refused(&handle).await, expected);
+
+    let long = "long\n".repeat(30);
+    let files = [("long.txt", Some(&*long)), ("copy.bin", Some("a\0b"))];
+    let second = commit_files(&src, &first, &files);
+    assert_ok(&push_commit(&server, &src, WS, &first, &second).await, WS);
+    expected.push((blob(&src, &second, "long.txt"), "too_large", 150));
+    expected.sort_unstable();
+    assert_eq!(refused(&handle).await, expected);
+
+    // The client does not send the content of a renamed file.
+    let files = [("long.txt", None), ("new.txt", Some(&*long))];
+    let third = commit_files(&src, &second, &files);
+    assert_ok(&push_commit(&server, &src, WS, &second, &third).await, WS);
+    assert_eq!(refused(&handle).await, expected);
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_refused_content_creates_the_record() {
+    let src = source();
+    let (server, handle) = front_with_rule(&src, small_text).await;
+    let text = commit_files(&src, &src.c3, &[("b.txt", Some("text\n"))]);
+    assert_ok(&push_commit(&server, &src, WS, "", &text).await, WS);
+    drop(step("sync", handle.sync()).await.unwrap());
+    assert!(handle.manifest().absent_blobs.is_none());
+
+    // A snapshot: a commit without a parent.
+    let files = commit_files(&src, &text, &[("x.bin", Some("a\0b"))]);
+    let snapshot = commit_tree(&src, &tree_of(&src, &files), None);
+    let pack = pack_for(&src, &["--revs"], &format!("{snapshot}\n"));
+    let body = push_body(&[(WS, &text, &snapshot)], &pack);
+    assert_ok(&send_push(&server.base_url, "r", body).await, WS);
+    let binary = blob(&src, &files, "x.bin");
+    assert_eq!(refused(&handle).await, [(binary, "binary", 3)]);
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ref_on_a_refused_content_refuses_the_push() {
+    let src = source();
+    let (server, handle) = front_with_rule(&src, small_text).await;
+    let tip = commit_files(&src, &src.c3, &[("x.bin", Some("a\0b"))]);
+    let binary = blob(&src, &tip, "x.bin");
+    let tag =
+        format!("object {binary}\ntype blob\ntag t\ntagger T <t@example.invalid> 1 +0000\n\nt\n");
+    let tag = git(src.dir.path(), &["mktag"], &tag);
+    let text = format!("{TAG} points to content that the repository refuses: {binary} (binary)");
+    let next = commit_files(&src, &src.c3, &[("b.txt", Some("valid\n"))]);
+    for known in [false, true] {
+        if known {
+            assert_ok(&push_commit(&server, &src, WS, "", &tip).await, WS);
+        }
+        let before = manifest_bytes(&handle).await;
+        for target in [&binary, &tag] {
+            for sent in [true, false] {
+                if !known && !sent {
+                    continue;
+                }
+                let new = git(
+                    src.dir.path(),
+                    &[
+                        "rev-list",
+                        "--objects",
+                        "--no-object-names",
+                        &next,
+                        &format!("^{}", src.c3),
+                    ],
+                    "",
+                );
+                let mut ids: Vec<&str> = new.lines().collect();
+                if target == &tag {
+                    ids.push(&tag);
+                }
+                if sent {
+                    ids.push(&binary);
+                }
+                let commands = [(TAG, "", target.as_str()), (MAIN, &src.c3, &next)];
+                let body = push_body(&commands, &pack_of(&src, &ids));
+                let report = send_push(&server.base_url, "r", body).await;
+                for name in [TAG, MAIN] {
+                    let line = format!("ng {name} {text}\n");
+                    assert!(
+                        report.contains(&line),
+                        "known={known} sent={sent}: {report}"
+                    );
+                }
+                assert_eq!(manifest_bytes(&handle).await, before);
+            }
+        }
+    }
+    assert!(!has(&stored_ids(&handle).await, &binary));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_of_a_refused_content_needs_a_full_pack() {
+    let src = source();
+    let (server, handle) = front_with_rule(&src, small_text).await;
+    let advertisement = advertised(&server, "r", "git-receive-pack").await;
+    assert!(advertisement.contains(" no-thin"), "{advertisement}");
+    let lines: Vec<String> = (0..60).map(|n| format!("line {n}\n")).collect();
+    let (lines, start) = (
+        lines.concat(),
+        lines.iter().take(10).cloned().collect::<String>(),
+    );
+    let large = commit_files(&src, &src.c3, &[("x.txt", Some(&lines))]);
+    assert_ok(&push_commit(&server, &src, WS, "", &large).await, WS);
+    let id = blob(&src, &large, "x.txt");
+    assert_eq!(
+        refused(&handle).await,
+        [(id, "too_large", lines.len() as u64)]
+    );
+
+    let small = commit_files(&src, &large, &[("x.txt", Some(&start))]);
+    let revs = format!("{small}\n^{large}\n");
+    let thin = pack_for(&src, &["--revs", "--thin"], &revs);
+    let full = pack_for(&src, &["--revs"], &revs);
+    assert_ne!(thin, full);
+    let before = manifest_bytes(&handle).await;
+    let body = push_body(&[(WS, &large, &small)], &thin);
+    let report = send_push(&server.base_url, "r", body).await;
+    assert!(
+        report.contains(&format!("ng {WS} unpack failed: ")),
+        "{report}"
+    );
+    assert_eq!(manifest_bytes(&handle).await, before);
+
+    let spec = format!("{small}:{WS}");
+    push(&src, &server.repo_url("o", "r"), &[&spec]).unwrap();
+    assert!(has(
+        &stored_ids(&handle).await,
+        &blob(&src, &small, "x.txt")
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_content_needs_a_path_that_both_lists_permit() {
+    let src = source();
+    let tweak = |c: &mut Config| {
+        small_text(c);
+        c.contents.paths = vec!["**".into(), "!*.log".into()];
+    };
+    let server = front_with(tweak).await;
+    let handle = store_with_rule(&server, &src).await;
+    let files = [
+        ("one.log", Some("one\n")),
+        ("two.png", Some("two\n")),
+        ("both.log", Some("both\n")),
+        ("both.txt", Some("both\n")),
+        ("bin.log", Some("a\0b")),
+    ];
+    let tip = commit_files(&src, &src.c3, &files);
+    assert_ok(&push_commit(&server, &src, WS, "", &tip).await, WS);
+    let ids = stored_ids(&handle).await;
+    let absent = record(&handle).await.absent;
+    for name in ["one.log", "two.png", "bin.log"] {
+        let id = blob(&src, &tip, name);
+        assert!(absent.contains(&id) && !has(&ids, &id), "{name}");
+    }
+    assert!(has(&ids, &blob(&src, &tip, "both.txt")));
+    assert_eq!(refused(&handle).await, []);
+}
+
+/// `c3` on `main`, with a record that excludes images. The front has a rule.
+async fn store_with_rule(server: &Server, src: &Source) -> Arc<RepoHandle> {
+    let plain = server.start_sibling_with(|c| {
+        c.cache.mode = walgit_config::CacheMode::Disk;
+        c.packs.frozen_coverage_target = 0.0;
+    });
+    let plain = step("start sibling", plain).await.unwrap();
+    let copy = store_with(&plain, src, "r", &[]).await;
+    let range = ContentRange {
+        name: MAIN.into(),
+        content_from: src.c3.clone(),
+        ..Default::default()
+    };
+    permit_range(&copy, &src.c3, range, &[], &["**", "!*.png"]).await;
+    open(server, "r").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_special_file_is_absent() {
+    let src = source();
+    let tweak = |c: &mut Config| {
+        small_text(c);
+        c.wal.fsck_objects = true;
+    };
+    let (server, handle) = front_with_rule(&src, tweak).await;
+    // `git index-pack` refuses a wrong file that the client sends, also with a rule.
+    let url = "https://example.invalid/x";
+    let comment = "x".repeat(100);
+    let modules = format!("[submodule \"x\"]\n\tpath = x\n\turl = {url}\n# {comment}\n");
+    let attributes = "* text\0\n";
+    let files = [
+        (".gitmodules", Some(&*modules)),
+        (".gitattributes", Some(attributes)),
+    ];
+    commit_files(&src, &src.c3, &files);
+    let work = src.dir.path();
+    std::os::unix::fs::symlink("t".repeat(200), work.join("link")).unwrap();
+    git(work, &["add", "link"], "");
+    git(work, &["commit", "-q", "--amend", "--no-edit"], "");
+    let tip = git(work, &["rev-parse", "HEAD"], "");
+    assert_ok(&push_commit(&server, &src, WS, "", &tip).await, WS);
+    let mut expected = vec![
+        (
+            blob(&src, &tip, ".gitmodules"),
+            "too_large",
+            modules.len() as u64,
+        ),
+        (
+            blob(&src, &tip, ".gitattributes"),
+            "binary",
+            attributes.len() as u64,
+        ),
+        (blob(&src, &tip, "link"), "too_large", 200),
+    ];
+    expected.sort_unstable();
+    assert_eq!(refused(&handle).await, expected);
+    let ids = stored_ids(&handle).await;
+    assert!(expected.iter().all(|(id, ..)| !has(&ids, id)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_pushes_at_the_same_time_keep_both_reasons() {
+    let src = source();
+    let (server, handle) = front_with_rule(&src, small_text).await;
+    let (_state, link, base, _cache) = counted(&server).await;
+    let long = "long\n".repeat(30);
+    let first = commit_files(&src, &src.c3, &[("x.bin", Some("a\0b"))]);
+    let second = commit_files(&src, &src.c3, &[("x.txt", Some(&long))]);
+    let body = push_body(
+        &[(WS, "", &first)],
+        &pack_without(&src, &first, &src.c3, &[]),
+    );
+
+    let gate = link.gate_next("put", keys::MANIFEST);
+    let other = async {
+        step("publish", gate.entered()).await;
+        let name = "refs/heads/second";
+        assert_ok(&push_commit(&server, &src, name, "", &second).await, name);
+        gate.release();
+    };
+    let (report, ()) = tokio::join!(send_push(&base, "r", body), other);
+    assert_ok(&report, WS);
+    let mut expected = vec![
+        (blob(&src, &first, "x.bin"), "binary", 3),
+        (blob(&src, &second, "x.txt"), "too_large", 150),
+    ];
+    expected.sort_unstable();
+    assert_eq!(refused(&handle).await, expected);
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+/// A path that the rule permits again: the ref already accepted the absent content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_after_wider_paths_keeps_the_old_absent_content() {
+    let src = source();
+    let narrow = |c: &mut Config| c.contents.paths = vec!["**".into(), "!*.png".into()];
+    let (server, handle) = front_with_rule(&src, narrow).await;
+    let image = commit_files(&src, &src.c3, &[("logo.png", Some("image\n"))]);
+    assert_ok(&push_commit(&server, &src, WS, "", &image).await, WS);
+    let logo = blob(&src, &image, "logo.png");
+    assert_eq!(record(&handle).await.absent, sorted(&[&logo]));
+
+    let wide = server.start_sibling_with(|c| {
+        c.cache.mode = walgit_config::CacheMode::Disk;
+        c.contents.paths = vec!["**".into()];
+    });
+    let wide = step("start sibling", wide).await.unwrap();
+    let files = commit_files(&src, &image, &[("b.txt", Some("snapshot\n"))]);
+    let snapshot = commit_tree(&src, &tree_of(&src, &files), None);
+    let ids = [
+        snapshot.clone(),
+        tree_of(&src, &files),
+        blob(&src, &files, "b.txt"),
+    ];
+    let pack = pack_of(&src, &[&ids[0], &ids[1], &ids[2]]);
+
+    // A new ref accepted nothing.
+    let before = manifest_bytes(&handle).await;
+    let body = push_body(&[("refs/heads/new", "", &snapshot)], &pack);
+    let report = send_push(&wide.base_url, "r", body).await;
+    let text = format!("missing content for permitted paths: {logo}\n");
+    assert!(report.contains(&text), "{report}");
+    assert_eq!(manifest_bytes(&handle).await, before);
+
+    let body = push_body(&[(WS, &image, &snapshot)], &pack);
+    assert_ok(&send_push(&wide.base_url, "r", body).await, WS);
+    assert_eq!(record(&handle).await.absent, [logo]);
+    assert_eq!(audit(&wide.state, &handle, &[]).await.0.problems, 0);
+}
+
+/// Many contents, so that the test needs more time than the host permits.
+#[test]
+fn a_push_stops_the_test_of_its_contents_at_the_time_limit() {
+    let src = source();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let tweak = |c: &mut Config| {
+        c.contents.text_only = true;
+        c.content_fetch.timeout = Duration::from_secs(2);
+    };
+    let (server, handle) = runtime.block_on(front_with_rule(&src, tweak));
+    let walks = Walks(server.state.cfg.cache.dir.clone());
+    let file = std::fs::File::create(src.dir.path().join("large.txt")).unwrap();
+    let mut file = std::io::BufWriter::new(file);
+    let line = vec![b'a'; 1 << 20];
+    for _ in 0..3000 {
+        file.write_all(&line).unwrap();
+    }
+    file.flush().unwrap();
+    let tip = commit_files(&src, &src.c3, &[]);
+    let pack = pack_without(&src, &tip, &src.c3, &[]);
+    let ended = runtime.block_on(async {
+        let before = manifest_bytes(&handle).await;
+        let body = push_body(&[(WS, "", &tip)], &pack);
+        let request = push_report(push_request(&server.base_url, "r", body));
+        let report = step_within(Duration::from_mins(2), "push", request).await;
+        let text = "the test of the contents of the push reached the time limit";
+        assert!(report.contains(&format!("ng {WS} {text}\n")), "{report}");
+        assert_eq!(manifest_bytes(&handle).await, before);
+        Instant::now()
+    });
+    walks.check_end(runtime, ended);
+}

@@ -15,7 +15,8 @@ use gix_object::{CommitRef, Find as _, Kind, TreeRefIter};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::content_fetch::{IndexPackOptions, blocking, index_pack_with_absent};
-use crate::content_rule::PathList;
+use crate::content_rule::{ContentRule, PathList};
+use crate::content_test::{Refusals, refused_contents};
 use crate::live_packs::{LivePack, empty_dir, link_live_packs};
 use crate::remote_access::{PrivateDir, base_command, base_command_in};
 use crate::special_files::{self, SpecialFiles};
@@ -268,6 +269,8 @@ pub struct PushSelection {
     pub excluded: AbsentSet,
     /// The special files of the new entries, also those that the client did not send.
     pub special: SpecialFiles,
+    /// Each tip that is a blob or an annotated tag of one, and this blob.
+    pub blob_tips: Vec<(ObjectId, ObjectId)>,
 }
 
 impl PushScratch {
@@ -301,6 +304,43 @@ impl PushScratch {
         })
         .await
     }
+
+    /// The tests of these blobs, which the received pack or a live pack has.
+    pub async fn refused(
+        self: &Arc<Self>,
+        received: &ReceivedPack,
+        blobs: Vec<ObjectId>,
+        rule: ContentRule,
+        deadline: Option<Instant>,
+    ) -> Result<Refusals, GitError> {
+        let scratch = Arc::clone(self);
+        let git_dir = received.view.path().to_path_buf();
+        stoppable(deadline, move |stop| {
+            let _directory = scratch;
+            refused_contents(&git_dir, &blobs, &rule, stop)
+        })
+        .await
+    }
+
+    /// The first of `tips` that is the absent object `id` or an annotated tag of it.
+    pub async fn tip_of_absent(
+        self: &Arc<Self>,
+        received: &ReceivedPack,
+        tips: Vec<ObjectId>,
+        id: ObjectId,
+    ) -> Result<Option<ObjectId>, GitError> {
+        let scratch = Arc::clone(self);
+        let view = received.view.clone();
+        blocking(move || {
+            let _directory = scratch;
+            let (repo, id, mut buf) = (view.gix(), id.to_string(), Vec::new());
+            Ok(tips.into_iter().find(|tip| {
+                let end = peel_tip(&repo, *tip, &mut HashSet::new(), &mut buf);
+                matches!(end, Err(GitError::MissingObject { oid }) if oid == id)
+            }))
+        })
+        .await
+    }
 }
 
 fn select(
@@ -321,6 +361,7 @@ fn select(
     let mut buf = Vec::new();
     let mut commits = Vec::new();
     let mut blob_tips = HashSet::new();
+    let mut named_blobs = Vec::new();
     for tip in tips {
         stop.check()?;
         match peel_tip(&walk.repo, *tip, &mut walk.visited, &mut buf)? {
@@ -328,6 +369,7 @@ fn select(
             (Kind::Tree, id) => walk.new_entries(id, Vec::new())?,
             (_, id) => {
                 blob_tips.insert(id);
+                named_blobs.push((*tip, id));
             }
         }
     }
@@ -366,6 +408,7 @@ fn select(
         required: AbsentSet::from_unsorted(required),
         excluded: AbsentSet::from_unsorted(excluded),
         special: walk.special,
+        blob_tips: named_blobs,
     })
 }
 

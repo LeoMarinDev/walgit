@@ -1,9 +1,9 @@
-//! A push to a repository with an absent-blob record (D50).
+//! A push to a repository with an absent-blob record (D50) or a contents rule.
 //!
 //! The received pack stays in a private directory until all checks pass. The serving
 //! copy and the store get only the filtered pack. Its record lands in the same CAS.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use gix_hash::ObjectId;
 use tokio::io::AsyncRead;
 use tracing::Instrument;
-use walgit_config::Config;
-use walgit_git::content_rule::{PathList, select_contents};
+use walgit_config::{Config, ContentsConfig};
+use walgit_git::content_rule::{ContentRule, PathList, select_contents};
+use walgit_git::content_test::{RefusalReason, Refusals};
 use walgit_git::live_packs::{LivePack, live_packs};
 use walgit_git::push_filter::{PushScratch, PushSelection, ReceivedPack, in_live_packs};
 use walgit_git::receive::ReceiveCaps;
@@ -37,6 +38,7 @@ const MAX_NAMED: usize = 20;
 pub(crate) const CHANGED: &str = "the repository changed during the push; push again";
 
 const WALK_LIMIT: &str = "the walk through the trees of the push reached the time limit";
+const TEST_LIMIT: &str = "the test of the contents of the push reached the time limit";
 
 /// Parent of the private directories. No owner name can start with a dot.
 pub fn push_dir(cfg: &Config) -> PathBuf {
@@ -67,6 +69,22 @@ fn disconnected(e: GitError) -> Stop {
     }
 }
 
+fn untested(e: GitError) -> Stop {
+    match e {
+        GitError::TimeLimit => Stop::Refused("time_limit", TEST_LIMIT.into()),
+        e => Stop::Refused("connectivity", format!("test of the contents: {e}")),
+    }
+}
+
+/// The results of the content test, which stay correct while the rule stays.
+#[derive(Default)]
+struct Tested {
+    config: Arc<ContentsConfig>,
+    rule: ContentRule,
+    ids: HashSet<ObjectId>,
+    refused: Refusals,
+}
+
 fn object_id(hex: &str) -> Result<ObjectId, Stop> {
     ObjectId::from_hex(hex.as_bytes())
         .map_err(|e| Stop::Refused("connectivity", format!("connectivity: {e}")))
@@ -89,8 +107,8 @@ struct Live<'a> {
     packs: Vec<LivePack>,
 }
 
-/// Everything after the sync for a repository with a record. The arguments and the
-/// result are those of `receive_pack_process`.
+/// Everything after the sync for a repository with a record or a contents rule. The
+/// arguments and the result are those of `receive_pack_process`.
 pub(crate) async fn process(
     st: &AppState,
     handle: &Arc<RepoHandle>,
@@ -139,7 +157,7 @@ impl<'a> Push<'a> {
         let opts = IngestOptions {
             fsck: cfg.wal.fsck_objects,
             max_bytes: Some(cfg.server.max_push_bytes.as_u64()),
-            // A client can have an advertisement from before the record.
+            // A client can have an advertisement from before the record or the rule.
             thin: true,
         };
         let mut received = scratch
@@ -152,6 +170,7 @@ impl<'a> Push<'a> {
         let deadline = Instant::now().checked_add(cfg.content_fetch.timeout);
         let mut first = Some(guard);
         let mut last = None;
+        let mut tested = Tested::default();
         for attempt in 1..=MAX_ATTEMPTS {
             let guard = if let Some(guard) = first.take() {
                 guard
@@ -172,8 +191,25 @@ impl<'a> Push<'a> {
             let opened = scratch.reopen(&mut received, refs, packs);
             opened.await.map_err(internal)?;
             let record = self.handle.load_absent(&manifest).await.map_err(wal_err)?;
-            let record = record
-                .ok_or_else(|| ApiError::Internal("the absent-blob record is gone".into()))?;
+            let record = record.unwrap_or_else(|| {
+                Arc::new(AbsentRecord {
+                    object_format: manifest.object_format.clone(),
+                    blobs: Arc::default(),
+                    refused: Arc::default(),
+                    ranges: Vec::new(),
+                    paths: Vec::new(),
+                })
+            });
+            let config = self.handle.contents_for(&manifest).map_err(wal_err)?;
+            if tested.config != config {
+                tested = Tested {
+                    rule: ContentRule::parse(&config).map_err(internal)?,
+                    config: Arc::clone(&config),
+                    ..Tested::default()
+                };
+            }
+            let paths = PathList::parse(&record.paths).map_err(internal)?;
+            let paths = tested.rule.paths_with(&paths);
 
             let Eval {
                 publish: txn,
@@ -182,9 +218,14 @@ impl<'a> Push<'a> {
             if txn.updates.is_empty() {
                 return Ok(build_report(self.caps, Ok(()), &per_ref).await);
             }
-            let selected = self
-                .select(&scratch, &received, &record, &txn, deadline)
+            let mut selected = self
+                .select(&scratch, &received, &record, &paths, &txn, deadline)
                 .instrument(tracing::info_span!("receive.select"))
+                .await?;
+            // Before the check of the special files: the store does not get a refused one.
+            let refused = self
+                .test(&scratch, &received, &mut selected, &mut tested, deadline)
+                .instrument(tracing::info_span!("receive.contents"))
                 .await?;
             if cfg.wal.fsck_objects {
                 let refusal = scratch.check_special(&received, &selected.special).await;
@@ -192,7 +233,15 @@ impl<'a> Push<'a> {
                     return Err(Stop::Refused("unpack", format!("unpack failed: {e}")));
                 }
             }
-            let next = self.next_record(checksums, &record, &selected);
+            let after = After {
+                record: &record,
+                selected: &selected,
+                refused,
+                paths: &paths,
+                txn: &txn,
+                deadline,
+            };
+            let next = self.next_record(&scratch, &received, checksums, after);
             let next = next.await?;
             let excluded = selected.excluded.len();
             let kept = selected.keep.len();
@@ -224,12 +273,28 @@ impl<'a> Push<'a> {
             let old = record.blobs.as_slice().iter();
             let kept_names = old.filter(|id| next.blobs.contains(id)).count();
             let absent_added = next.blobs.len() - kept_names;
-            let update = AbsentUpdate::new(&manifest, next);
+            let mut new_refused: BTreeMap<RefusalReason, u64> = BTreeMap::new();
+            for (id, refusal) in next.refused.iter() {
+                if !record.refused.contains_key(id) {
+                    *new_refused.entry(refusal.reason).or_default() += 1;
+                }
+            }
+            // Both are off only if the rule went away during the push.
+            let plain = manifest.absent_blobs.is_none() && !config.is_on();
+            let update = AbsentUpdate::new(&manifest, next).tested(config);
             // To the end of this attempt: only the CAS decides about the result.
             let _publish = pause();
-            let published = self
-                .handle
-                .publish_push_with_absent(pack, txn, meta, update, true)
+            let publish = async {
+                if plain {
+                    self.handle.publish_push_synced(pack, txn, meta).await
+                } else {
+                    let publish = self
+                        .handle
+                        .publish_push_with_absent(pack, txn, meta, update, true);
+                    publish.await
+                }
+            };
+            let published = publish
                 .instrument(tracing::info_span!("receive.publish"))
                 .await;
             let published = match published {
@@ -243,6 +308,10 @@ impl<'a> Push<'a> {
                     return Err(wal_err(e).into());
                 }
             };
+            for (reason, count) in &new_refused {
+                metrics::counter!("walgit_contents_refused_total", "reason" => reason.as_str())
+                    .increment(*count);
+            }
             tracing::info!(
                 repo = %self.handle.id(),
                 seq = published.seq,
@@ -254,6 +323,7 @@ impl<'a> Push<'a> {
                 received_bytes = received.received_bytes,
                 result_bytes,
                 ms = started.elapsed().as_millis() as u64,
+                refused = new_refused.values().sum::<u64>(),
                 "receive-pack filtered"
             );
             for (name, result) in published.per_ref {
@@ -351,12 +421,27 @@ impl<'a> Push<'a> {
         scratch: &Arc<PushScratch>,
         received: &ReceivedPack,
         record: &AbsentRecord,
+        paths: &PathList,
         txn: &RefTransaction,
         deadline: Option<Instant>,
     ) -> Result<PushSelection, Stop> {
-        let paths = PathList::parse(&record.paths).map_err(internal)?;
         let selected = scratch.select(received, new_tips(txn)?, paths.clone(), deadline);
-        let selected = selected.await.map_err(disconnected)?;
+        let selected = match selected.await {
+            Ok(selected) => selected,
+            Err(e) => {
+                if let GitError::MissingObject { oid } = &e
+                    && let Ok(id) = ObjectId::from_hex(oid.as_bytes())
+                    && let Some(refusal) = record.refused.get(&id)
+                {
+                    let tip = scratch.tip_of_absent(received, new_tips(txn)?, id);
+                    if let Some(tip) = tip.await.map_err(internal)? {
+                        return Err(refused_tip(txn, &tip, &id, refusal.reason));
+                    }
+                }
+                return Err(disconnected(e));
+            }
+        };
+        let blob_tips = selected.blob_tips;
         let mut keep = selected.keep;
         let mut required = selected.required.as_slice().to_vec();
         let mut excluded = selected.excluded.as_slice().to_vec();
@@ -404,17 +489,58 @@ impl<'a> Push<'a> {
             required,
             excluded: AbsentSet::from_unsorted(excluded),
             special,
+            blob_tips,
         })
     }
 
+    /// Tests the blobs that the store would get, and takes out the refused ones.
+    async fn test(
+        &self,
+        scratch: &Arc<PushScratch>,
+        received: &ReceivedPack,
+        selected: &mut PushSelection,
+        tested: &mut Tested,
+        deadline: Option<Instant>,
+    ) -> Result<Refusals, Stop> {
+        if !tested.rule.tests_contents() {
+            return Ok(Refusals::new());
+        }
+        let blobs = selected.keep.iter();
+        let blobs = blobs.filter(|id| selected.required.contains(id));
+        let new = blobs.filter(|id| !tested.ids.contains(*id));
+        let new: Vec<ObjectId> = new.copied().collect();
+        if !new.is_empty() {
+            let started = Instant::now();
+            let refused = scratch.refused(received, new.clone(), tested.rule.clone(), deadline);
+            let refused = refused.await.map_err(untested)?;
+            tracing::info!(
+                repo = %self.handle.id(),
+                tested = new.len(),
+                refused = refused.len(),
+                ms = started.elapsed().as_millis() as u64,
+                "receive-pack tested the contents"
+            );
+            tested.ids.extend(new);
+            tested.refused.extend(refused);
+        }
+        let refused = tested.refused.iter();
+        let refused = refused.filter(|(id, _)| selected.keep.binary_search(id).is_ok());
+        let refused: Refusals = refused.map(|(id, refusal)| (*id, *refusal)).collect();
+        selected.keep.retain(|id| !refused.contains_key(id));
+        selected.special.retain(|(id, _)| !refused.contains_key(id));
+        Ok(refused)
+    }
+
     /// The record after the push. A required content that neither the push nor a live
-    /// pack has is an error.
+    /// pack has is an error, except if the repository already accepted that it is absent.
     async fn next_record(
         &self,
+        scratch: &Arc<PushScratch>,
+        received: &ReceivedPack,
         live: Vec<ObjectId>,
-        record: &AbsentRecord,
-        selected: &PushSelection,
+        after: After<'_>,
     ) -> Result<AbsentRecord, Stop> {
+        let (record, selected) = (after.record, after.selected);
         let kept = |id: &ObjectId| selected.keep.binary_search(id).is_ok();
         let required = selected.required.as_slice().iter();
         let not_kept: Vec<ObjectId> = required.filter(|id| !kept(id)).copied().collect();
@@ -424,16 +550,93 @@ impl<'a> Push<'a> {
         let stored = in_live_packs(self.handle.local(), live, ids);
         let stored = stored.await.map_err(internal)?;
 
-        let missing: Vec<&ObjectId> = not_kept.iter().filter(|id| !stored.contains(id)).collect();
+        let not_stored = not_kept.iter().filter(|id| !stored.contains(id));
+        let not_stored: AbsentSet = AbsentSet::from_unsorted(not_stored.copied().collect());
+        let refusal = |id: &ObjectId| after.refused.get(id).or_else(|| record.refused.get(id));
+        for (tip, id) in &selected.blob_tips {
+            if let Some(refusal) = refusal(id).filter(|_| not_stored.contains(id)) {
+                return Err(refused_tip(after.txn, tip, id, refusal.reason));
+            }
+        }
+        let missing = not_stored.as_slice().iter();
+        let mut missing: Vec<&ObjectId> = missing.filter(|id| refusal(id).is_none()).collect();
+        if !missing.is_empty() && missing.iter().all(|id| record.blobs.contains(id)) {
+            let before = self.needed_before(scratch, received, &after).await?;
+            missing.retain(|id| !before.contains(*id));
+        }
         if !missing.is_empty() {
             return Err(Stop::Refused("absent_content", missing_text(&missing)));
         }
         let old = record.blobs.as_slice().iter();
-        let stay = old.filter(|id| !selected.required.contains(id));
+        let stay = old.filter(|id| !selected.required.contains(id) || not_stored.contains(id));
         let new = excluded.iter().filter(|id| !stored.contains(id));
+        let new_refused = after.refused.iter().filter(|(id, _)| !stored.contains(id));
+        let new = new.chain(new_refused.clone().map(|(id, _)| id));
         let blobs = AbsentSet::from_unsorted(stay.chain(new).copied().collect());
+        let mut refused = Arc::clone(&record.refused);
+        let new_refused: Refusals = new_refused.map(|(id, refusal)| (*id, *refusal)).collect();
+        if !new_refused.is_empty() {
+            Arc::make_mut(&mut refused).extend(new_refused);
+        }
+        let record = AbsentRecord {
+            refused,
+            ..record.clone()
+        };
         Ok(record.with_blobs(blobs))
     }
+
+    /// The contents that the refs of the push already needed before it, by the present
+    /// paths. An older list of paths can have excluded some of them, and a push cannot
+    /// bring them back: that needs a fetch.
+    async fn needed_before(
+        &self,
+        scratch: &Arc<PushScratch>,
+        received: &ReceivedPack,
+        after: &After<'_>,
+    ) -> Result<HashSet<ObjectId>, Stop> {
+        let mut needed = HashSet::new();
+        for u in &after.txn.updates {
+            if u.old_oid.is_empty() || u.new_oid.is_empty() {
+                continue;
+            }
+            let old = object_id(&u.old_oid)?;
+            let range = after.record.ranges.iter().find(|r| r.name == u.name);
+            let from = range.map_or(Ok(old), |range| object_id(&range.content_from))?;
+            let git_dir = received.view.path().to_path_buf();
+            let (directory, paths) = (Arc::clone(scratch), after.paths.clone());
+            let before = stoppable(after.deadline, move |stop| {
+                let _directory = directory;
+                select_contents(&git_dir, &from, &old, &paths, stop)
+            });
+            match before.await {
+                Ok(before) => needed.extend(before.required.as_slice()),
+                Err(GitError::TimeLimit) => return Err(disconnected(GitError::TimeLimit)),
+                // For example a ref that is not a commit: it permits no absent content.
+                Err(e) => tracing::debug!(name = %u.name, error = %e, "no earlier contents"),
+            }
+        }
+        Ok(needed)
+    }
+}
+
+/// What [`Push::next_record`] compares.
+struct After<'a> {
+    record: &'a AbsentRecord,
+    selected: &'a PushSelection,
+    /// The blobs of the push that failed the test.
+    refused: Refusals,
+    paths: &'a PathList,
+    txn: &'a RefTransaction,
+    deadline: Option<Instant>,
+}
+
+fn refused_tip(txn: &RefTransaction, tip: &ObjectId, id: &ObjectId, reason: RefusalReason) -> Stop {
+    let tip = tip.to_string();
+    let update = txn.updates.iter().find(|u| u.new_oid == tip);
+    let name = update.map_or(tip.as_str(), |u| u.name.as_str());
+    let reason = reason.as_str();
+    let text = format!("{name} points to content that the repository refuses: {id} ({reason})");
+    Stop::Refused("refused_content", text)
 }
 
 fn missing_text(missing: &[&ObjectId]) -> String {

@@ -131,7 +131,8 @@ pub async fn info_refs(
                 let start = buf.len();
                 let cfg = handle.validated_effective_config().map_err(wal_err)?;
                 // D50: a thin pack can have a delta against a blob that is absent here.
-                let guarded = is_receive && handle.manifest().absent_blobs.is_some();
+                let absent = handle.manifest().absent_blobs.is_some() || cfg.contents.is_on();
+                let guarded = is_receive && absent;
                 let extra: &[&str] = if guarded { &["no-thin"] } else { &[] };
                 handle
                     .local()
@@ -1141,7 +1142,9 @@ async fn receive_pack_process(
     principal: &crate::auth::Principal,
     request_id: Option<String>,
 ) -> Result<Vec<u8>, ApiError> {
-    let guarded = _guard.manifest().absent_blobs.is_some();
+    let manifest = _guard.manifest();
+    let rule = handle.contents_for(&manifest).map_err(wal_err)?;
+    let guarded = manifest.absent_blobs.is_some() || rule.is_on();
     // D50: also with `wal.check_connectivity = false`.
     if guarded && txn.updates.iter().any(|u| !u.new_oid.is_empty()) {
         return crate::guarded_push::process(
@@ -1298,9 +1301,9 @@ async fn receive_pack_process(
                 .map(|(n, r)| (n, r.map_err(|e| e.to_string())))
                 .collect(),
         ),
-        // D50: the repository got its first record after the start of this push.
+        // D50: the repository got its first record or a contents rule after the start of this push.
         Err(walgit_wal::WalError::AbsentConflict) => {
-            tracing::warn!(repo = %route_id, "receive-pack: the absent-blob record is new");
+            tracing::warn!(repo = %route_id, "receive-pack: the absent-blob record or the contents rule is new");
             metrics::counter!("walgit_push_refused_total", "reason" => "absent_conflict")
                 .increment(1);
             let txn = walgit_proto::v1::RefTransaction {
