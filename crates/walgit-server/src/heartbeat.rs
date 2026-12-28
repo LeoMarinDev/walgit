@@ -189,4 +189,18 @@ mod tests {
             .expect("the end of the response");
         assert_eq!(bytes, HEARTBEAT);
     }
+
+    /// The client is gone, so the first packet fails during the work.
+    #[tokio::test]
+    async fn a_write_error_does_not_stop_the_work() {
+        let (mut writer, client) = tokio::io::duplex(64);
+        drop(client);
+        let (_, upload) = oneshot::channel();
+        let work = async {
+            sleep(SHORT.every * 3).await;
+            7
+        };
+        let run = with_heartbeat(&mut writer, upload, SHORT, work);
+        assert_eq!(timeout(BOUND, run).await, Ok(7));
+    }
 }
