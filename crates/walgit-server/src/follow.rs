@@ -5,7 +5,7 @@
 //! every `maintenance.follow_interval` the loop fetches the delta of the followed
 //! refs into a scratch repository over the serving copy's objects
 //! (`walgit_git::follow`), and when anything moved runs the `follow` op as a task:
-//! stream the pack through `ingest_pack`, connectivity + fast-forward checks, one
+//! stream the pack through `stage_pack`, connectivity + fast-forward checks, one
 //! `publish_push` — the same PUSH entry receive-pack publishes, `principal =
 //! upstream`. Every other instance picks it up the way it picks up a push (the next
 //! conditional GET of `manifest.pb`); the maintainer's checkpoints fold it
@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::{Instrument, debug, info, warn};
+use walgit_git::staged_pack::stage_dir;
 use walgit_git::{IngestOptions, LocalRepo, RefView, RepoId};
 use walgit_proto::v1::{RefTransaction, RefUpdate};
 
@@ -375,15 +376,16 @@ pub(crate) async fn op(
 
     // Objects: the fetched pack goes through the same ingest as a push (the scratch
     // completed it from our own objects, so it is not thin).
-    let ingested = match &delta.pack {
+    let staged = match &delta.pack {
         Some(p) => {
             let bytes = tokio::fs::metadata(p).await.map_or(0, |m| m.len());
             log(format!("ingesting {bytes} bytes of objects from upstream"));
             let file = tokio::fs::File::open(p)
                 .await
                 .map_err(|e| format!("opening the fetched pack: {e}"))?;
-            local
-                .ingest_pack(
+            let staged = local
+                .stage_pack(
+                    &stage_dir(&cfg.cache.dir),
                     file,
                     IngestOptions {
                         fsck: cfg.wal.fsck_objects,
@@ -392,10 +394,12 @@ pub(crate) async fn op(
                     },
                 )
                 .await
-                .map_err(|e| format!("unpack failed: {e}"))?
+                .map_err(|e| format!("unpack failed: {e}"))?;
+            Some(staged)
         }
         None => None, // a ref moved to objects we already hold (e.g. a rewind)
     };
+    let local = staged.as_ref().map_or(local, |staged| staged.view.clone());
     if cfg.wal.check_connectivity {
         let tips: Vec<gix_hash::ObjectId> = updates
             .iter()
@@ -460,7 +464,7 @@ pub(crate) async fn op(
         .map(|u| (u.name.clone(), u.old_oid.clone(), u.new_oid.clone()))
         .collect();
     let res = handle
-        .publish_push(ingested, txn, meta)
+        .publish_push(staged.as_ref().and_then(|s| s.pack.clone()), txn, meta)
         .await
         .map_err(|e| format!("publish: {e}"))?;
     delta.discard_pack().await;

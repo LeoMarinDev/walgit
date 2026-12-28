@@ -1076,7 +1076,6 @@ impl Fetch<'_> {
         let new_refused = NewRefusals::of(&base.refused, &record.refused);
         totals.refused = new_refused.total();
         let absent = AbsentUpdate::new(&base.manifest, record).tested(config);
-        let pack = self.install(pack).await?;
         Ok(Ready {
             pack,
             txn,
@@ -1154,24 +1153,6 @@ impl Fetch<'_> {
             ranges.push(range);
         }
         Ok(ranges)
-    }
-
-    /// Moves the pack into the serving copy, from which the publisher uploads it.
-    async fn install(&self, pack: Option<IngestedPack>) -> Result<Option<IngestedPack>, Stop> {
-        let Some(mut pack) = pack else {
-            return Ok(None);
-        };
-        // The guard must end before the publish, which waits for all guards.
-        let _guard = self.handle.sync().await?;
-        let local = self.handle.local();
-        let rev = pack.pack_path.with_extension("rev");
-        let extra = if rev.is_file() { vec![rev] } else { Vec::new() };
-        local
-            .install_pack(&pack.pack_path, &pack.idx_path, &extra)
-            .await?;
-        pack.pack_path = local.pack_path(&pack.checksum);
-        pack.idx_path = pack.pack_path.with_extension("idx");
-        Ok(Some(pack))
     }
 
     async fn publish(&self, ready: Ready, totals: &Totals) -> Result<Value, Stop> {

@@ -22,6 +22,7 @@ pub mod receive;
 pub mod remote_access;
 pub mod repair;
 pub mod special_files;
+pub mod staged_pack;
 pub mod stop;
 pub mod upload_gix;
 pub use absent_set::{AbsentMode, AbsentSet};
@@ -36,7 +37,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::content_fetch::blocking;
-use crate::push_filter::{DELETE_ATTEMPTS, DELETE_PAUSE};
+use crate::push_filter::{DELETE_ATTEMPTS, DELETE_PAUSE, ScratchDir};
 use crate::stop::{StopSignal, child_output, pause, stoppable, task_failed};
 pub use gix_hash::{self, ObjectId};
 use gix_object::{FindExt, FindHeader, Kind as ObjKind};
@@ -828,8 +829,18 @@ impl LocalRepo {
     /// second gix walk after a gix write).
     pub async fn ingest_pack<R: AsyncRead + Unpin + Send + 'static>(
         &self,
+        pack: R,
+        opts: IngestOptions,
+    ) -> Result<Option<IngestedPack>, GitError> {
+        self.ingest(pack, opts, None).await
+    }
+
+    /// Installs the pack into the git directory `stage`, or into this repository.
+    async fn ingest<R: AsyncRead + Unpin + Send + 'static>(
+        &self,
         mut pack: R,
         opts: IngestOptions,
+        stage: Option<Arc<ScratchDir>>,
     ) -> Result<Option<IngestedPack>, GitError> {
         let span = tracing::info_span!(
             "git.ingest_pack",
@@ -909,9 +920,15 @@ impl LocalRepo {
             git_ms = 0u64,
             phases = tracing::field::Empty,
         );
-        let indexed = git_index_pack(&files, &self.inner.path, opts.thin, opts.fsck)
-            .instrument(index_span.clone())
-            .await;
+        let indexed = git_index_pack(
+            &files,
+            &self.inner.path,
+            stage.clone(),
+            opts.thin,
+            opts.fsck,
+        )
+        .instrument(index_span.clone())
+        .await;
         files.delete().instrument(span.clone()).await;
         let outcome = indexed?;
         index_span.record("git_ms", outcome.git_ms);
@@ -938,7 +955,9 @@ impl LocalRepo {
                 let _ = std::fs::remove_file(pack_path.with_extension("rev"));
                 return Ok(None);
             }
-            this.refresh()?;
+            if stage.is_none() {
+                this.refresh()?;
+            }
             Ok(Some(IngestedPack {
                 checksum: outcome.checksum,
                 pack_size: std::fs::metadata(&pack_path).map_or(0, |m| m.len()),
@@ -2921,6 +2940,7 @@ struct IndexPackOutcome {
 async fn git_index_pack(
     files: &Arc<IngestFiles>,
     repo_path: &Path,
+    stage: Option<Arc<ScratchDir>>,
     fix_thin: bool,
     fsck: bool,
 ) -> Result<IndexPackOutcome, GitError> {
@@ -2931,7 +2951,11 @@ async fn git_index_pack(
     // It holds the upload open.
     drop(command);
     let (owner, repo) = (Arc::clone(files), repo_path.to_owned());
-    blocking(move || finish_index_pack(&owner.paths, &repo, &output)).await
+    blocking(move || {
+        let target = stage.as_ref().map_or(repo.as_path(), |dir| dir.path());
+        finish_index_pack(&owner.paths, target, &output)
+    })
+    .await
 }
 
 /// Makes the scratch git directory. The upload is stdin, so nothing has to feed the process.
@@ -2988,7 +3012,7 @@ fn index_pack_command(
     Ok(command)
 }
 
-/// Moves the finished files into the repository.
+/// Moves the finished files into the git directory `repo_path`.
 fn finish_index_pack(
     paths: &IngestPaths,
     repo_path: &Path,
@@ -4029,7 +4053,7 @@ mod index_pack_trace_tests {
         let lock = Arc::<tokio::sync::Mutex<()>>::default().lock_owned().await;
         let (files, mut input) = IngestFiles::create(&dest, lock).unwrap();
         input.write_all(&pack).unwrap();
-        let outcome = git_index_pack(&files, &dest, false, true).await;
+        let outcome = git_index_pack(&files, &dest, None, false, true).await;
         let outcome = outcome.expect("index-pack");
         assert!(outcome.object_count > 0);
         assert!(outcome.git_ms > 0, "expected a phase: {}", outcome.phases);

@@ -5566,8 +5566,8 @@ async fn a_push_that_loses_against_its_own_commit_stores_no_second_pack() {
     assert!(events[1].contains(second), "{events:?}");
 }
 
-/// A push of `first` loses its ref on a host, so its pack stays there and no manifest
-/// names it. Then a push of `tip` leaves out `lost`, which only this pack has.
+/// A push of `first` loses its ref on a host and leaves no pack there. A crash can leave
+/// one, so the test adds it. Then a push of `tip` leaves out `lost`, which only this pack has.
 async fn push_after_a_lost_push(src: &Source, name: &str, first: &str, tip: &str, lost: &str) {
     let server = front_with(|_| {}).await;
     drop(repo_without_images(&server, src, name).await);
@@ -5592,6 +5592,11 @@ async fn push_after_a_lost_push(src: &Source, name: &str, first: &str, tip: &str
     let copy = step("open", state.registry.open(&id)).await.unwrap();
     let sibling = server.start_sibling_with(|c| c.cache.mode = walgit_config::CacheMode::Disk);
     let sibling = step("start sibling", sibling).await.unwrap();
+    assert!(!has(&objects(&copy), lost));
+    let hidden = format!("^{}", src.c3);
+    let args = ["rev-list", "--objects", "--no-object-names", first, &hidden];
+    let ids = git(src.dir.path(), &args, "");
+    leave_pack(&copy, src, &ids.lines().collect::<Vec<_>>()).await;
     assert!(has(&objects(&copy), lost));
     let fresh = open(&sibling, name).await;
     assert!(!has(&objects(&fresh), lost));
@@ -6025,6 +6030,8 @@ async fn a_thin_pack_is_stored_with_its_bases() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_deletes_the_push_directories_of_a_crashed_process() {
     let server = front_with(|cfg| {
+        let old = cfg.cache.dir.join(".ingest/pack-old");
+        std::fs::create_dir_all(old).unwrap();
         for name in ["push-old", "other"] {
             let old = cfg.cache.dir.join(".push").join(name);
             std::fs::create_dir_all(&old).unwrap();
@@ -6034,6 +6041,7 @@ async fn a_start_deletes_the_push_directories_of_a_crashed_process() {
     .await;
     let parent = server.state.cfg.cache.dir.join(".push");
     assert!(!parent.join("push-old").exists());
+    assert!(!server.state.cfg.cache.dir.join(".ingest/pack-old").exists());
     assert!(parent.join("other/raw.pack").exists());
 }
 
@@ -9067,4 +9075,70 @@ async fn a_rule_that_changes_during_a_push_tests_the_contents_again() {
     assert_eq!(value["binary"], json!(true), "{value}");
     assert!(value.get("contents").is_none(), "{value}");
     assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+/// The host at `base` gives the same answers as a host that never had the content.
+async fn assert_not_served(base: &str, tip: &str, id: &str, size: u64) {
+    let branch = WS.strip_prefix("refs/heads/").unwrap();
+    for at in [tip, branch] {
+        for query in ["", "?raw"] {
+            let url = format!("{base}/o/r/api/blob/{at}/x.txt{query}");
+            let answer = step("read blob", reqwest::get(&url)).await.unwrap();
+            assert_eq!(answer.status(), 200, "{url}");
+            assert_eq!(answer.headers()["cache-control"], "no-store", "{url}");
+            assert!(!answer.headers().contains_key("etag"), "{url}");
+            let value: Value = answer.json().await.unwrap();
+            assert_eq!(value["too_large"], json!(true), "{url}: {value}");
+            assert_eq!(value["size"], json!(size), "{url}: {value}");
+            assert!(value.get("contents").is_none(), "{url}: {value}");
+        }
+        let url = format!("{base}/o/r/api/tree/{at}");
+        let answer = step("read tree", reqwest::get(&url)).await.unwrap();
+        let value: Value = answer.json().await.unwrap();
+        let entries = value["entries"].as_array().unwrap();
+        let entry = entries.iter().find(|e| e["name"] == "x.txt").unwrap();
+        assert_eq!(entry["size"], json!(-1), "{url}: {value}");
+    }
+    for version in ["protocol.version=2", "protocol.version=0"] {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "--bare", "."], "");
+        let mut command = tokio::process::Command::new("git");
+        command.current_dir(dir.path());
+        command.args(["-c", version, "fetch", "-q", &format!("{base}/o/r"), id]);
+        let out = step("fetch", command.output()).await.unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{version}: {text}");
+        assert!(text.contains("not our ref"), "{version}: {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_of_a_push_does_not_serve_a_refused_content() {
+    let src = source();
+    let long = "a line of the text\n".repeat(20);
+    let tip = commit_files(&src, &src.c3, &[("x.txt", Some(&long))]);
+    let id = blob(&src, &tip, "x.txt");
+    let body = push_body(&[(WS, "", &tip)], &pack_without(&src, &tip, &src.c3, &[]));
+    for first in [None, Some("max_file_bytes = 1000")] {
+        let (server, handle) = front_with_rule(&src, |_| {}).await;
+        if let Some(rule) = first {
+            set_rule(&server, rule).await;
+        }
+        let (_state, link, base, _cache) = counted(&server).await;
+        let gate = link.gate_next("put", keys::MANIFEST);
+        let rule = async {
+            step("publish", gate.entered()).await;
+            set_rule(&server, "max_file_bytes = 100").await;
+            gate.release();
+        };
+        let (report, ()) = tokio::join!(send_push(&base, "r", body.clone()), rule);
+        if first.is_some() {
+            assert_ok(&report, WS);
+        } else {
+            assert!(report.contains("push again"), "{report}");
+            assert_ok(&send_push(&base, "r", body.clone()).await, WS);
+        }
+        assert_eq!(refused(&handle).await, [(id.clone(), "too_large", 380)]);
+        assert_not_served(&base, &tip, &id, 380).await;
+    }
 }

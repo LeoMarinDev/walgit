@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex as PLMutex, RwLock as PLRwLock};
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc};
 use tracing::Instrument;
+use walgit_git::staged_pack::{HeldPack, stage_dir};
 use walgit_git::stop::task_failed;
 use walgit_git::{LocalRepo, RepoId};
 use walgit_proto::v1::Manifest;
@@ -1459,6 +1460,14 @@ impl RepoHandle {
                 "a push pack requires a nonempty ref transaction".into(),
             ));
         }
+        // The caller can go away before the publish ends, and its files with it.
+        let pack = match pack {
+            Some(pack) => {
+                let parent = stage_dir(&self.cfg.cache.dir);
+                Some(HeldPack::new(&self.local, &parent, pack).await?)
+            }
+            None => None,
+        };
         let sender = self.get_or_init_publisher()?;
         self.publish_waiters.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();

@@ -87,6 +87,7 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use walgit_git::content_fetch::FETCH_PREFIX;
 use walgit_git::push_filter::PUSH_PREFIX;
 use walgit_git::remote_access::{ACCESS_PREFIX, clear_leftovers};
+use walgit_git::staged_pack;
 use walgit_store::DynStore;
 
 use crate::error::ApiError;
@@ -143,6 +144,10 @@ impl AppState {
         let push_dir = guarded_push::push_dir(&cfg);
         if let Err(e) = clear_leftovers(&push_dir, PUSH_PREFIX).await {
             tracing::warn!(error = %e, dir = %push_dir.display(), "old push files stay");
+        }
+        let stage_dir = staged_pack::stage_dir(&cfg.cache.dir);
+        if let Err(e) = clear_leftovers(&stage_dir, staged_pack::STAGE_PREFIX).await {
+            tracing::warn!(error = %e, dir = %stage_dir.display(), "old received packs stay");
         }
         let audit_dir = audit_view::audit_dir(&cfg);
         if let Err(e) = clear_leftovers(&audit_dir, audit_view::AUDIT_PREFIX).await {

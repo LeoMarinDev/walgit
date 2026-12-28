@@ -56,6 +56,11 @@ impl LocalRepo {
   pub struct IngestOptions { pub fsck: bool, pub max_bytes: Option<u64>, pub thin: bool }
   pub struct IngestedPack { pub checksum: gix_hash::ObjectId, pub pack_path: PathBuf, pub idx_path: PathBuf,
       pub pack_size: u64, pub idx_size: u64, pub object_count: u64 }
+  /// As ingest_pack, but the pack stays in a private directory below `parent`. The serving copy does not change.
+  pub async fn stage_pack(&self, parent: &Path, pack: impl AsyncRead, opts: IngestOptions) -> Result<StagedPack, GitError>;
+  pub struct StagedPack { pub view: LocalRepo, pub pack: Option<IngestedPack>, .. }  // view: the pack and the serving copy
+  /// Links a pack that the manifest names into objects/pack/. The source stays. Blocks, and does not refresh.
+  pub fn adopt_pack(&self, pack: &IngestedPack) -> Result<(), GitError>;
   /// Atomically move downloaded files into objects/pack/ (rename), then refresh.
   pub async fn install_pack(&self, pack: &Path, idx: &Path, extra: &[PathBuf]) -> Result<(), GitError>;
   /// Delete .pack/.idx/.rev/.bitmap. Caller guarantees no readers (wal holds a lock).
@@ -222,8 +227,6 @@ pub mod push_filter {  // a pushed pack without the contents that a path list ex
     /// A pack with exactly the objects of `keep`. Uses the files of `last` again if its list is equal.
     pub async fn filter(self: &Arc<Self>, received: &ReceivedPack, keep: Vec<ObjectId>, last: Option<FilteredPack>)
         -> Result<FilteredPack, GitError>;
-    /// The only step that changes the serving copy. The caller does all checks of the push before it.
-    pub async fn install(self: &Arc<Self>, result: &FilteredPack) -> Result<Option<IngestedPack>, GitError>;
   }
   pub struct ReceivedPack { pub view: LocalRepo, pub received_bytes: u64, .. }  // sent(): without the bases of a thin pack
   /// `excluded` and `special` also have blobs that the client did not send.
@@ -338,12 +341,12 @@ impl RepoHandle {
   pub async fn refs_and_manifest(&self) -> Result<(Arc<RefSnapshotData>, Arc<Manifest>), WalError>;
   /// Force full re-materialize from store (repair).
   pub async fn rematerialize(&self) -> Result<(), WalError>;
-  /// Publish a push. `pack` was produced by LocalRepo::ingest_pack on this handle's local repo (already on
-  /// disk). Steps: upload pack+idx to wal/<sha>.{pack,idx} (skip if exists) ‖ verify txn old values against
+  /// Publish a push. `pack` is on the disk, in a private directory or in this handle's local repo. The publisher
+  /// links it, and the local repo gets it only after the CAS. Steps: upload pack+idx to wal/<sha>.{pack,idx} (skip if exists) ‖ verify txn old values against
   /// synced refs; then CAS: append LogEntry to log (new segment object per batch on regional buckets),
   /// cas_update manifest (head_seq+1, packs+=, log_segments+=); on PreconditionFailed: re-sync, re-verify
   /// old values (RefConflict per ref → whole push rejected unless !atomic and per-ref reporting), retry.
-  /// Then apply refs locally. Coalesces concurrent publishes on this handle (wal.batch_window/max_batch).
+  /// Then adopt the packs and apply refs locally. Coalesces concurrent publishes on this handle (wal.batch_window/max_batch).
   /// A failed batch gives each of its pushes an error of the same type. `Retry`: other writers won each attempt and
   /// nothing landed (HTTP 503). `CommitUnknown`: the manifest CAS can have landed or can still land (HTTP 500).
   pub async fn publish_push(&self, pack: Option<IngestedPack>, txn: RefTransaction, meta: HashMap<String,String>)

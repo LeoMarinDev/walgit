@@ -20,6 +20,7 @@ use crate::content_test::{Refusals, refused_contents};
 use crate::live_packs::{LivePack, empty_dir, link_live_packs};
 use crate::remote_access::{PrivateDir, base_command, base_command_in};
 use crate::special_files::{self, SpecialFiles};
+use crate::staged_pack::link_files;
 use crate::stop::{StopSignal, child_output, pause, stoppable};
 use crate::{
     AbsentSet, GitError, IngestOptions, IngestedPack, Inner, LocalRepo, RefSnapshotData,
@@ -35,17 +36,28 @@ const MAX_TREE_DEPTH: usize = 2048;
 pub(crate) const DELETE_ATTEMPTS: usize = 10;
 pub(crate) const DELETE_PAUSE: Duration = Duration::from_millis(100);
 
-/// Private directory of one push. Drop deletes it. Each blocking closure owns a clone of
-/// the `Arc`, so the directory stays until the last of them ends.
-pub struct PushScratch {
+/// A private directory. Drop deletes it. Each blocking closure that writes into it owns
+/// its `Arc`, so the directory stays until the last of them ends.
+pub(crate) struct ScratchDir {
     /// None only during the drop.
     dir: Option<PrivateDir>,
-    root: PathBuf,
-    git: PathBuf,
-    serving: LocalRepo,
+    path: PathBuf,
 }
 
-impl Drop for PushScratch {
+impl ScratchDir {
+    pub(crate) fn new(dir: PrivateDir) -> Self {
+        Self {
+            path: dir.path().to_path_buf(),
+            dir: Some(dir),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
     fn drop(&mut self) {
         let Some(dir) = self.dir.take() else {
             return;
@@ -58,6 +70,14 @@ impl Drop for PushScratch {
             Err(_) => delete(dir),
         }
     }
+}
+
+/// Private directory of one push. Each blocking closure owns a clone of the `Arc`.
+pub struct PushScratch {
+    _dir: ScratchDir,
+    root: PathBuf,
+    git: PathBuf,
+    serving: LocalRepo,
 }
 
 /// A killed `git` can still end one system call, so the first delete can fail.
@@ -85,7 +105,7 @@ impl PushScratch {
         let dir = blocking(move || Ok(PrivateDir::create(&parent, PUSH_PREFIX)?)).await?;
         let scratch = Arc::new(Self {
             root: dir.path().to_path_buf(),
-            dir: Some(dir),
+            _dir: ScratchDir::new(dir),
             git: git.to_path_buf(),
             serving: serving.clone(),
         });
@@ -237,26 +257,35 @@ impl PushScratch {
 
     /// A repository of this directory with these refs.
     fn open_view(&self, path: PathBuf, refs: Arc<RefSnapshotData>) -> Result<LocalRepo, GitError> {
-        let tsr = gix::ThreadSafeRepository::open(&path).map_err(ge)?;
-        let cached = RefsCached {
-            key: refs_key(&path, 0),
-            data: refs,
-            pending: Vec::new(),
-        };
-        Ok(LocalRepo {
-            inner: Arc::new(Inner {
-                id: self.serving.inner.id.clone(),
-                path,
-                format: self.serving.inner.format,
-                tsr: parking_lot::Mutex::new(tsr),
-                ingest_lock: Arc::default(),
-                refs_cache: parking_lot::Mutex::new(Some(cached)),
-                refs_gen: std::sync::atomic::AtomicU64::new(0),
-                refs_parses: std::sync::atomic::AtomicU64::new(0),
-                segmented_midx: std::sync::atomic::AtomicBool::new(false),
-            }),
-        })
+        view_with_refs(&self.serving, path, refs)
     }
+}
+
+/// The repository at `path` with these refs. It has the name and the format of `serving`.
+pub(crate) fn view_with_refs(
+    serving: &LocalRepo,
+    path: PathBuf,
+    refs: Arc<RefSnapshotData>,
+) -> Result<LocalRepo, GitError> {
+    let tsr = gix::ThreadSafeRepository::open(&path).map_err(ge)?;
+    let cached = RefsCached {
+        key: refs_key(&path, 0),
+        data: refs,
+        pending: Vec::new(),
+    };
+    Ok(LocalRepo {
+        inner: Arc::new(Inner {
+            id: serving.inner.id.clone(),
+            path,
+            format: serving.inner.format,
+            tsr: parking_lot::Mutex::new(tsr),
+            ingest_lock: Arc::default(),
+            refs_cache: parking_lot::Mutex::new(Some(cached)),
+            refs_gen: std::sync::atomic::AtomicU64::new(0),
+            refs_parses: std::sync::atomic::AtomicU64::new(0),
+            segmented_midx: std::sync::atomic::AtomicBool::new(false),
+        }),
+    })
 }
 
 /// What a push brings for its permitted tips.
@@ -594,7 +623,7 @@ impl PushScratch {
 
     async fn link_result(self: &Arc<Self>, pack: IngestedPack) -> Result<IngestedPack, GitError> {
         let scratch = Arc::clone(self);
-        blocking(move || link_pack(&pack, &scratch.result_dir().join("objects/pack"))).await
+        blocking(move || link_files(&pack, &scratch.result_dir().join("objects/pack"))).await
     }
 
     async fn pack_objects(self: &Arc<Self>, keep: &[ObjectId]) -> Result<IngestedPack, GitError> {
@@ -632,35 +661,6 @@ impl PushScratch {
         })
         .await
     }
-
-    /// Gives the filtered pack to the serving copy. `result` stays valid.
-    pub async fn install(
-        self: &Arc<Self>,
-        result: &FilteredPack,
-    ) -> Result<Option<IngestedPack>, GitError> {
-        let Some(pack) = result.pack.clone() else {
-            return Ok(None);
-        };
-        let links = self.root.join("links");
-        let scratch = Arc::clone(self);
-        let linked = blocking(move || {
-            let _directory = scratch;
-            // A rename onto a link of the same file leaves its source behind.
-            empty_dir(&links)?;
-            link_pack(&pack, &links)
-        })
-        .await?;
-        let rev = [linked.pack_path.with_extension("rev")];
-        self.serving
-            .install_pack(&linked.pack_path, &linked.idx_path, &rev)
-            .await?;
-        let pack_path = self.serving.pack_path(&linked.checksum);
-        Ok(Some(IngestedPack {
-            idx_path: pack_path.with_extension("idx"),
-            pack_path,
-            ..linked
-        }))
-    }
 }
 
 /// The IDs of `ids` that a pack of `live` has. It asks the local indexes of these packs
@@ -696,22 +696,6 @@ pub async fn in_live_packs(
         Ok(AbsentSet::from_unsorted(found))
     })
     .await
-}
-
-/// Links the three files of a pack into `dir`.
-fn link_pack(pack: &IngestedPack, dir: &Path) -> Result<IngestedPack, GitError> {
-    let pack_path = dir.join(format!("pack-{}.pack", pack.checksum));
-    for extension in ["pack", "idx", "rev"] {
-        std::fs::hard_link(
-            pack.pack_path.with_extension(extension),
-            pack_path.with_extension(extension),
-        )?;
-    }
-    Ok(IngestedPack {
-        idx_path: pack_path.with_extension("idx"),
-        pack_path,
-        ..pack.clone()
-    })
 }
 
 fn checked(out: std::process::Output, name: &str) -> Result<Vec<u8>, GitError> {

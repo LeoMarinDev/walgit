@@ -816,7 +816,6 @@ async fn a_push_without_objects_gives_no_pack() {
         assert!(received.sent().is_empty() && selection.keep.is_empty());
         assert!(selection.required.is_empty() && selection.excluded.is_empty());
         assert!(result.pack().is_none());
-        assert!(scratch.install(&result).await.unwrap().is_none());
     }
 }
 
@@ -933,7 +932,7 @@ async fn the_views_see_only_the_live_packs() {
 }
 
 #[tokio::test]
-async fn install_gives_only_the_filtered_pack_to_the_serving_copy() {
+async fn adopt_gives_only_the_filtered_pack_to_the_serving_copy() {
     let (src, base, store) = small_store().await;
     let before = pack_files(&store.repo);
     let (txt, png) = (blob(&src, "new text"), blob(&src, "new png"));
@@ -944,11 +943,13 @@ async fn install_gives_only_the_filtered_pack_to_the_serving_copy() {
     let (_, selection, result) = filtered(&scratch, src.pack_ids(&ids), &tip).await;
     assert!(!store.repo.has_object(&oid(&txt)));
 
-    // A later attempt can install the same pack again. The second leaves its links
-    // behind, which the third must not see.
-    for _ in 0..3 {
-        let pack = scratch.install(&result).await.unwrap().unwrap();
-        assert_eq!(pack.pack_path, store.repo.pack_path(&pack.checksum));
+    // A second push can bring the same pack.
+    for _ in 0..2 {
+        let mut pack = result.pack().unwrap().clone();
+        store.repo.adopt_pack(&pack).unwrap();
+        store.repo.refresh().unwrap();
+        pack.pack_path = store.repo.pack_path(&pack.checksum);
+        pack.idx_path = pack.pack_path.with_extension("idx");
         assert_eq!(pack.object_count, 3);
         let size = |path: &Path| std::fs::metadata(path).unwrap().len();
         assert_eq!(size(&pack.pack_path), pack.pack_size);

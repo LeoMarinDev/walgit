@@ -377,9 +377,9 @@ impl AbsentBatch {
         let Some(base_seq) = usable.map(|update| update.base_seq).min() else {
             return Ok(state);
         };
-        for pack in batch.iter().filter_map(|req| req.pack.as_ref()) {
-            let descriptor = pack_ref_from_ingested(pack, 0);
-            let index = open_index(handle, pack.idx_path.clone(), &descriptor).await?;
+        for held in batch.iter().filter_map(|req| req.pack.as_ref()) {
+            let descriptor = pack_ref_from_ingested(&held.pack, 0);
+            let index = open_index(handle, held.pack.idx_path.clone(), &descriptor).await?;
             state.own.insert(descriptor.checksum, index);
         }
         let newer = manifest.packs.iter().filter(|pack| pack.seq > base_seq);
@@ -422,7 +422,7 @@ impl AbsentBatch {
     /// Accepts a request without a conflict. Returns whether it changes the record.
     /// At most one request of an attempt does, because each later one conflicts.
     pub(crate) async fn apply(&mut self, req: &PublishRequest) -> Result<bool, WalError> {
-        let own = req.pack.as_ref().map(|pack| pack.checksum.to_string());
+        let own = req.pack.as_ref().map(|held| held.pack.checksum.to_string());
         self.landed
             .extend(own.and_then(|id| self.own.get(&id).cloned()));
         let Some(update) = &req.absent else {

@@ -288,10 +288,12 @@ impl<'a> Push<'a> {
                 .instrument(tracing::info_span!("receive.connectivity"))
                 .await
                 .map_err(disconnected)?;
-            let pack = scratch.install(&filtered).await.map_err(internal)?;
+            // The publisher gives it to the serving copy after the CAS.
+            let pack = filtered.pack().cloned();
             let result_bytes = pack.as_ref().map_or(0, |pack| pack.pack_size);
             // It reads the packs, so it comes before the release of the guard.
-            let txn = local.fill_peeled_async(txn).await.map_err(internal)?;
+            let txn = filtered.view.fill_peeled_async(txn).await;
+            let txn = txn.map_err(internal)?;
             // A guard that stays blocks no publish, but it delays the delete of replaced packs.
             drop(guard);
 

@@ -11,6 +11,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use tokio::io::AsyncReadExt;
+use walgit_git::staged_pack::stage_dir;
 use walgit_git::stop::{pause, stoppable, task_failed, watched};
 
 use crate::AppState;
@@ -1176,14 +1177,15 @@ async fn receive_pack_process(
         thin: true,
     };
     let local = handle.local().clone();
-    let ingest = local
-        .ingest_pack(pack_reader, opts)
+    // The serving copy gets the pack only after the CAS: a contents rule can still refuse it.
+    let parent = stage_dir(&st.cfg.cache.dir);
+    let staged = local
+        .stage_pack(&parent, pack_reader, opts)
         .instrument(tracing::info_span!("receive.ingest"))
         .await;
-
-    let unpack_err: Option<String> = match &ingest {
-        Ok(_) => None,
-        Err(e) => Some(format!("unpack failed: {e}")),
+    let (local, unpack_err) = match &staged {
+        Ok(staged) => (staged.view.clone(), None),
+        Err(e) => (local, Some(format!("unpack failed: {e}"))),
     };
 
     // Every pushed tip must exist before anything is published, pack or no
@@ -1283,10 +1285,7 @@ async fn receive_pack_process(
     drop(_guard);
     let meta = push_meta(&caps, principal, &txn, &request_id);
     let updates = txn.updates.clone();
-    let pack_ref = match ingest {
-        Ok(Some(p)) => Some(p),
-        _ => None,
-    };
+    let pack_ref = staged.as_ref().ok().and_then(|staged| staged.pack.clone());
     // From here, only the CAS decides about the result, so nothing may stop this push.
     let _publish = pause();
     let publish = handle

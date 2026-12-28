@@ -52,6 +52,7 @@ use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument;
 use walgit_config::ContentsConfig;
+use walgit_git::staged_pack::HeldPack;
 use walgit_git::{IngestedPack, PackInfo};
 use walgit_proto::keys;
 use walgit_proto::v1::PackKind;
@@ -68,7 +69,7 @@ pub struct PublishResult {
 
 /// Request sent to the single-flight publisher.
 pub(crate) struct PublishRequest {
-    pub(crate) pack: Option<IngestedPack>,
+    pub(crate) pack: Option<HeldPack>,
     pub(crate) txn: RefTransaction,
     pub(crate) meta: HashMap<String, String>,
     /// True when receive-pack already performed the request freshness check.
@@ -771,8 +772,8 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                 .enumerate()
             {
                 let seq = first_seq + offset as u64;
-                let pack_ref = req.pack.as_ref().map(|p| {
-                    let mut descriptor = pack_ref_from_ingested(p, seq);
+                let pack_ref = req.pack.as_ref().map(|held| {
+                    let mut descriptor = pack_ref_from_ingested(&held.pack, seq);
                     descriptor.published_at = Some(published_at);
                     descriptor
                 });
@@ -800,7 +801,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         let upload_futures = accepted.filter_map(|(req, _)| {
             req.pack
                 .as_ref()
-                .map(|pack| upload_pack(&handle.store, pack))
+                .map(|held| upload_pack(&handle.store, &held.pack))
         });
         let pack_uploads = async move {
             for result in futures::future::join_all(upload_futures).await {
@@ -982,8 +983,19 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                     }
                 } else if committed.head_seq == last_seq && applied_seq < last_seq {
                     let valid = batch.iter().zip(&verified).filter(|(_, v)| v.valid);
-                    let txns: Vec<RefTransaction> = valid.map(|(req, _)| req.txn.clone()).collect();
+                    let (txns, packs): (Vec<RefTransaction>, Vec<_>) = valid
+                        .map(|(req, _)| {
+                            let pack = req.pack.as_ref().map(|held| held.pack.clone());
+                            (req.txn.clone(), pack)
+                        })
+                        .unzip();
                     let write = move |handle: &RepoHandle| {
+                        // Only now: a reader sees each pack of the local copy, and the CAS
+                        // could still refuse the contents. The refs need the packs.
+                        for pack in packs.iter().flatten() {
+                            handle.local.adopt_pack(pack)?;
+                        }
+                        handle.local.refresh()?;
                         for txn in &txns {
                             if let Err(e) = handle.local.apply_ref_txn(txn, false) {
                                 tracing::warn!(repo = %handle.id, seq = last_seq, error = %e, "published (CAS ok), but applying the ref txn to the local copy failed; the next sync replays it");
