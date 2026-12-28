@@ -25,6 +25,8 @@ struct Front {
     addr: SocketAddr,
     /// The path of an object that is larger than the socket buffers.
     path: String,
+    /// Keeps the port for `serve`.
+    _port: TcpSocket,
     _cache: tempfile::TempDir,
 }
 
@@ -39,8 +41,13 @@ async fn front(server: &Server, tls: TlsMode) -> Result<Front> {
     let put = reqwest::Client::new().put(url).body(body).send().await?;
     assert!(put.status().is_success(), "put: {}", put.status());
 
-    // `serve` does not report its address, so find a free port first.
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    // `serve` does not report its address, so find a free port first. This socket does not
+    // listen: a new child process has a copy of it until its exec, and a client that connects
+    // to a copy that listens gets a reset.
+    let port = TcpSocket::new_v4()?;
+    port.set_reuseaddr(true)?;
+    port.bind("127.0.0.1:0".parse()?)?;
+    let addr = port.local_addr()?;
     let cache = tempfile::tempdir()?;
     let mut cfg = (*server.state.cfg).clone();
     cfg.cache.dir = cache.path().to_path_buf();
@@ -54,6 +61,7 @@ async fn front(server: &Server, tls: TlsMode) -> Result<Front> {
         state,
         addr,
         path,
+        _port: port,
         _cache: cache,
     })
 }
