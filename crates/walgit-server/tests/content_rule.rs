@@ -4977,6 +4977,58 @@ async fn a_filtered_push_needs_one_more_request_for_a_new_name() {
     assert!(plain[1] <= 7, "{used:?}");
 }
 
+/// The store refuses the log slot of a push for now. Nothing landed, so both push paths
+/// ask the client to come back, and the same push then lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_that_the_store_refuses_for_now_can_come_back() {
+    let src = source();
+    let (server, _handle) = front_without_images(&src, |_| {}).await;
+    let put = server.put_repo("o", "plain");
+    step("put repo", put).await.unwrap();
+    let spec = format!("{}:{MAIN}", src.c3);
+    push(&src, &server.repo_url("o", "plain"), &[&spec]).unwrap();
+    let (state, link, base, _cache) = counted(&server).await;
+
+    let first = commit_files(&src, &src.c3, &[("b.txt", Some("first\n"))]);
+    let second = commit_files(&src, &first, &[("b.txt", Some("second\n"))]);
+    let pack = pack_without(&src, &first, &src.c3, &[]);
+    let next = push_body(
+        &[(WS, &first, &second)],
+        &pack_without(&src, &second, &first, &[]),
+    );
+    for (name, guarded) in [("plain", false), ("r", true)] {
+        let report = send_push(&base, name, push_body(&[(WS, "", &first)], &pack)).await;
+        assert!(report.contains(&format!("ok {WS}")), "{name}: {report}");
+        let id = RepoId::new("o", name).unwrap();
+        let handle = state.registry.open(&id).await.unwrap();
+        // It selects the push path.
+        assert_eq!(handle.manifest().absent_blobs.is_some(), guarded, "{name}");
+
+        let plan = FaultPlan {
+            p_err_before: 1.0,
+            ..Default::default()
+        };
+        link.set(plan.with_only(&["log/"]));
+        // Without a side band, the status comes after the publish.
+        let request = push_request(&base, name, next.clone());
+        let answer = step("refused push", request.send()).await.unwrap();
+        link.heal();
+        let status = answer.status().as_u16();
+        let retry = answer.headers().get("retry-after").cloned();
+        let text = step("read body", answer.text()).await.unwrap();
+        assert_eq!(status, 503, "{name}: {text}");
+        assert_eq!(retry.unwrap(), "15", "{name}");
+        // The publish failed, and no earlier step.
+        assert!(
+            text.contains("before put") && text.contains("log/"),
+            "{name}: {text}"
+        );
+
+        let report = send_push(&base, name, next.clone()).await;
+        assert!(report.contains(&format!("ok {WS}")), "{name}: {report}");
+    }
+}
+
 /// Sends a push up to the middle of its pack, and later the rest.
 struct HalfPush {
     stream: tokio::net::TcpStream,
