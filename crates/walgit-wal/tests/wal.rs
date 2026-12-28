@@ -3653,3 +3653,124 @@ async fn a_repo_delete_continues_without_its_caller() {
     assert_eq!(objects_left(&truth).await, 0, "the delete stopped");
     assert!(!id.local_dir(cache.path()).exists());
 }
+
+#[tokio::test]
+async fn a_repo_delete_counts_only_failures_in_a_row() {
+    use walgit_store::fault::FaultPlan;
+    use walgit_store::{ObjectStoreExt, PutMode};
+    let cache = tempfile::tempdir().unwrap();
+    let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
+    let id = repo_id("o", "gone");
+    for name in ["x/4", "x/5"] {
+        let key = format!("{}{name}", id.store_prefix());
+        let put = truth.put_bytes(&key, b"x".to_vec(), PutMode::Create);
+        put.await.unwrap();
+    }
+    let plan = FaultPlan {
+        p_err_after: 1.0,
+        ..Default::default()
+    };
+    // One failure more than the limit in a row, with a success between them.
+    link.set(plan.with_only(&["x/1", "x/3", "x/5"]));
+    let deleted = tokio::time::timeout(STEP, registry.delete(&id)).await;
+    deleted.unwrap().unwrap();
+    assert_eq!(objects_left(&truth).await, 0);
+    let lost = &link.stats().err_after;
+    assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 3);
+}
+
+type Answer<'a, T> = futures::future::BoxFuture<'a, walgit_store::Result<T>>;
+
+/// Refuses each delete of `x/2` and counts them. This crate has no `async-trait`, so the
+/// methods have their expanded form.
+struct Refusing {
+    inner: Arc<MemoryStore>,
+    refused: std::sync::atomic::AtomicUsize,
+}
+
+impl ObjectStore for Refusing {
+    fn backend(&self) -> &'static str {
+        "refusing"
+    }
+    fn get<'s, 'k, 'f>(
+        &'s self,
+        key: &'k str,
+        opts: walgit_store::GetOptions,
+    ) -> Answer<'f, walgit_store::GetResult>
+    where
+        's: 'f,
+        'k: 'f,
+    {
+        self.inner.get(key, opts)
+    }
+    fn head<'s, 'k, 'f>(&'s self, key: &'k str) -> Answer<'f, Option<walgit_store::ObjectMeta>>
+    where
+        's: 'f,
+        'k: 'f,
+    {
+        self.inner.head(key)
+    }
+    fn put<'s, 'k, 'f>(
+        &'s self,
+        key: &'k str,
+        body: walgit_store::PutBody,
+        opts: walgit_store::PutOptions,
+    ) -> Answer<'f, walgit_store::ObjectMeta>
+    where
+        's: 'f,
+        'k: 'f,
+    {
+        self.inner.put(key, body, opts)
+    }
+    fn delete<'s, 'k, 'f>(
+        &'s self,
+        key: &'k str,
+        if_version: Option<walgit_store::Version>,
+    ) -> Answer<'f, ()>
+    where
+        's: 'f,
+        'k: 'f,
+    {
+        if key.ends_with("x/2") {
+            let count = &self.refused;
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let error = walgit_store::StoreError::other(std::io::Error::other("denied"));
+            return Box::pin(async { Err(error) });
+        }
+        self.inner.delete(key, if_version)
+    }
+    fn list(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+    ) -> walgit_store::BoxStream<'static, walgit_store::Result<walgit_store::ObjectMeta>> {
+        self.inner.list(prefix, start_after)
+    }
+    fn list_prefixes<'s, 'k, 'f>(&'s self, prefix: &'k str) -> Answer<'f, Vec<String>>
+    where
+        's: 'f,
+        'k: 'f,
+    {
+        self.inner.list_prefixes(prefix)
+    }
+}
+
+#[tokio::test]
+async fn a_repo_delete_ends_at_a_permanent_error() {
+    use walgit_store::{ObjectStoreExt, PutMode};
+    let cache = tempfile::tempdir().unwrap();
+    let store = Arc::new(Refusing {
+        inner: MemoryStore::shared(),
+        refused: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let registry = Registry::new(store.clone(), Arc::new(make_config(cache.path(), 0)));
+    let id = repo_id("o", "gone");
+    registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+    let key = format!("{}x/2", id.store_prefix());
+    let put = store.put_bytes(&key, b"x".to_vec(), PutMode::Create);
+    put.await.unwrap();
+    let deleted = tokio::time::timeout(STEP, registry.delete(&id)).await;
+    assert!(deleted.unwrap().is_err());
+    let refused = store.refused.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(refused, 1, "a permanent error repeats");
+}

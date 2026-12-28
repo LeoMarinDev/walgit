@@ -332,4 +332,51 @@ mod tests {
         let copy = Some("x-amz-copy-source");
         assert_eq!(limit("PUT", "http://s/b/k?uploadId=1", copy, 0), long);
     }
+
+    /// Gives one byte each 100 ms.
+    struct SlowBody {
+        left: u32,
+        timer: Pin<Box<Sleep>>,
+    }
+
+    impl Body for SlowBody {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            ready!(self.timer.as_mut().poll(cx));
+            if self.left == 0 {
+                return Poll::Ready(None);
+            }
+            self.left -= 1;
+            let next = Instant::now() + Duration::from_millis(100);
+            self.timer.as_mut().reset(next);
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"x")))))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_answer_continues() {
+        let limit = Duration::from_secs(1);
+        let slow = SlowBody {
+            left: 15,
+            timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        };
+        let mut answer = Answer {
+            inner: SdkBody::from_body_1_x(slow),
+            limit,
+            timer: Box::pin(tokio::time::sleep(limit)),
+        };
+        let mut frames = 0;
+        while let Some(frame) =
+            std::future::poll_fn(|cx| Pin::new(&mut answer).poll_frame(cx)).await
+        {
+            frame.unwrap();
+            frames += 1;
+        }
+        assert_eq!(frames, 15);
+    }
 }

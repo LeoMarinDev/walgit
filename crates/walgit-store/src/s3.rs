@@ -1644,4 +1644,47 @@ mod tests {
         );
         assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn a_get_with_a_silent_body_ends() {
+        let part = "HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\nx";
+        let (endpoint, _) = silent_s3(part).await;
+        let mut store = quiet_store(endpoint, "silent-get-body");
+        store.limits.silence = Duration::from_secs(1);
+        let got = store.get("k", GetOptions::default()).await.unwrap();
+        let body = tokio::time::timeout(Duration::from_secs(20), got.bytes()).await;
+        let error = body.expect("the body has no limit").unwrap_err();
+        assert!(error.is_retryable(), "{error:?}");
+    }
+
+    /// The HTTP client gets the body in pieces of 64 KiB.
+    #[tokio::test]
+    async fn an_upload_sends_each_piece() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        // Above 1 MiB, thus with the long limit.
+        let sent: Vec<u8> = (0..=250).cycle().take(1024 * 1024 + 7).collect();
+        let len = sent.len();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut sock = tokio::io::BufReader::new(sock);
+            let mut line = String::new();
+            while sock.read_line(&mut line).await.unwrap() > 2 {
+                line.clear();
+            }
+            let mut received = Vec::new();
+            let mut body = (&mut sock).take(len as u64);
+            body.read_to_end(&mut received).await.unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\nETag: \"1\"\r\nContent-Length: 0\r\n\r\n";
+            sock.write_all(answer).await.unwrap();
+            received
+        });
+        let store = quiet_store(endpoint, "pieces");
+        let body = PutBody::Bytes(Bytes::from(sent.clone()));
+        let put = store.put("k", body, PutMode::Create.into());
+        let put = tokio::time::timeout(Duration::from_secs(20), put).await;
+        put.expect("the upload does not end").unwrap();
+        assert!(server.await.unwrap() == sent, "the service got other bytes");
+    }
 }
