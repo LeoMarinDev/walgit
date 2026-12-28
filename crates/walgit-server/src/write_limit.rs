@@ -192,6 +192,22 @@ mod tests {
         written.unwrap();
     }
 
+    /// The client reads all bytes after a blocked write, and the next write comes after the
+    /// end of the timer.
+    #[tokio::test]
+    async fn an_old_timer_does_not_end_a_good_write() {
+        let (mut server, mut client) = pair(Duration::from_secs(1)).await;
+        let data = vec![0; PART];
+        let mut sent = 0;
+        while let Ok(written) = timeout(Duration::from_millis(100), server.write(&data)).await {
+            sent += written.unwrap();
+        }
+        client.read_exact(&mut vec![0; sent]).await.unwrap();
+        server.blocked.as_mut().expect("a blocked write").await;
+        assert_eq!(server.write(b"x").await.unwrap(), 1);
+        assert!(server.blocked.is_none(), "the timer is removed");
+    }
+
     #[tokio::test]
     async fn zero_and_the_maximum_are_no_limit() {
         for limit in [Duration::ZERO, Duration::MAX] {
