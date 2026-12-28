@@ -24,6 +24,8 @@ use crate::sync::{PackPlan, SyncLevel};
 use crate::tasks::{Begin, Tasks};
 use walgit_proto::v1::PackRef;
 
+type ContentsResult = Result<Arc<walgit_config::ContentsConfig>, String>;
+
 pub(crate) fn instance_id() -> String {
     walgit_store::coord::instance_id().to_string()
 }
@@ -155,6 +157,8 @@ pub struct RepoHandle {
     pub(crate) history_install_done: tokio::sync::Notify,
     /// D24: effective config cache — (settings revision, host config ⊕ settings).
     pub(crate) effective: parking_lot::Mutex<Option<(u64, Arc<walgit_config::Config>)>>,
+    /// The contents rule by the text of the settings, or why nobody knows it.
+    pub(crate) contents: parking_lot::Mutex<Option<(String, ContentsResult)>>,
     /// D50: the last absent-blob record, by its content-addressed key.
     pub(crate) absent: parking_lot::Mutex<Option<(String, Arc<crate::AbsentRecord>)>>,
 
@@ -253,6 +257,7 @@ impl RepoHandle {
             history_install_inflight: std::sync::atomic::AtomicBool::new(false),
             history_install_done: tokio::sync::Notify::new(),
             effective: parking_lot::Mutex::new(None),
+            contents: parking_lot::Mutex::new(None),
             absent: parking_lot::Mutex::new(None),
             progress,
             tasks,
@@ -1415,6 +1420,7 @@ impl RepoHandle {
             tier,
             Some(classification),
             snapshots,
+            None,
         )
         .await
     }
@@ -1457,6 +1463,34 @@ impl RepoHandle {
             tracing::warn!(repo = %self.id, error = %e, "repo settings do not apply to this build; using the host config");
             self.cfg.clone()
         })
+    }
+
+    /// The contents rule of one manifest. An error means that nobody knows the rule: stop
+    /// before a pack goes to the store. Other wrong settings give the rule of the host, as
+    /// in [`Self::effective_config`].
+    pub fn contents_for(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<Arc<walgit_config::ContentsConfig>, WalError> {
+        let text = manifest.settings.as_ref().map_or("", |s| s.toml.as_str());
+        let mut known = self.contents.lock();
+        let result = match known.as_ref() {
+            Some((of, result)) if of == text => result.clone(),
+            _ => {
+                let result = match self.validated_config_for_manifest(manifest) {
+                    Ok(cfg) => Ok(Arc::new(cfg.contents.clone())),
+                    Err(e) => match text.parse::<toml::Table>() {
+                        Ok(doc) if !doc.contains_key("contents") => {
+                            Ok(Arc::new(self.cfg.contents.clone()))
+                        }
+                        _ => Err(e.to_string()),
+                    },
+                };
+                *known = Some((text.to_owned(), result.clone()));
+                result
+            }
+        };
+        result.map_err(WalError::Invalid)
     }
 
     pub(crate) fn validated_config_for_manifest(
@@ -1567,7 +1601,21 @@ impl RepoHandle {
         tier: u32,
         history_of: Option<String>,
     ) -> Result<u64, WalError> {
-        crate::publish::add_pack_impl(self, pack, idx, tier, history_of).await
+        let untested = walgit_config::ContentsConfig::default();
+        self.add_tested_pack(pack, idx, tier, history_of, &untested)
+            .await
+    }
+
+    /// [`Self::add_pack`] for a pack that the caller tested with this contents rule.
+    pub async fn add_tested_pack(
+        &self,
+        pack: &std::path::Path,
+        idx: &std::path::Path,
+        tier: u32,
+        history_of: Option<String>,
+        rule: &walgit_config::ContentsConfig,
+    ) -> Result<u64, WalError> {
+        crate::publish::add_pack_impl(self, pack, idx, tier, history_of, rule).await
     }
 
     /// Publish a verified maintenance output additively. Its descriptor is

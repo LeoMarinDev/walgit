@@ -13,6 +13,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use gix_hash::ObjectId;
 use prost::Message;
+use walgit_config::ContentsConfig;
 use walgit_git::{AbsentSet, IngestOptions, IngestedPack, ObjectFormat, RepoId};
 use walgit_proto::keys;
 use walgit_proto::v1::{ContentRange, Manifest, RefTransaction, RefUpdate};
@@ -109,8 +110,15 @@ fn repo_id() -> RepoId {
 }
 
 async fn create(store: DynStore) -> Instance {
+    create_with(store, &ContentsConfig::default()).await
+}
+
+/// `rule` is the contents rule of the host.
+async fn create_with(store: DynStore, rule: &ContentsConfig) -> Instance {
     let cache = tempfile::tempdir().unwrap();
-    let registry = Registry::new(store, Arc::new(make_config(cache.path())));
+    let mut cfg = make_config(cache.path());
+    cfg.contents = rule.clone();
+    let registry = Registry::new(store, Arc::new(cfg));
     let handle = registry.create(&repo_id(), ObjectFormat::Sha1).await;
     Instance {
         handle: handle.unwrap(),
@@ -571,5 +579,142 @@ async fn damaged_record_stops_writers_only() {
         assert_eq!(objects.list("log/", None).count().await, 1, "{case}");
         drop(two.handle.sync_refs().await.unwrap());
         assert_eq!(local_ref(&two.handle, MAIN), Some(c1), "{case}");
+    }
+}
+
+fn text_only() -> ContentsConfig {
+    ContentsConfig {
+        text_only: true,
+        ..Default::default()
+    }
+}
+
+/// One attempt with a valid request beside a pack that nobody tested. The refs of the
+/// pack are wrong too, so the request gets a conflict of its refs, but the pack must stay out.
+#[tokio::test]
+async fn an_untested_pack_with_a_wrong_ref_stays_out_of_the_store() {
+    let work = WorkRepo::new();
+    let one = create_with(MemoryStore::shared(), &text_only()).await;
+    let handle = &one.handle;
+    let (c1, _) = work.commit("first");
+    let (c2, _) = work.commit("second");
+    let tested = ingest(handle, work.pack(&c1)).await;
+    let empty = AbsentRecord {
+        ranges: vec![],
+        ..record(&[])
+    };
+    let update = AbsentUpdate::new(&handle.manifest(), empty).tested(Arc::new(text_only()));
+    let pushed = handle
+        .publish_push_with_absent(
+            Some(tested),
+            txn(MAIN, "", &c1),
+            HashMap::new(),
+            update,
+            false,
+        )
+        .await;
+    assert_eq!(pushed.unwrap().seq, 1);
+    let manifest = handle.manifest();
+    assert!(manifest.absent_blobs.is_none(), "no blob is absent");
+
+    let pack = ingest(handle, work.pack(&format!("{c2}\n^{c1}\n"))).await;
+    let checksum = pack.checksum.to_string();
+    let (refused, landed) = tokio::join!(
+        handle.publish_push(Some(pack), txn(MAIN, &c2, &c2), HashMap::new()),
+        handle.publish_push(None, txn("refs/heads/two", "", &c1), HashMap::new()),
+    );
+    assert!(refused.unwrap().per_ref[0].1.is_err());
+    assert_eq!(landed.unwrap().seq, 2);
+    assert!(!has_pack(handle, &checksum).await);
+}
+
+#[tokio::test]
+async fn a_pack_needs_the_test_of_the_present_rule() {
+    let work = WorkRepo::new();
+    let one = create_with(MemoryStore::shared(), &text_only()).await;
+    let handle = &one.handle;
+    let (c1, _) = work.commit("first");
+    let bytes = work.pack(&c1);
+    let pack = ingest(handle, bytes.clone()).await;
+    let checksum = pack.checksum.to_string();
+    let push = handle.publish_push(Some(pack), txn(MAIN, "", &c1), HashMap::new());
+    assert!(matches!(push.await, Err(WalError::AbsentConflict)));
+    let other = ContentsConfig {
+        max_file_bytes: Some(1),
+        ..text_only()
+    };
+    for (rule, passes) in [
+        (ContentsConfig::default(), false),
+        (other, false),
+        (text_only(), true),
+    ] {
+        let pack = ingest(handle, bytes.clone()).await;
+        let update = AbsentUpdate::new(&handle.manifest(), record(&[Z])).tested(Arc::new(rule));
+        let main = txn(MAIN, "", &c1);
+        let push = handle.publish_push_with_absent(Some(pack), main, HashMap::new(), update, false);
+        match push.await {
+            Ok(_) => assert!(passes),
+            Err(WalError::AbsentConflict) => assert!(!passes),
+            Err(other) => panic!("{other}"),
+        }
+        assert_eq!(has_pack(handle, &checksum).await, passes);
+    }
+
+    let (c2, _) = work.commit("second");
+    let (pack, idx) = work.pack_files(&format!("{c2}\n^{c1}\n"));
+    let name = pack.file_stem().unwrap().to_str().unwrap();
+    let checksum = name.strip_prefix("pack-").unwrap();
+    let added = handle.add_pack(&pack, &idx, 1, None).await;
+    assert!(matches!(added, Err(WalError::AbsentConflict)));
+    let local = handle.local().packs().unwrap();
+    assert!(local.iter().all(|p| p.checksum.to_string() != checksum));
+    assert!(!has_pack(handle, checksum).await);
+    let rule = text_only();
+    let added = handle.add_tested_pack(&pack, &idx, 1, None, &rule);
+    assert_eq!(added.await.unwrap(), 2);
+    assert!(has_pack(handle, checksum).await);
+}
+
+#[tokio::test]
+async fn wrong_saved_settings_do_not_turn_the_rule_off() {
+    for (saved, lands) in [
+        ("[contents]\nmax_file_bytes = 0\n", false),
+        ("[contents\n", false),
+        ("[packs]\nunknown = 1\n", true),
+    ] {
+        let store = MemoryStore::shared();
+        let work = WorkRepo::new();
+        let first = create(store.clone()).await;
+        let settings = "[packs]\nenabled = true\n";
+        let set = first.handle.publish_settings(settings, "operator", "seed");
+        set.await.unwrap();
+        let mut manifest = (*first.handle.manifest()).clone();
+        manifest.settings.as_mut().unwrap().toml = saved.into();
+        let bytes = manifest.encode_to_vec();
+        let prefixed = first.handle.store();
+        let put = prefixed.put_bytes(keys::MANIFEST, bytes, PutMode::Overwrite);
+        put.await.unwrap();
+
+        let one = open(store).await.unwrap();
+        let (handle, manifest) = (&one.handle, one.handle.manifest());
+        let known = [
+            handle.contents_for(&manifest),
+            handle.contents_for(&manifest),
+        ];
+        match &known {
+            [Ok(a), Ok(b)] => assert!(lands && Arc::ptr_eq(a, b), "{saved}: parsed again"),
+            [Err(WalError::Invalid(_)), Err(WalError::Invalid(_))] => assert!(!lands, "{saved}"),
+            other => panic!("{saved}: {other:?}"),
+        }
+        let (c1, _) = work.commit("first");
+        let pack = ingest(handle, work.pack(&c1)).await;
+        let checksum = pack.checksum.to_string();
+        let push = handle.publish_push(Some(pack), txn(MAIN, "", &c1), HashMap::new());
+        match push.await {
+            Ok(_) => assert!(lands, "{saved}"),
+            Err(WalError::Invalid(_)) => assert!(!lands, "{saved}"),
+            Err(other) => panic!("{saved}: {other}"),
+        }
+        assert_eq!(has_pack(handle, &checksum).await, lands, "{saved}");
     }
 }

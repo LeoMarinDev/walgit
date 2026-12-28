@@ -7,6 +7,7 @@ use std::sync::Arc;
 use gix_hash::ObjectId;
 use gix_pack::index::File;
 use prost::Message;
+use walgit_config::ContentsConfig;
 use walgit_git::AbsentSet;
 use walgit_git::content_rule::PathList;
 use walgit_git::content_test::{Refusal, RefusalReason, Refusals};
@@ -48,6 +49,7 @@ pub struct AbsentUpdate {
     base_key: Option<String>,
     base_seq: u64,
     record: AbsentRecord,
+    rule: Arc<ContentsConfig>,
 }
 
 impl AbsentUpdate {
@@ -57,7 +59,15 @@ impl AbsentUpdate {
             base_key: base.absent_blobs.as_ref().map(|r| r.key.clone()),
             base_seq: base.head_seq,
             record,
+            rule: Arc::default(),
         }
+    }
+
+    /// `rule` is the contents rule with which the caller tested the pack. Without this
+    /// call the pack is not tested, which is correct only while the rule is off.
+    #[must_use]
+    pub fn tested(self, rule: Arc<ContentsConfig>) -> Self {
+        Self { rule, ..self }
     }
 
     /// Refuses a wrong record before it reaches a batch with other requests.
@@ -337,6 +347,8 @@ impl RepoHandle {
 #[derive(Default)]
 pub(crate) struct AbsentBatch {
     current: Option<String>,
+    /// The contents rule of the manifest.
+    rule: Arc<ContentsConfig>,
     /// Live packs that are newer than the base of an update.
     live: Vec<(u64, Arc<File>)>,
     /// The packs of the batch, by checksum.
@@ -356,6 +368,10 @@ impl AbsentBatch {
             current: manifest.absent_blobs.as_ref().map(|r| r.key.clone()),
             ..Self::default()
         };
+        let brings = |req: &PublishRequest| req.pack.is_some() || req.absent.is_some();
+        if batch.iter().any(brings) {
+            state.rule = handle.contents_for(manifest)?;
+        }
         let updates = batch.iter().filter_map(|req| req.absent.as_ref());
         let usable = updates.filter(|update| update.base_key == state.current);
         let Some(base_seq) = usable.map(|update| update.base_seq).min() else {
@@ -387,9 +403,16 @@ impl AbsentBatch {
         Ok(state)
     }
 
-    /// Whether the request does not know the record that applies to it. A pack
-    /// without an update is such a request: nobody compared it with the record.
+    /// Whether the request does not know the contents rule or the record that applies
+    /// to it. A pack without an update is such a request: nobody compared it with them.
     pub(crate) fn conflicts(&self, req: &PublishRequest) -> bool {
+        let tested = match &req.absent {
+            Some(update) => update.rule == self.rule,
+            None => req.pack.is_none() || !self.rule.is_on(),
+        };
+        if !tested {
+            return true;
+        }
         match &req.absent {
             Some(update) => update.base_key != self.current || self.changed.is_some(),
             None => req.pack.is_some() && (self.current.is_some() || self.changed.is_some()),
@@ -413,6 +436,12 @@ impl AbsentBatch {
         let record = update.record.clone();
         let encoded = blocking(move || record.encode_without(&indexes)).await??;
         if self.current.as_ref() == Some(&encoded.key) {
+            return Ok(false);
+        }
+        // With a rule, each push has an update. The first record waits for its first blob.
+        let new = &encoded.record;
+        let empty = new.blobs.is_empty() && new.ranges.is_empty() && new.paths.is_empty();
+        if self.rule.is_on() && self.current.is_none() && empty {
             return Ok(false);
         }
         self.changed = Some(encoded);

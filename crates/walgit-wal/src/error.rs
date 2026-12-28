@@ -43,9 +43,9 @@ pub enum WalError {
     /// not a definite rejection and must never become report-status `ng`.
     #[error("commit outcome unknown: {0}")]
     CommitUnknown(String),
-    /// Another publish changed the absent-blob record, or the request has a pack and
-    /// no update of the record. Nothing landed: sync, calculate again, retry.
-    #[error("absent-blob record changed; calculate the update again")]
+    /// Another publish changed the absent-blob record or the contents rule, or the request
+    /// has a pack that nobody compared with them. Nothing landed: sync, calculate again, retry.
+    #[error("absent-blob record or contents rule changed; calculate the update again")]
     AbsentConflict,
     #[error(transparent)]
     Io(#[from] std::io::Error),

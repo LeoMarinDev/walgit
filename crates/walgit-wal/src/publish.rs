@@ -51,6 +51,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument;
+use walgit_config::ContentsConfig;
 use walgit_git::{IngestedPack, PackInfo};
 use walgit_proto::keys;
 use walgit_proto::v1::PackKind;
@@ -590,7 +591,9 @@ pub(crate) async fn publisher_task(
 struct Verified {
     per_ref: Vec<(String, Result<(), RefError>)>,
     valid: bool,
-    /// The refs are correct, but the request does not know the absent-blob record.
+    /// The request does not know the contents rule or the absent-blob record.
+    conflict: bool,
+    /// The same, and the refs are correct.
     record_conflict: bool,
 }
 
@@ -709,7 +712,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             let record_conflict = all_ok && conflict;
             let mut changes_record = false;
             if record_conflict {
-                tracing::debug!(repo = %handle.id, "absent-blob record changed; request refused");
+                tracing::debug!(repo = %handle.id, "contents rule or absent-blob record changed; request refused");
             } else if all_ok {
                 changes_record = match absent.apply(req).instrument(span.clone()).await {
                     Ok(changes_record) => changes_record,
@@ -733,6 +736,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                 // A no-op still validates its preconditions and reports success,
                 // but must not manufacture a log entry or claim a sibling's seq.
                 valid: all_ok && !record_conflict && (changes || changes_record),
+                conflict,
                 record_conflict,
             });
         }
@@ -791,7 +795,8 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
 
         // Pack uploads (idempotent, content-addressed) run alongside the slot claim.
         let accepted = batch.iter().zip(&verified);
-        let accepted = accepted.filter(|(_, v)| !v.record_conflict);
+        // Also with wrong refs: a pack that nobody tested must not reach the store.
+        let accepted = accepted.filter(|(_, v)| !v.conflict);
         let upload_futures = accepted.filter_map(|(req, _)| {
             req.pack
                 .as_ref()
@@ -1180,9 +1185,11 @@ pub(crate) async fn publish_compact_impl(
     supersedes: Vec<gix_hash::ObjectId>,
     tier: u32,
 ) -> Result<u64, WalError> {
-    publish_compact_classified(handle, new_pack, supersedes, tier, None, &[]).await
+    publish_compact_classified(handle, new_pack, supersedes, tier, None, &[], None).await
 }
 
+/// `rule` is the contents rule with which the caller tested a pack that brings new
+/// contents. `None`: the contents of the pack are already in live packs.
 pub(crate) async fn publish_compact_classified(
     handle: &RepoHandle,
     new_pack: PackInfo,
@@ -1190,6 +1197,7 @@ pub(crate) async fn publish_compact_classified(
     tier: u32,
     classification: Option<&crate::PackClassification>,
     candidates: &[crate::CoverageSnapshot],
+    rule: Option<&ContentsConfig>,
 ) -> Result<u64, WalError> {
     let writer = crate::handle::instance_id();
     let max_retries = handle.cfg.wal.cas_max_retries;
@@ -1249,6 +1257,9 @@ pub(crate) async fn publish_compact_classified(
         }
 
         let (manifest, known_version) = handle.manifest_pair();
+        if let Some(rule) = rule {
+            check_tested(handle, &manifest, rule)?;
+        }
         let new_record = removal.apply(handle, &manifest).await?;
 
         let mut pack_ref = pack_ref.clone();
@@ -1547,16 +1558,30 @@ pub(crate) async fn annotate_pack_impl(
     }
 }
 
+fn check_tested(
+    handle: &RepoHandle,
+    manifest: &Manifest,
+    rule: &ContentsConfig,
+) -> Result<(), WalError> {
+    if *handle.contents_for(manifest)? == *rule {
+        Ok(())
+    } else {
+        Err(WalError::AbsentConflict)
+    }
+}
+
 /// Publish an already built pack (+ idx) as a COMPACT entry of `tier`
 /// (supersedes nothing): e.g. a history pack derived from a base that was
 /// imported before D18. The files are installed into this handle's local copy
-/// (hard link or copy), then `publish_compact` uploads and CASes.
+/// (hard link or copy), then `publish_compact` uploads and CASes. `rule` is the
+/// contents rule with which the caller tested the pack.
 pub(crate) async fn add_pack_impl(
     handle: &RepoHandle,
     pack: &std::path::Path,
     idx: &std::path::Path,
     tier: u32,
     history_of: Option<String>,
+    rule: &ContentsConfig,
 ) -> Result<u64, WalError> {
     let name = pack.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let hex = name
@@ -1569,6 +1594,9 @@ pub(crate) async fn add_pack_impl(
         })?;
     let checksum = gix_hash::ObjectId::from_hex(hex.as_bytes())
         .map_err(|e| WalError::Corrupt(format!("bad pack name {name}: {e}")))?;
+    // The upload comes before the loop of the publish reads a manifest.
+    drop(handle.sync_refs().await?);
+    check_tested(handle, &handle.manifest(), rule)?;
     let dest = handle.local.pack_path(&checksum);
     std::fs::create_dir_all(
         dest.parent()
@@ -1589,7 +1617,7 @@ pub(crate) async fn add_pack_impl(
         .into_iter()
         .find(|p| p.checksum == checksum)
         .ok_or_else(|| WalError::Corrupt(format!("pack {hex} not visible after install")))?;
-    publish_compact_impl(handle, info, Vec::new(), tier).await
+    publish_compact_classified(handle, info, Vec::new(), tier, None, &[], Some(rule)).await
 }
 
 /// D24: publish a settings document — one SETTINGS log entry (history) and the
