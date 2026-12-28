@@ -866,4 +866,41 @@ mod tests {
         }
         panic!("the old directory is still present");
     }
+
+    /// The output of [`filter`] for a shell script. The limit is 3 s without progress.
+    async fn watched_filter(script: &str) -> Option<Result<Vec<u8>, GitError>> {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(script);
+        let work = filter(command, "test", b"input".to_vec(), Stdio::piped());
+        crate::stop::watched(Duration::from_secs(3), work).await
+    }
+
+    /// The kernel sends the signal after 5 s of CPU time.
+    #[tokio::test]
+    async fn a_filter_that_uses_cpu_time_keeps_its_output() {
+        let script = "trap 'cat; exit' XCPU; ulimit -S -t 5; while :; do :; done";
+        let out = watched_filter(script)
+            .await
+            .expect("the child has progress");
+        assert_eq!(out.unwrap(), b"input");
+    }
+
+    #[tokio::test]
+    async fn a_filter_that_hangs_ends_with_its_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let script = format!("echo $$ > '{}'; exec sleep 60", file.display());
+        let out = watched_filter(&script).await;
+        assert!(out.is_none(), "a child without progress");
+        let pid = std::fs::read_to_string(&file).unwrap();
+        let stat = format!("/proc/{}/stat", pid.trim());
+        for _ in 0..100 {
+            // A zombie has ended, but nobody waited for it yet.
+            if std::fs::read_to_string(&stat).map_or(true, |stat| stat.contains(") Z ")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the child stays");
+    }
 }

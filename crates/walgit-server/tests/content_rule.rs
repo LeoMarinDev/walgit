@@ -7737,6 +7737,43 @@ fn a_push_whose_git_hangs_leaves_nothing() {
     walks.check_end(runtime, ended);
 }
 
+/// As [`a_push_whose_git_hangs_leaves_nothing`], for a repository with a record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_with_a_record_whose_index_pack_hangs_leaves_nothing() {
+    let src = source();
+    let dir = tempfile::tempdir().unwrap();
+    let [binary, hang, pid] = ["git", "hang", "pid"].map(|name| dir.path().join(name));
+    let text = format!(
+        "case \" $* \" in *' index-pack '*) [ -e '{}' ] && echo $$ > '{}' && exec sleep 60 ;; esac\n\
+         exec git \"$@\"",
+        hang.display(),
+        pid.display()
+    );
+    script(&binary, &text);
+    let tweak = |c: &mut Config| {
+        c.git.binary = binary;
+        short_limit(c);
+    };
+    let (server, handle) = front_without_images(&src, tweak).await;
+    let tip = commit_files(&src, &src.c3, &[("b.txt", Some("new\n"))]);
+    let body = push_body(&[(WS, "", &tip)], &pack_without(&src, &tip, &src.c3, &[]));
+
+    std::fs::write(&hang, "").unwrap();
+    let report = send_push(&server.base_url, "r", body.clone()).await;
+    assert!(report.contains("no progress"), "{report}");
+    let pid = std::fs::read_to_string(&pid).expect("index-pack started");
+    let stat = format!("/proc/{}/stat", pid.trim());
+    // A zombie has ended, but nobody waited for it yet.
+    let ended = || std::fs::read_to_string(&stat).map_or(true, |stat| stat.contains(") Z "));
+    wait_until("end of git", ended).await;
+    let no_file = || push_files(&server, &handle).is_empty();
+    wait_until("delete of the files", no_file).await;
+
+    std::fs::remove_file(&hang).unwrap();
+    let report = send_push(&server.base_url, "r", body).await;
+    assert!(report.contains(&format!("ok {WS}")), "{report}");
+}
+
 /// The write of the manifest takes longer than the limit, and it can still commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_publish_longer_than_the_limit_is_a_success() {
