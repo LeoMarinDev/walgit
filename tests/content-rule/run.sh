@@ -500,6 +500,7 @@ return_refusals() {
 	local -A of=([o/return]="refs/heads/main refs/tags/v1 refs/private/u/w" [o/return-tags]="refs/tags/v1 refs/tags/v2 refs/tags/v3")
 	local -A listed absents
 	local -a want
+	client 'rm -rf /tmp/o' # the work trees of an earlier run
 	for r in "${!of[@]}"; do
 		create $r; push_each $r 'echo small >a.txt' ${of[$r]} >/dev/null
 		set_rule $r
@@ -513,6 +514,15 @@ return_refusals() {
 
 	cold $old cache-return
 	for r in "${!of[@]}"; do
+		# The older image refuses the settings first. Without them, it refuses the record.
+		out=$(SERVER=$old op $r fsck)
+		[[ $out = error* && $out = *"section [contents] may not be set"* ]] || fail "return: $r: audit with a rule: $out"
+		before=$(digest $r)
+		! out=$(drop_refusals $r --apply) || fail "return: $r: the command accepted a rule"
+		[[ $out = *"has a contents rule"* ]] || fail "return: $r: command with a rule: $out"
+		check "return: $r: no change with a rule" "$(digest $r)" "$before"
+		check "return: $r: rule off" "$(AS=RULE_ADMIN_TOKEN status DELETE "/$r/api/settings")" 200
+
 		before=$(digest $r)
 		out=$(SERVER=$old op $r fsck)
 		[[ $out = error* && $out = *"unsupported version 2"* ]] || fail "return: $r: audit of the older image: $out"
@@ -524,12 +534,6 @@ return_refusals() {
 	compose rm -sf $old >/dev/null 2>&1
 
 	for r in "${!of[@]}"; do
-		before=$(digest $r)
-		! out=$(drop_refusals $r --apply) || fail "return: $r: the command accepted a rule"
-		[[ $out = *"has a contents rule"* ]] || fail "return: $r: command with a rule: $out"
-		check "return: $r: no change with a rule" "$(digest $r)" "$before"
-		check "return: $r: rule off" "$(AS=RULE_ADMIN_TOKEN status DELETE "/$r/api/settings")" 200
-
 		before=$(digest $r); listed[$r]=$(refs $r); absents[$r]=$(absent $r)
 		names=$(record $r | json '"\n".join(f"{i} {v[0]} {v[1]}" for i, v in sorted(d["refused"].items()))')
 		check "return: $r: list" "$(drop_refusals $r | grep -E '^[0-9a-f]{40} ')" "$names"
@@ -550,7 +554,7 @@ return_refusals() {
 		SERVER=$old audit $r; SERVER=$old compact $r >/dev/null; SERVER=$old audit $r
 		check "return: $r: refs on the older image" "$(SERVER=$old refs $r)" "${listed[$r]}"
 		ids=$(SERVER=$old push_each $r 'echo "new$n" >new.txt' ${of[$r]} | sort)
-		check "return: $r: pushes to the older image" "$(SERVER=$old refs $r | grep -v HEAD | cut -f1)" "$ids"
+		check "return: $r: pushes to the older image" "$(SERVER=$old refs $r | grep -v -e HEAD -e '\^{}' | cut -f1)" "$ids"
 		check "return: $r: absent contents after the pushes" "$(absent $r)" "${absents[$r]}"
 	done
 
