@@ -363,8 +363,12 @@ enum WalAction {
     /// Remove the reasons of refused contents from the absent-blob record, so that a version
     /// without the contents rule can open the repository again. The contents stay absent.
     /// The output is the only copy of the reasons: keep it.
+    ///
+    /// Before you run it, remove the section `[contents]` from the settings of the repository and
+    /// from the file of each host. Then restart each server whose file changed: a running server
+    /// keeps the old rule and can add a reason again.
     DropRefusals {
-        /// `owner/name`. Its contents rule must be off.
+        /// `owner/name`. Its settings must not have the section `[contents]`.
         repo: String,
         /// Change the record. Without this flag, the command only lists the refused contents.
         #[arg(long)]

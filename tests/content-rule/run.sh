@@ -521,6 +521,15 @@ return_refusals() {
 		! out=$(drop_refusals $r --apply) || fail "return: $r: the command accepted a rule"
 		[[ $out = *"has a contents rule"* ]] || fail "return: $r: command with a rule: $out"
 		check "return: $r: no change with a rule" "$(digest $r)" "$before"
+
+		# A section that turns nothing on: the older image refuses it too.
+		printf '[contents]\ntext_only = false\n' | AS=RULE_ADMIN_TOKEN call PUT "/$r/api/settings" --data-binary @- >/dev/null
+		out=$(SERVER=$old op $r fsck)
+		[[ $out = error* && $out = *"section [contents] may not be set"* ]] || fail "return: $r: audit with an empty rule: $out"
+		before=$(digest $r)
+		! out=$(drop_refusals $r --apply) || fail "return: $r: the command accepted an empty rule"
+		[[ $out = *"remove the section [contents]"* ]] || fail "return: $r: command with an empty rule: $out"
+		check "return: $r: no change with an empty rule" "$(digest $r)" "$before"
 		check "return: $r: rule off" "$(AS=RULE_ADMIN_TOKEN status DELETE "/$r/api/settings")" 200
 
 		before=$(digest $r)

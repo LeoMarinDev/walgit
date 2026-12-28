@@ -827,8 +827,10 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     readable refuse the pack: they do not turn the rule off.
   - **Change of the rule.** It applies to new contents. A stored content stays, and the audit does not report it. After
     a wider rule, a content fetch gets the refused contents of its ranges.
-  - **Return to an older version.** A version without this rule cannot read version 2 of the record. Turn the rule off,
-    then run `walgit wal drop-refusals <owner>/<name> --apply`: it writes the record as version 1, without the reasons.
+  - **Return to an older version.** A version without this rule cannot read version 2 of the record and refuses
+    settings with the section `[contents]`, also if it turns nothing on. Remove the section from the settings of the
+    repository and from the file of each host, and restart each server whose file changed. Then run
+    `walgit wal drop-refusals <owner>/<name> --apply`: it writes the record as version 1, without the reasons.
     The contents stay absent. Keep the output, because it is the only copy of the reasons. The command refuses a
     record with content ranges, because the older audit would report their refused contents as lost.
   - **Limits.** A pack whose upload started before the rule can stay in the bucket, but no manifest names it. An LFS

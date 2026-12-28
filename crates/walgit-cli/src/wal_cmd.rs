@@ -204,6 +204,15 @@ async fn drop_refusals(
             !rule.is_on(),
             "{id} has a contents rule; remove it from the settings of the repository and of the host first"
         );
+        // An older version refuses the section itself, also if it turns nothing on.
+        let settings = manifest.settings.as_ref().map_or("", |s| s.toml.as_str());
+        let settings: toml::Table = settings
+            .parse()
+            .with_context(|| format!("the settings of {id} are not readable"))?;
+        anyhow::ensure!(
+            !settings.contains_key("contents"),
+            "{id} has a contents rule section in its settings; remove the section [contents] first, also if it turns nothing on"
+        );
         let record = handle.load_absent(&manifest).await?;
         let Some(record) = record.filter(|record| !record.refused.is_empty()) else {
             writeln!(out, "{id} has no refused content: nothing to do")?;
@@ -232,12 +241,20 @@ async fn drop_refusals(
         let update = AbsentUpdate::new(&manifest, next).tested(rule);
         let txn = walgit_proto::v1::RefTransaction::default();
         let meta = HashMap::from([("agent".to_owned(), "walgit wal drop-refusals".to_owned())]);
-        let published = handle.publish_push_with_absent(None, txn, meta, update, false);
+        // The refs are fresh and the publish has no pack, so it needs no pack of the repository.
+        let published = handle.publish_push_with_absent(None, txn, meta, update, true);
         let seq = match published.await {
             Ok(result) => result.seq,
             Err(WalError::AbsentConflict) => {
                 writeln!(out, "the record or the rule changed; reading it again")?;
                 continue;
+            }
+            Err(error @ WalError::CommitUnknown(_)) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "it is not known if the record of {id} changed; keep this output, because a second run does not always list the reasons again, then run the command again: this is safe"
+                    )
+                });
             }
             Err(error) => return Err(error.into()),
         };
@@ -278,6 +295,8 @@ async fn verify_dropped(
     before: &AbsentRecord,
     seen: &BTreeSet<ObjectId>,
 ) -> Result<usize> {
+    // The handle does not have the new manifest if its own commit of the refs failed.
+    drop(handle.sync_refs().await?);
     let manifest = handle.manifest();
     let named = manifest.absent_blobs.as_ref().filter(|r| r.seq == seq);
     let named = named.with_context(|| {
@@ -806,6 +825,8 @@ mod tests {
             cfg.cache.dir = cache.path().to_path_buf();
             cfg.store.bucket = "test".into();
             cfg.wal.freshness_ttl = std::time::Duration::ZERO;
+            // Only the commands of a test copy packs, no background task.
+            cfg.wal.prefetch_packs = false;
             cfg.contents = contents;
             Self {
                 registry: Registry::new(store, Arc::new(cfg)),
@@ -838,7 +859,11 @@ mod tests {
     /// ID of the content.
     async fn push_file(handle: &RepoHandle, text: &str, record: Option<AbsentRecord>) -> ObjectId {
         let work = tempfile::tempdir().unwrap();
-        run_git(work.path(), &["init", "-q", "-b", "main"]);
+        let format = match handle.local().object_format() {
+            ObjectFormat::Sha256 => "--object-format=sha256",
+            ObjectFormat::Sha1 => "--object-format=sha1",
+        };
+        run_git(work.path(), &["init", "-q", "-b", "main", format]);
         std::fs::write(work.path().join("f"), text).unwrap();
         run_git(work.path(), &["add", "."]);
         run_git(work.path(), &["commit", "-q", "-m", "first"]);
@@ -880,10 +905,17 @@ mod tests {
 
     /// `t/r` with one pack, one branch and this record.
     async fn with_record(record: Option<AbsentRecord>) -> (walgit_store::DynStore, Host) {
+        with_record_of(ObjectFormat::Sha1, record).await
+    }
+
+    async fn with_record_of(
+        format: ObjectFormat,
+        record: Option<AbsentRecord>,
+    ) -> (walgit_store::DynStore, Host) {
         let store: walgit_store::DynStore = walgit_store::memory::MemoryStore::shared();
         let host = Host::new(store.clone(), ContentsConfig::default());
         let id = walgit_git::RepoId::new("t", "r").unwrap();
-        let handle = host.registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+        let handle = host.registry.create(&id, format).await.unwrap();
         push_file(&handle, "text\n", None).await;
         if let Some(record) = record {
             publish_record(&handle, record).await;
@@ -978,6 +1010,170 @@ mod tests {
         assert_eq!(*host.open().await.manifest(), *before);
     }
 
+    /// Takes `left` bytes. It never confirms that they arrived.
+    struct FullDisk {
+        left: usize,
+    }
+
+    impl std::io::Write for FullDisk {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let taken = bytes.len().min(self.left);
+            if taken == 0 && !bytes.is_empty() {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.left -= taken;
+            Ok(taken)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_refusals_needs_the_complete_list_in_the_output() {
+        let (_, host) = with_record(Some(absent_record(&all_blobs()))).await;
+        let before = host.open().await.manifest();
+        let list = host.run(false).await.unwrap();
+        let first = list.find(&line_of(LARGE)).unwrap() + line_of(LARGE).len();
+        let all = list.find("no change;").unwrap();
+        // After the first reason, inside the last line, and at the flush.
+        for left in [first, all - 1, all] {
+            let mut out = FullDisk { left };
+            let result = drop_refusals(&host.registry, "t/r", true, &mut out).await;
+            let error = result.unwrap_err();
+            let error = error.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+            assert_eq!(out.left, 0);
+            assert_eq!(*host.open().await.manifest(), *before);
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_refusals_works_with_sha256() {
+        let ids = [LARGE, EXCLUDED].map(|n| ObjectId::from_bytes_or_panic(&[n; 32]));
+        let refusal = Refusal {
+            reason: RefusalReason::TooLarge,
+            size: 9,
+        };
+        let record = AbsentRecord {
+            object_format: "sha256".into(),
+            blobs: Arc::new(AbsentSet::from_unsorted(ids.to_vec())),
+            refused: Arc::new([(ids[0], refusal)].into_iter().collect()),
+            ranges: vec![],
+            paths: vec!["docs/**".into()],
+        };
+        let (store, host) = with_record_of(ObjectFormat::Sha256, Some(record.clone())).await;
+        let out = host.run(true).await.unwrap();
+        assert!(out.contains(&format!("{} too_large 9\n", ids[0])), "{out}");
+        let cold = Host::new(store, ContentsConfig::default());
+        let expected = AbsentRecord {
+            refused: Arc::default(),
+            ..record
+        };
+        assert_eq!(stored_record(&*cold.open().await).await, (1, expected));
+    }
+
+    #[tokio::test]
+    async fn drop_refusals_copies_no_pack() {
+        let (store, _host) = with_record(Some(absent_record(&all_blobs()))).await;
+        let cold = Host::new(store, ContentsConfig::default());
+        cold.run(true).await.unwrap();
+        let handle = cold.open().await;
+        assert_eq!(stored_record(&handle).await.0, 1);
+        assert!(!handle.manifest().packs.is_empty());
+        let packs = std::fs::read_dir(handle.local().path().join("objects/pack"));
+        let packs = packs.map_or(0, |files| {
+            let names = files.map(|file| file.unwrap().path());
+            names
+                .filter(|p| p.extension().is_some_and(|e| e == "pack"))
+                .count()
+        });
+        assert_eq!(packs, 0);
+    }
+
+    /// The handle of the command can miss its own publish, for example after a failed commit
+    /// of its refs.
+    #[tokio::test]
+    async fn drop_refusals_checks_the_newest_manifest() {
+        let (store, host) = with_record(Some(absent_record(&all_blobs()))).await;
+        let behind = Host::new(store, ContentsConfig::default());
+        let id = walgit_git::RepoId::new("t", "r").unwrap();
+        let handle = behind.registry.open(&id).await.unwrap();
+        drop(handle.sync_refs().await.unwrap());
+        host.run(true).await.unwrap();
+        let record = host.open().await.manifest().absent_blobs.clone().unwrap();
+        assert_ne!(handle.manifest().absent_blobs.as_ref(), Some(&record));
+        let seen = BTreeSet::from_iter(all_blobs());
+        let before = absent_record(&all_blobs());
+        let arrived = verify_dropped(&handle, record.seq, &before, &seen).await;
+        assert_eq!(arrived.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn drop_refusals_explains_an_unknown_result() {
+        use walgit_store::fault::{FaultPlan, FaultStore};
+        let (store, host) = with_record(Some(absent_record(&all_blobs()))).await;
+        let link = FaultStore::new(store, "command", 1);
+        let command = Host::new(link.clone(), ContentsConfig::default());
+        command.open().await;
+        // The store applies the CAS after the read that must find it.
+        link.set(FaultPlan {
+            p_cas_conflict_late: 1.0,
+            only_keys: Some(vec![walgit_proto::keys::MANIFEST.into()]),
+            ..Default::default()
+        });
+        let error = command.run(true).await.unwrap_err();
+        link.heal();
+        assert!(matches!(
+            error.downcast_ref::<WalError>(),
+            Some(WalError::CommitUnknown(_))
+        ));
+        let error = error.to_string();
+        for part in [
+            "not known",
+            "keep this output",
+            "run the command again: this is safe",
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+        // Here it did land, and the second run does not list the reasons again.
+        assert_eq!(stored_record(&*host.open().await).await.0, 1);
+        let out = command.run(true).await.unwrap();
+        assert!(out.contains("nothing to do"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn drop_refusals_stops_after_five_changes() {
+        let (store, writer) = with_record(Some(absent_record(&all_blobs()))).await;
+        let link = walgit_store::fault::FaultStore::new(store, "command", 1);
+        let command = Host::new(link.clone(), ContentsConfig::default());
+        command.open().await;
+        let mut gate = link.gate_next("put", walgit_proto::keys::MANIFEST);
+        let mut out = Vec::new();
+        let changes = async {
+            for n in 0..DROP_REFUSALS_ATTEMPTS {
+                gate.entered().await;
+                let blobs = [blob(LARGE), blob(u8::try_from(n).unwrap() + 10)];
+                publish_record(&*writer.open().await, absent_record(&blobs)).await;
+                let next = link.gate_next("put", walgit_proto::keys::MANIFEST);
+                std::mem::replace(&mut gate, next).release();
+            }
+        };
+        let run = drop_refusals(&command.registry, "t/r", true, &mut out);
+        let both = async { tokio::join!(run, changes) };
+        let limit = std::time::Duration::from_secs(30);
+        let (result, ()) = tokio::time::timeout(limit, both).await.unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("changed 5 times; stop its writers"),
+            "{error}"
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.matches(&line_of(LARGE)).count(), 5, "{out}");
+        let last = absent_record(&[blob(LARGE), blob(14)]);
+        assert_eq!(stored_record(&*writer.open().await).await, (2, last));
+    }
+
     #[tokio::test]
     async fn drop_refusals_needs_a_rule_that_is_off() {
         let (store, host) = with_record(Some(absent_record(&all_blobs()))).await;
@@ -997,6 +1193,21 @@ mod tests {
         let error = host.run(true).await.unwrap_err().to_string();
         assert!(error.contains("t/r has a contents rule"), "{error}");
         assert_eq!(*host.open().await.manifest(), *before);
+    }
+
+    /// An older version refuses the section itself, so its values do not matter.
+    #[tokio::test]
+    async fn drop_refusals_needs_settings_without_the_section() {
+        for settings in ["[contents]\ntext_only = false\n", "[contents]\n"] {
+            let (_, host) = with_record(Some(absent_record(&all_blobs()))).await;
+            let handle = host.open().await;
+            handle.publish_settings(settings, "t", "off").await.unwrap();
+            let before = host.open().await.manifest();
+            let error = host.run(true).await.unwrap_err().to_string();
+            assert!(error.contains("t/r has a contents rule"), "{error}");
+            assert!(error.contains("remove the section [contents]"), "{error}");
+            assert_eq!(*host.open().await.manifest(), *before);
+        }
     }
 
     #[tokio::test]
