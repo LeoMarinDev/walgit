@@ -765,6 +765,16 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Rejected.** A total limit: nobody can calculate it for each size of a push. The output of `index-pack -v`:
     it does not cover each phase. `server.request_timeout` as the limit: the report and the 504 would race.
 
+- **D69 (2026-12-28): The server resets an HTTP/2 stream that its client does not read.** D65 ends the work of such a
+  request and D67 ends a connection with a full socket. A stream with a full window has neither: hyper does not poll
+  its body, so an error of the body cannot reach it. Only the drop of its task resets it, so `http2_stream.rs` has
+  its own connection loop with an executor that holds this task. `Parts` gives each response in parts of at most
+  16 KiB, and a part that waits for the window for `server.request_timeout` ends the stream. The last byte of a
+  chunk is its own part, so the task lives while h2 has blocked data. The connection and its other streams continue.
+  `walgit_http2_stream_timeout_total` counts it.
+  - **Rejected.** A change in the body alone: hyper does not poll it. A close of the connection: it ends correct
+    streams. A fork of hyper: the public executor is sufficient.
+
 ## 5. Working rules
 
 - **No backwards compatibility (pre-1.0, banner at top):** change the shape and delete the old one in the same

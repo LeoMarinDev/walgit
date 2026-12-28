@@ -55,6 +55,8 @@ pub struct ServerConfig {
     /// silent for that long. With side-band, a push sends a heartbeat every 5 s after its upload.
     /// It is also the longest time in which a socket accepts no byte of the server. Then the
     /// server resets the connection, with all streams of an HTTP/2 connection.
+    /// It is also the longest time in which a part of a response waits for the window of its
+    /// HTTP/2 stream. Then the server resets this stream, and the connection continues.
     #[serde(with = "humantime_serde")]
     pub request_timeout: Duration,
     /// Graceful drain after SIGTERM: new object work (fetch/push/LFS) is

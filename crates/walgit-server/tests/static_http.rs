@@ -8,11 +8,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use harness::Server;
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use walgit_config::TlsMode;
 use walgit_server::AppState;
@@ -93,6 +93,106 @@ async fn head(client: &mut TcpStream) -> Result<String> {
         anyhow::ensure!(client.read_buf(&mut bytes).await? > 0, "closed");
     }
     Ok(String::from_utf8(bytes)?)
+}
+
+/// A TLS client that trusts the certificate of `front` and offers the protocols `alpn`.
+async fn tls_connect(
+    front: &Front,
+    alpn: &[&[u8]],
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let tls = front.state.tls.as_ref();
+    let pem = tls.context("TLS is off")?.cert_pem.clone();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut pem.as_bytes()) {
+        roots.add(cert?)?;
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
+    let client = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect("localhost".try_into()?, connect(front.addr).await?)
+        .await?;
+    Ok(client)
+}
+
+/// The start of an HTTP/2 connection: the preface, empty SETTINGS (so each stream has the
+/// default window of 65535 bytes), and the largest window for the connection.
+fn http2_start() -> Vec<u8> {
+    let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    bytes.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    bytes.extend([0, 0, 4, 8, 0, 0, 0, 0, 0, 0x7f, 0xff, 0, 0]);
+    bytes
+}
+
+/// HEADERS with `END_STREAM` and `END_HEADERS` for a `GET`.
+fn http2_get(stream: u8, path: &str) -> Result<Vec<u8>> {
+    // HPACK: `:method: GET`, `:scheme: http`, then `:path` and `:authority` as literals.
+    let mut headers = vec![0x82, 0x86];
+    for (name, value) in [(0x04, path), (0x01, "localhost")] {
+        headers.extend([name, u8::try_from(value.len())?]);
+        headers.extend(value.as_bytes());
+    }
+    let mut bytes = vec![0, 0, u8::try_from(headers.len())?, 1, 5, 0, 0, 0, stream];
+    bytes.extend(headers);
+    Ok(bytes)
+}
+
+const DATA: u8 = 0;
+const HEADERS: u8 = 1;
+const RST_STREAM: u8 = 3;
+const GOAWAY: u8 = 7;
+const END_STREAM: u8 = 1;
+
+struct Http2Frame {
+    kind: u8,
+    flags: u8,
+    stream: u32,
+    payload: Vec<u8>,
+}
+
+async fn frame(client: &mut (impl AsyncRead + Unpin)) -> Result<Http2Frame> {
+    let read = async {
+        // 24 bits of length, 8 bits of kind, 8 bits of flags, 32 bits of stream.
+        let head = client.read_u32().await?;
+        let kind = u8::try_from(head & 0xff)?;
+        let flags = client.read_u8().await?;
+        let stream = client.read_u32().await?;
+        let mut payload = vec![0; usize::try_from(head >> 8)?];
+        client.read_exact(&mut payload).await?;
+        anyhow::ensure!(kind != GOAWAY, "the server ended the connection");
+        Ok(Http2Frame {
+            kind,
+            flags,
+            stream,
+            payload,
+        })
+    };
+    let frame = tokio::time::timeout(Duration::from_secs(20), read).await;
+    frame.map_err(|_| anyhow::anyhow!("no frame: the stream stays open"))?
+}
+
+/// Read until the end of `stream`, and give the number of its data bytes.
+async fn answered(client: &mut (impl AsyncRead + Unpin), stream: u32) -> Result<usize> {
+    let mut size = 0;
+    loop {
+        let frame = frame(client).await?;
+        anyhow::ensure!(frame.kind != RST_STREAM, "reset of stream {}", frame.stream);
+        if frame.stream != stream {
+            continue;
+        }
+        match frame.kind {
+            // HPACK: `:status: 200`.
+            HEADERS => assert_eq!(frame.payload.first(), Some(&0x88)),
+            DATA => size += frame.payload.len(),
+            _ => {}
+        }
+        if matches!(frame.kind, HEADERS | DATA) && frame.flags & END_STREAM != 0 {
+            return Ok(size);
+        }
+    }
 }
 
 fn hdr(r: &reqwest::Response, name: &str) -> String {
@@ -567,19 +667,7 @@ async fn a_client_that_does_not_read_loses_its_connection() -> Result<()> {
 async fn a_tls_client_that_does_not_read_loses_its_connection() -> Result<()> {
     let server = Server::start().await?;
     let front = front(&server, TlsMode::SelfSigned).await?;
-    let pem = front.state.tls.as_ref().unwrap().cert_pem.clone();
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut pem.as_bytes()) {
-        roots.add(cert?)?;
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let mut client = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect("localhost".try_into()?, connect(front.addr).await?)
-        .await?;
+    let mut client = tls_connect(&front, &[]).await?;
     let request = format!("GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", front.path);
     client.write_all(request.as_bytes()).await?;
     client.flush().await?;
@@ -621,4 +709,82 @@ async fn an_idle_connection_stays_open() -> Result<()> {
         assert!(head(&mut client).await?.starts_with("HTTP/1.1 200"));
     }
     Ok(())
+}
+
+/// Stream 1 gets no new window, but the client reads its socket. Only this stream must end.
+async fn blocked_stream(
+    client: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    front: &Front,
+) -> Result<()> {
+    let mut bytes = http2_start();
+    bytes.extend(http2_get(1, &front.path)?);
+    bytes.extend(http2_get(3, "/healthz")?);
+    client.write_all(&bytes).await?;
+    client.flush().await?;
+    assert!(
+        answered(client, 3).await? > 0,
+        "a stream beside the blocked one"
+    );
+
+    let reset = loop {
+        let frame = frame(client).await?;
+        if frame.kind == RST_STREAM {
+            break frame;
+        }
+    };
+    assert_eq!(reset.stream, 1);
+    assert_eq!(reset.payload, [0, 0, 0, 8], "CANCEL");
+
+    client.write_all(&http2_get(5, "/healthz")?).await?;
+    client.flush().await?;
+    assert!(answered(client, 5).await? > 0, "a stream after the reset");
+
+    let start = Instant::now();
+    while front.state.inflight.get() > 0 {
+        anyhow::ensure!(start.elapsed() < Duration::from_secs(10), "still counted");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http2_stream_that_its_client_does_not_read_ends_alone() -> Result<()> {
+    let server = Server::start().await?;
+    let front = front(&server, TlsMode::Off).await?;
+    let mut client = connect(front.addr).await?;
+    blocked_stream(&mut client, &front).await?;
+    let metrics = server.get_text("/metrics", &[]).await?;
+    assert!(metrics.contains("walgit_http2_stream_timeout_total"));
+    Ok(())
+}
+
+/// The transfer needs about 6 s, which is three times the limit. The object is one chunk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_http2_stream_gets_all_bytes() -> Result<()> {
+    let server = Server::start().await?;
+    let front = front(&server, TlsMode::Off).await?;
+    let (mut read, mut write) = connect(front.addr).await?.into_split();
+    let mut bytes = http2_start();
+    bytes.extend(http2_get(1, &front.path)?);
+    write.write_all(&bytes).await?;
+    let window = async {
+        for _ in 0..BLOCKED_OBJECT / (1024 * 1024) {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            // WINDOW_UPDATE of 1 MiB for stream 1.
+            let update = [0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0x10, 0, 0];
+            write.write_all(&update).await?;
+        }
+        anyhow::Ok(())
+    };
+    let (sent, size) = tokio::join!(window, answered(&mut read, 1));
+    assert_eq!(size?, BLOCKED_OBJECT);
+    sent
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http2_stream_over_tls_ends_alone() -> Result<()> {
+    let server = Server::start().await?;
+    let front = front(&server, TlsMode::SelfSigned).await?;
+    let mut client = tls_connect(&front, &[b"h2"]).await?;
+    blocked_stream(&mut client, &front).await
 }

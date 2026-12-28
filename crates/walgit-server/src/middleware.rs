@@ -212,10 +212,10 @@ const SILENCE_ANSWER: &str = "no progress for the time limit of the server; the 
      change is unknown, inspect the present state before you try again";
 
 /// When a request last moved a frame of its request body or of its response body.
-struct Progress(Mutex<Instant>);
+pub(crate) struct Progress(Mutex<Instant>);
 
 impl Progress {
-    fn touch(&self) {
+    pub(crate) fn touch(&self) {
         *self.0.lock() = Instant::now();
     }
 
@@ -272,6 +272,17 @@ fn cut(slot: &Weak<Mutex<Slot>>) {
     drop(body);
     if let Some(reader) = reader {
         reader.wake();
+    }
+}
+
+/// Cuts a request body at its drop. The response body holds it: the task of a push can keep
+/// the request body after the end of the response, and this handle keeps an HTTP/2 stream
+/// open. The watch of `limit_silence` ends with the response, so it cannot do this.
+struct CutOnDrop(Weak<Mutex<Slot>>);
+
+impl Drop for CutOnDrop {
+    fn drop(&mut self) {
+        cut(&self.0);
     }
 }
 
@@ -344,8 +355,11 @@ pub async fn limit_silence(
         }
     };
 
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    // On HTTP/2, the parts of one large frame are progress also (`http2_stream`).
+    parts.extensions.insert(progress.clone());
     let (body, download) = WatchedBody::wrap(body, &progress);
+    let upload_end = CutOnDrop(upload.clone());
     // The drop of the set stops the watch.
     let mut watch = tokio::task::JoinSet::new();
     watch.spawn(async move {
@@ -358,7 +372,7 @@ pub async fn limit_silence(
     });
     let body = axum::body::Body::new(CountedBody {
         inner: body,
-        _held: watch,
+        _held: (watch, upload_end),
     });
     Response::from_parts(parts, body)
 }
@@ -593,6 +607,22 @@ mod tests {
             silent_body()
         });
         let _response = watched(handler, SHORT, silent_body()).await;
+        let ended = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert_eq!(ended, Ok(Some(true)));
+    }
+
+    /// As an HTTP/2 stream that ends while the task of a push still reads the upload.
+    #[tokio::test]
+    async fn the_end_of_the_response_ends_the_reader_of_the_upload() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler = post(move |body: Body| async move {
+            tokio::spawn(async move {
+                let upload = axum::body::to_bytes(body, usize::MAX).await;
+                let _ = tx.send(upload.is_err());
+            });
+            silent_body()
+        });
+        drop(watched(handler, LIMIT, silent_body()).await);
         let ended = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
         assert_eq!(ended, Ok(Some(true)));
     }

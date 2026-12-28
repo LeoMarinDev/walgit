@@ -5864,6 +5864,7 @@ dependencies = [
  "http-body-util",
  "humantime",
  "hyper 1.11.0",
+ "hyper-util",
  "jsonwebtoken 11.0.0",
  "libc",
  "metrics",

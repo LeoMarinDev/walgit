@@ -45,6 +45,7 @@ mod fsck_findings;
 pub mod guarded_push;
 pub mod health;
 mod heartbeat;
+mod http2_stream;
 pub mod instance;
 pub mod lfs;
 pub mod lfs_upstream;
@@ -603,10 +604,8 @@ impl axum::serve::Listener for NodelayListener {
     }
 }
 
-/// Enable `TCP_NODELAY` on an accepted stream. Applied via `Listener::tap_io`, because
-/// axum's blanket `Connected` impl for `TapIo` supplies the peer `SocketAddr` to
-/// `ConnectInfo` (used by the accel-redirect loopback check). Git's receive-pack status is
-/// many small pkt-lines; leaving Nagle on turns those into delayed-ACK stalls.
+/// Enable `TCP_NODELAY` on an accepted stream, via `Listener::tap_io`. Git's receive-pack
+/// status is many small pkt-lines; leaving Nagle on turns those into delayed-ACK stalls.
 fn set_nodelay(stream: &mut WriteLimit) {
     if let Err(e) = stream.tcp().set_nodelay(true) {
         tracing::debug!(error = ?e, "failed to set TCP_NODELAY");
@@ -628,8 +627,8 @@ pub async fn serve(
     bridge::spawn_sweeper(state.clone());
     spawn_runtime_watchdog(state.registry.tasks().clone(), state.inflight.clone());
     let app = router(state);
-    let write_limit = state_for_shutdown.cfg.server.request_timeout;
-    let listener = TcpAccept::bind(addr, write_limit).await?;
+    let request_timeout = state_for_shutdown.cfg.server.request_timeout;
+    let listener = TcpAccept::bind(addr, request_timeout).await?;
     let tls = state_for_shutdown.tls.clone();
     tracing::info!(%addr, addrs = ?listener.addrs(), tls = tls.is_some(), url = %listen_url(&state_for_shutdown.cfg), "walgit-server listening");
 
@@ -672,23 +671,16 @@ pub async fn serve(
     };
     let serving = async move {
         if let Some(t) = tls {
-            axum::serve(
-                tls::TlsListener {
-                    tcp: listener,
-                    acceptor: t.acceptor.clone(),
-                },
-                app,
-            )
-            .with_graceful_shutdown(graceful)
-            .await
+            let listener = tls::TlsListener {
+                tcp: listener,
+                acceptor: t.acceptor.clone(),
+            };
+            // Without the address of the client, as before: a TLS client gets no loopback trust.
+            http2_stream::serve_connections(listener, app, false, request_timeout, graceful).await;
         } else {
             use axum::serve::ListenerExt;
-            axum::serve(
-                NodelayListener(listener).tap_io(set_nodelay),
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(graceful)
-            .await
+            let listener = NodelayListener(listener).tap_io(set_nodelay);
+            http2_stream::serve_connections(listener, app, true, request_timeout, graceful).await;
         }
     };
     // In-flight requests get `server.drain_timeout` from phase 2 on (a stuck
@@ -696,7 +688,7 @@ pub async fn serve(
     // connections, we cap that.
     let bound = state_for_shutdown.cfg.server.drain_timeout;
     tokio::select! {
-        r = serving => r?,
+        () = serving => {}
         () = async { phase2.notified().await; tokio::time::sleep(bound).await } => {
             tracing::warn!(?bound, "shutdown: in-flight requests still open past server.drain_timeout; exiting");
         }

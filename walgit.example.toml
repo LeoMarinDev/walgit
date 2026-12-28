@@ -19,6 +19,8 @@ request_timeout = "1h"            # longest time in which a request moves no byt
                                   # for at most 24 h.
                                   # Also the limit for a client that does not read: if its socket accepts no byte
                                   # for this time, the server resets the connection.
+                                  # Also the limit for one HTTP/2 stream that its client does not read: the server
+                                  # resets this stream, and the other streams of the connection continue.
 drain_timeout = "20s"             # after SIGTERM, phase 2: how long in-flight requests may finish once /readyz is 503
                                   # and new fetch/push/LFS are refused (503 + Retry-After). The running maintenance unit
                                   # is interrupted at once in phase 1 while serving continues.
