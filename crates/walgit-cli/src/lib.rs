@@ -360,6 +360,16 @@ enum WalAction {
         #[arg(long)]
         bitmap: Option<PathBuf>,
     },
+    /// Remove the reasons of refused contents from the absent-blob record, so that a version
+    /// without the contents rule can open the repository again. The contents stay absent.
+    /// The output is the only copy of the reasons: keep it.
+    DropRefusals {
+        /// `owner/name`. Its contents rule must be off.
+        repo: String,
+        /// Change the record. Without this flag, the command only lists the refused contents.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Derive a pack's reverse index (`.rev`) from its `.idx` alone — seconds for
     /// a 32 GB pack (`git index-pack --rev-index` re-reads the whole pack: hours).
     /// Byte-identical to git's. Feed the result to `annotate-pack --rev`.
