@@ -14,7 +14,7 @@ use serde::Serialize;
 use walgit_git::content_rule::{ContentRule, PathList, missing_contents, select_contents};
 use walgit_git::repair::refs_to;
 use walgit_git::stop::{StopSignal, stoppable};
-use walgit_git::{AbsentSet, GitError, LocalRepo, RefView, RepoId};
+use walgit_git::{AbsentSet, GitError, RefView, RepoId};
 use walgit_proto::v1::Manifest;
 use walgit_store::ObjectStoreExt;
 use walgit_wal::{AbsentRecord, AbsentUpdate, RepoHandle};
@@ -284,13 +284,14 @@ struct ContentCheck {
 }
 
 impl ContentCheck {
-    /// `repo` has only the live packs. Blocking.
-    fn run(repo: &LocalRepo, record: &AbsentRecord, stop: &StopSignal) -> Result<Self, GitError> {
+    /// The repository of `view` has only the live packs. Blocking.
+    fn run(view: &AuditView, stop: &StopSignal) -> Result<Self, GitError> {
+        let (repo, record) = (&view.repo, &view.record);
         let mut check = Self {
             permitted: record.blobs.clone(),
             ..Self::default()
         };
-        let paths = PathList::parse(&record.paths)?;
+        let paths = view.rule.paths_with(&PathList::parse(&record.paths)?);
         let refs = RefView::new(repo.refs_arc()?);
         let id = |hex: &str| {
             gix_hash::ObjectId::from_hex(hex.as_bytes()).map_err(|e| GitError::Gix(Box::new(e)))
@@ -310,6 +311,8 @@ impl ContentCheck {
                 )),
             }
         }
+        // The rule refused these contents, so no range can need them.
+        required.retain(|id| !record.refused.contains_key(id));
         check.required = AbsentSet::from_unsorted(required);
         match missing_contents(repo.path(), &check.required, stop) {
             Ok(lost) => check.lost = lost,
@@ -582,9 +585,7 @@ async fn run(
             let check = if let Some(view) = view {
                 // The limit is for the walks through all ranges.
                 let deadline = Instant::now().checked_add(state.cfg.content_fetch.timeout);
-                let work = stoppable(deadline, move |stop| {
-                    ContentCheck::run(&view.repo, &view.record, stop)
-                });
+                let work = stoppable(deadline, move |stop| ContentCheck::run(&view, stop));
                 work.await.map_err(|e| format!("fsck: {e}"))?
             } else {
                 ContentCheck::default()

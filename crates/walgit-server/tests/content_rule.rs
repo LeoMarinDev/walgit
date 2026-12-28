@@ -8316,6 +8316,8 @@ async fn a_fetch_records_each_refused_content_and_asks_one_time() {
     let stored = stored_ids(&handle).await;
     assert!(!has(&stored, &gone) && !has(&stored, &binary));
 
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+
     // A push changes the record between the download and the publish.
     trace.clear();
     let (_state, link, base, _cache) = counted(&server).await;
@@ -8341,6 +8343,8 @@ async fn a_fetch_records_each_refused_content_and_asks_one_time() {
     assert_eq!([wants(&gone), wants(&binary), wants(&large)], [0, 0, 1]);
     let stored = stored_ids(&handle).await;
     assert!(expected.iter().all(|(id, ..)| !has(&stored, id)));
+
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
 
     let events = Logs::get().fetches(&url);
     let counts = events.iter().map(|e| e.contains(" refused=2"));
@@ -8378,6 +8382,7 @@ async fn a_fetch_needs_a_path_that_both_lists_permit() {
     }
     assert!(has(&stored, &blob(&src, &tip, "both.txt")));
     assert_eq!(refused(&handle).await, []);
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
 }
 
 /// The request names only `main`, but the rule now permits a content of `side`.
@@ -8422,6 +8427,7 @@ async fn a_fetch_after_a_wider_rule_gets_the_refused_contents_of_each_range() {
     assert_eq!(refused(&handle).await, expected);
     let stored = stored_ids(&handle).await;
     assert!(has(&stored, &large) && has(&stored, &logo));
+    assert_eq!(audit(&wide.state, &handle, &[]).await.0.problems, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8444,6 +8450,9 @@ async fn wider_patterns_wait_for_a_fetch_that_names_the_ref() {
     fetch(&off, "r", &body).await.unwrap();
     assert!(!trace.text().contains(&logo));
     assert!(record(&handle).await.absent.contains(&logo));
+    // The branch needs the content now, so its absence is a finding.
+    let (found, _) = audit(&off.state, &handle, &[]).await;
+    assert_eq!(found.missing, sorted(&[&logo]));
 
     let body = request(&url, &[entry(name, &side, &side, &side)]);
     fetch(&off, "r", &body).await.unwrap();
@@ -8634,4 +8643,141 @@ async fn a_repair_of_a_refused_ref_target_ends_with_an_error() {
     }
     assert_eq!(refused(&handle).await, []);
     assert!(private_repairs(&server).is_empty());
+}
+
+/// The status, the header `cache-control` and the text of a blob answer.
+async fn blob_answer(server: &Server, path: &str) -> (u16, String, String) {
+    let url = format!("{}/o/r/api/blob/{path}", server.base_url);
+    let answer = step("read blob", reqwest::get(url)).await.unwrap();
+    let control = answer.headers().get("cache-control");
+    let control = control
+        .map_or("", |value| value.to_str().unwrap())
+        .to_owned();
+    let status = answer.status().as_u16();
+    let text = step("read answer", answer.text()).await.unwrap();
+    (status, control, text)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_blob_api_gives_the_reason_of_a_refused_content() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let long = "long\n".repeat(30);
+    let files = [
+        ("x.bin", Some("a\0b")),
+        ("long.txt", Some(&*long)),
+        ("logo.png", Some("image\n")),
+        ("ok.txt", Some("valid\n")),
+    ];
+    let tip = commit_files(&src, &src.c3, &files);
+    add_to_remote(&src, &url, &[&tip]);
+    let (server, handle) = empty_front(|c| {
+        small_text(c);
+        c.contents.paths = vec!["**".into(), "!*.png".into()];
+    })
+    .await;
+    let body = request(&url, &[entry(MAIN, &tip, "", &tip)]);
+    fetch(&server, "r", &body).await.unwrap();
+
+    // The base pack of this host stays in the store.
+    let (compacted, _) = op(&server.state, "r", "compact", &["force", "base"]).await;
+    compacted.unwrap();
+    drop(step("sync", handle.sync()).await.unwrap());
+    let packs = handle.manifest().packs.clone();
+    let all: u64 = packs.iter().map(|p| p.pack_size + p.idx_size).sum();
+    let remote = server.start_sibling_with(|c| {
+        c.cache.mode = walgit_config::CacheMode::Budget;
+        c.cache.max_bytes = walgit_config::ByteSize::b(all - 1);
+    });
+    let remote = step("start sibling", remote).await.unwrap();
+    let copy = open(&remote, "r").await;
+    assert!(!copy.remote_served().is_empty());
+
+    for host in [&server, &remote] {
+        for rev in [tip.as_str(), "main"] {
+            for (name, reason, other, size) in [
+                ("x.bin", "binary", "too_large", 3),
+                ("long.txt", "too_large", "binary", 150),
+            ] {
+                let (status, control, text) = blob_answer(host, &format!("{rev}/{name}")).await;
+                assert_eq!(
+                    (status, &*control),
+                    (200, "no-store"),
+                    "{rev} {name}: {text}"
+                );
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["size"], size, "{value}");
+                assert_eq!(value[reason], true, "{value}");
+                assert_eq!(
+                    (&value["name"], &value["path"]),
+                    (&json!(name), &json!(name))
+                );
+                assert!(value.get(other).is_none() && value.get("contents").is_none());
+            }
+            let (status, ..) = blob_answer(host, &format!("{rev}/logo.png")).await;
+            assert_eq!(status, 404, "{rev}");
+            let (status, _, text) = blob_answer(host, &format!("{rev}/ok.txt?raw")).await;
+            assert_eq!((status, &*text), (200, "valid\n"), "{rev}");
+            let (_, listing) = tree_answer(host, rev).await;
+            let entries = listing["entries"].as_array().unwrap();
+            for (name, size) in [
+                ("x.bin", -1),
+                ("long.txt", -1),
+                ("logo.png", -1),
+                ("ok.txt", 6),
+            ] {
+                let found = entries.iter().find(|entry| entry["name"] == name);
+                assert_eq!(found.unwrap()["size"], size, "{rev} {name}");
+            }
+        }
+    }
+
+    // A fetch without a rule brings the contents, and each host then gives them.
+    let off = sibling_front(&server, |_| {}).await;
+    let body = request(&url, &[entry(MAIN, &tip, &tip, &tip)]);
+    fetch(&off, "r", &body).await.unwrap();
+    let (status, _, text) = blob_answer(&server, &format!("{tip}/long.txt")).await;
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((status, &value["contents"]), (200, &json!(long)), "{value}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_keeps_a_refused_content_absent() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let long = "long\n".repeat(30);
+    let tip = commit_files(&src, &src.c3, &[("x.bin", Some("a\0b"))]);
+    let pushed = commit_files(&src, &tip, &[("long.txt", Some(&long))]);
+    add_to_remote(&src, &url, &[&tip]);
+    let (server, handle) = empty_front(small_text).await;
+    let body = request(&url, &[entry(MAIN, &tip, "", &tip)]);
+    fetch(&server, "r", &body).await.unwrap();
+    let pack = pack_without(&src, &pushed, &tip, &[]);
+    let body = push_body(&[(MAIN, &tip, &pushed)], &pack);
+    assert_ok(&send_push(&server.base_url, "r", body).await, MAIN);
+
+    let mut expected = vec![
+        (blob(&src, &tip, "x.bin"), "binary", 3),
+        (blob(&src, &pushed, "long.txt"), "too_large", 150),
+    ];
+    expected.sort_unstable();
+    for flags in [&[][..], &["force"], &["force", "base"]] {
+        if !flags.is_empty() {
+            let (compacted, _) = op(&server.state, "r", "compact", flags).await;
+            compacted.unwrap();
+        }
+        assert_eq!(refused(&handle).await, expected, "{flags:?}");
+        let stored = stored_ids(&handle).await;
+        assert!(has(&stored, &pushed), "{flags:?}");
+        assert!(
+            expected.iter().all(|(id, ..)| !has(&stored, id)),
+            "{flags:?}"
+        );
+        for audited in [&["connectivity"][..], &[]] {
+            let (found, _) = audit(&server.state, &handle, audited).await;
+            assert_eq!((found.missing.len(), found.problems), (0, 0), "{flags:?}");
+        }
+    }
+    let manifest = handle.manifest();
+    assert!(manifest.packs.iter().any(|p| p.tier > 0));
 }

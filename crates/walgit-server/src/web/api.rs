@@ -28,6 +28,7 @@ use axum::{
 };
 use futures::StreamExt;
 use serde::Serialize;
+use walgit_git::content_test::{Refusal, RefusalReason};
 use walgit_git::stop::task_failed;
 use walgit_store::{GetOptions, ObjectStore, Prefixed, PutBody, PutMode};
 use walgit_wal::{ObjectAccess, RepoHandle, Reporter};
@@ -1220,10 +1221,11 @@ async fn blob(
                 if !mode.is_blob_or_symlink() {
                     return Err(not_found(format!("'{}' is not a file", res.path)));
                 }
-                let (_, size) = remote
-                    .kind_and_size(&target)
-                    .await?
-                    .ok_or_else(|| not_found("blob"))?;
+                let Some((_, size)) = remote.kind_and_size(&target).await? else {
+                    let refusal = refusal_of(&r.handle, &target).await;
+                    let refusal = refusal.ok_or_else(|| not_found("blob"))?;
+                    return Ok(refused_blob(&res, name, refusal));
+                };
                 if size as usize > MAX_BLOB {
                     (size as i64, None)
                 } else {
@@ -1234,8 +1236,14 @@ async fn blob(
                 let (id, size) = local_entry(&r.local, &res, "blob").await?;
                 match size {
                     Some(size) if size > MAX_BLOB as i64 => (size, None),
-                    // Without a size the blob is absent, and the read reports it.
-                    _ => {
+                    // Without a size the blob is absent. Without a reason the read reports it.
+                    size => {
+                        if size.is_none()
+                            && let Ok(oid) = gix_hash::ObjectId::from_hex(id.as_bytes())
+                            && let Some(refusal) = refusal_of(&r.handle, &oid).await
+                        {
+                            return Ok(refused_blob(&res, name, refusal));
+                        }
                         let args = vec!["cat-file".into(), "blob".into(), id];
                         let bytes = git(&r.local, args).await?;
                         (bytes.len() as i64, Some(bytes))
@@ -1296,6 +1304,29 @@ async fn blob(
         },
     )
     .await
+}
+
+/// Why the contents rule refused the absent blob `id`.
+async fn refusal_of(handle: &RepoHandle, id: &gix_hash::ObjectId) -> Option<Refusal> {
+    let record = handle.load_absent(&handle.manifest()).await.ok()??;
+    record.refused.get(id).copied()
+}
+
+/// The answer for a refused content. No cache keeps it, because a later fetch can bring the
+/// content.
+fn refused_blob(res: &Resolved, name: String, refusal: Refusal) -> Rendered {
+    let is = |reason| (refusal.reason == reason).then_some(true);
+    let body = json_bytes(&Blob {
+        ref_name: res.ref_name.clone(),
+        sha: res.sha.clone(),
+        path: res.path.clone(),
+        name,
+        size: i64::try_from(refusal.size).unwrap_or(i64::MAX),
+        contents: None,
+        binary: is(RefusalReason::Binary),
+        too_large: is(RefusalReason::TooLarge),
+    });
+    Rendered::json(body, "no-store", None)
 }
 
 // ---- commits -------------------------------------------------------------------

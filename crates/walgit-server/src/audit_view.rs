@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use walgit_config::Config;
+use walgit_git::content_rule::ContentRule;
 use walgit_git::live_packs::{link_live_packs, live_packs};
 use walgit_git::remote_access::PrivateDir;
 use walgit_git::stop::task_failed;
@@ -36,6 +37,8 @@ pub(crate) struct AuditView {
     /// The head of the manifest that names the packs and the refs.
     pub seq: u64,
     pub record: Arc<AbsentRecord>,
+    /// The contents rule of the same manifest.
+    pub rule: ContentRule,
     /// None only during the drop.
     dir: Option<PrivateDir>,
 }
@@ -81,6 +84,7 @@ impl AuditView {
                 "the repository has no absent-blob record".into(),
             ));
         };
+        let rule = ContentRule::parse(&*handle.contents_for(&manifest)?)?;
         let (parent, local) = (audit_dir(cfg), handle.local().clone());
         let made = tokio::task::spawn_blocking(move || {
             let live = live_packs(&local, &manifest.packs)?;
@@ -93,6 +97,7 @@ impl AuditView {
                 repo,
                 seq: manifest.head_seq,
                 record,
+                rule,
                 dir: Some(dir),
             })
         });
