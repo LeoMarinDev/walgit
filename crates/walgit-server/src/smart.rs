@@ -1311,7 +1311,7 @@ async fn receive_pack_process(
         }
         Err(e) => {
             tracing::error!(error = ?e, "receive-pack publish failed");
-            return Err(ApiError::Internal(format!("publish failed: {e}")));
+            return Err(wal_err(e));
         }
     };
     for (name, res) in per_ref_pub {
@@ -1738,12 +1738,29 @@ fn git_err(e: walgit_git::GitError) -> ApiError {
 pub(crate) fn wal_err(e: walgit_wal::WalError) -> ApiError {
     match &e {
         walgit_wal::WalError::NotFound => ApiError::NotFound(e.to_string()),
-        walgit_wal::WalError::TooLarge { .. } => ApiError::ServiceUnavailable(e.to_string()),
+        // `Retry`: other writers won each attempt, and nothing landed.
+        walgit_wal::WalError::TooLarge { .. } | walgit_wal::WalError::Retry { .. } => {
+            ApiError::ServiceUnavailable(e.to_string())
+        }
         // A store call that timed out / was throttled: fail fast, let the
         // client retry (never hang the request on the bucket).
         walgit_wal::WalError::Store(se) if se.is_retryable() || se.is_conflict() => {
             ApiError::ServiceUnavailable(format!("object store: {se}"))
         }
         _ => ApiError::Internal(format!("wal: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use walgit_wal::WalError;
+
+    #[test]
+    fn only_a_known_loss_asks_the_client_to_try_again() {
+        let lost = wal_err(WalError::Retry { attempts: 3 });
+        assert!(matches!(lost, ApiError::ServiceUnavailable(_)), "{lost:?}");
+        let unknown = wal_err(WalError::CommitUnknown("no evidence".into()));
+        assert!(matches!(unknown, ApiError::Internal(_)), "{unknown:?}");
     }
 }

@@ -240,7 +240,7 @@ impl<'a> Push<'a> {
                 }
                 Err(e) => {
                     tracing::error!(error = ?e, "receive-pack publish failed");
-                    return Err(ApiError::Internal(format!("publish failed: {e}")).into());
+                    return Err(wal_err(e).into());
                 }
             };
             tracing::info!(

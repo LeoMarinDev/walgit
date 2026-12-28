@@ -43,7 +43,7 @@
 //!   by the simulation suite (`crates/walgit-server/tests/sim.rs`).
 
 use crate::absent::{AbsentBatch, PackRemoval};
-use crate::error::{RefError, WalError};
+use crate::error::{RefError, WalError, copy_error};
 use crate::handle::RepoHandle;
 use crate::snapshots::put_snapshot;
 use prost::Message;
@@ -834,8 +834,8 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                 continue;
             }
             Err(e) => {
-                let msg = e.to_string();
-                return finish_with_error_msg(batch, &valid_indices, &msg, e);
+                // No manifest CAS was sent, so the outcome is known: nothing landed.
+                return finish_with_error(batch, &valid_indices, e);
             }
         };
         let first_seq = slot.first_seq;
@@ -1088,27 +1088,26 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
 /// Send error responses to ALL request senders, then return the error.
 /// Used when the batch fails before the CAS loop (upload, sync, refs).
 fn finish_all_errors(batch: Vec<PublishRequest>, err: WalError) -> Result<(), WalError> {
-    let msg = err.to_string();
     for req in batch {
-        let _ = req.response.send(Err(WalError::Corrupt(msg.clone())));
+        let _ = req.response.send(Err(copy_error(&err)));
     }
     Err(err)
 }
+
 /// Send error responses to valid request senders, then return the error.
-/// Converts the error to a string for each sender since `WalError` is not Clone.
+/// Each sender gets its own error of the same type.
 fn finish_with_error(
     batch: Vec<PublishRequest>,
     valid_indices: &[usize],
     err: WalError,
 ) -> Result<(), WalError> {
-    let msg = err.to_string();
     // Every waiter gets an answer: the valid ones the batch error, the
     // rejected ones their per-ref rejection would be lost here — report the
     // batch error too rather than dropping the channel ("publisher dropped
     // response" told the caller nothing).
     let _ = valid_indices;
     for req in batch {
-        let _ = req.response.send(Err(WalError::Corrupt(msg.clone())));
+        let _ = req.response.send(Err(copy_error(&err)));
     }
     Err(err)
 }

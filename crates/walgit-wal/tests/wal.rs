@@ -3235,6 +3235,85 @@ async fn a_refused_cas_without_a_manifest_read_is_unknown() {
     }
 }
 
+/// One failed upload ends the batch. Each push of the batch learns that the store failed for
+/// now, so that its client can try again, and not that the repository is corrupt.
+#[tokio::test]
+async fn each_waiter_gets_the_type_of_the_error() {
+    use walgit_store::fault::{FaultPlan, FaultStore};
+    // The upload of the pack fails, then the claim of the log slot.
+    for failed in [".pack", "log/"] {
+        let cache = tempfile::tempdir().unwrap();
+        let link = FaultStore::new(MemoryStore::shared(), "batch", 1);
+        let handle = Registry::new(link.clone(), Arc::new(make_config(cache.path(), 50)))
+            .create(&repo_id("o", "waiters"), ObjectFormat::Sha1)
+            .await
+            .unwrap();
+        let work = WorkRepo::new();
+        let tip = work.commit("first", "content");
+        let pack = ingest_pack_data(&handle, work.create_pack()).await.unwrap();
+        let plan = FaultPlan {
+            p_err_before: 1.0,
+            ..Default::default()
+        };
+        link.set(plan.with_only(&[failed]));
+        // Only the first push has a pack: the second fails only as a part of the same batch.
+        let (first, second) = tokio::join!(
+            handle.publish_push_synced(
+                Some(pack),
+                make_txn(vec![("refs/heads/main", "", &tip)]),
+                HashMap::new(),
+            ),
+            handle.publish_push_synced(
+                None,
+                make_txn(vec![("refs/heads/other", "", &tip)]),
+                HashMap::new(),
+            ),
+        );
+        for answer in [first, second] {
+            let answer = answer.map(|r| r.per_ref);
+            assert!(
+                matches!(&answer, Err(walgit_wal::WalError::Store(e)) if e.is_retryable()),
+                "{failed}: {answer:?}"
+            );
+        }
+    }
+}
+
+/// A push that gets no log slot sent no manifest CAS: it did not land, and its answer says so.
+#[tokio::test]
+async fn a_failed_claim_is_not_an_unknown_result() {
+    use walgit_store::fault::{FaultPlan, FaultStore};
+    let cache = tempfile::tempdir().unwrap();
+    let link = FaultStore::new(MemoryStore::shared(), "claim", 1);
+    let handle = Registry::new(link.clone(), Arc::new(make_config(cache.path(), 0)))
+        .create(&repo_id("o", "claim"), ObjectFormat::Sha1)
+        .await
+        .unwrap();
+    let work = WorkRepo::new();
+    let tip = work.commit("first", "content");
+    let pack = ingest_pack_data(&handle, work.create_pack()).await.unwrap();
+    let plan = FaultPlan {
+        p_err_before: 1.0,
+        ..Default::default()
+    };
+    link.set(plan.with_only(&["log/"]));
+    let answer = handle
+        .publish_push_synced(
+            Some(pack),
+            make_txn(vec![("refs/heads/main", "", &tip)]),
+            HashMap::new(),
+        )
+        .await
+        .map(|r| r.per_ref);
+    assert!(
+        matches!(&answer, Err(walgit_wal::WalError::Store(e)) if e.is_retryable()),
+        "{answer:?}"
+    );
+    link.heal();
+    drop(handle.sync().await.unwrap());
+    assert_eq!(handle.manifest().head_seq, 0);
+}
+
 /// The manifest as the bucket holds it, read past every link.
 async fn truth_manifest(truth: &MemoryStore, id: &RepoId) -> walgit_proto::v1::Manifest {
     use walgit_store::ObjectStoreExt;

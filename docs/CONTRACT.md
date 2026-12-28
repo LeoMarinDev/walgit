@@ -335,6 +335,8 @@ impl RepoHandle {
   /// cas_update manifest (head_seq+1, packs+=, log_segments+=); on PreconditionFailed: re-sync, re-verify
   /// old values (RefConflict per ref → whole push rejected unless !atomic and per-ref reporting), retry.
   /// Then apply refs locally. Coalesces concurrent publishes on this handle (wal.batch_window/max_batch).
+  /// A failed batch gives each of its pushes an error of the same type. `Retry`: other writers won each attempt and
+  /// nothing landed (HTTP 503). `CommitUnknown`: the manifest CAS can have landed or can still land (HTTP 500).
   pub async fn publish_push(&self, pack: Option<IngestedPack>, txn: RefTransaction, meta: HashMap<String,String>)
       -> Result<PublishResult, WalError>;
   pub struct PublishResult { pub seq: u64, pub per_ref: Vec<(String, Result<(), RefError>)> }
@@ -368,7 +370,8 @@ pub struct AbsentRecord { pub object_format: String, pub blobs: Arc<AbsentSet>, 
 pub struct AbsentUpdate; impl AbsentUpdate { pub fn new(base: &Manifest, record: AbsentRecord) -> Self; }
 /// AbsentConflict: the record changed since that manifest. Nothing landed: sync, load, calculate again, retry.
 pub enum WalError { NotFound, AlreadyExists, RefConflict{name, expected, actual}, AbsentConflict, Store(StoreError),
-                    Coord(CoordError), Git(GitError), Corrupt(String), Retry{attempts}, Io(std::io::Error) }
+                    Coord(CoordError), Git(GitError), Corrupt(String), Invalid(String), Retry{attempts},
+                    CommitUnknown(String), Io(std::io::Error), TooLarge{bytes, max} }
 pub enum RefError { NonFastForward, Conflict{expected,actual}, Rejected(String), Missing }
 ```
 
