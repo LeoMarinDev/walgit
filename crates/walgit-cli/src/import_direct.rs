@@ -290,7 +290,7 @@ pub fn decide_resume(
 
 pub async fn run(opts: DirectOptions, cfg: &Arc<Config>, force: bool) -> Result<()> {
     let store = open_store(cfg).await?;
-    let report = run_with_store(opts, store, force).await?;
+    let report = run_into(opts, store, cfg, force).await?;
     println!(
         "import: seq {}, {} object(s) uploaded, {} skipped, {} manifest write(s){}{}",
         report.seq,
@@ -303,11 +303,22 @@ pub async fn run(opts: DirectOptions, cfg: &Arc<Config>, force: bool) -> Result<
     Ok(())
 }
 
-/// The import proper, against `store` (tests pass a shared in-memory store). `force`: see
-/// [`ResumeDecision`]. Re-running a completed import is a no-op; an interrupted one resumes.
+/// [`run_into`] on a host with the default configuration.
+#[cfg(test)]
 pub async fn run_with_store(
     opts: DirectOptions,
     store: walgit_store::DynStore,
+    force: bool,
+) -> Result<ImportReport> {
+    run_into(opts, store, &Config::default(), force).await
+}
+
+/// The import proper, against `store` (tests pass a shared in-memory store). `force`: see
+/// [`ResumeDecision`]. Re-running a completed import is a no-op; an interrupted one resumes.
+async fn run_into(
+    opts: DirectOptions,
+    store: walgit_store::DynStore,
+    host: &Config,
     force: bool,
 ) -> Result<ImportReport> {
     let started = Instant::now();
@@ -407,6 +418,13 @@ pub async fn run_with_store(
         .is_some_and(|m| m.absent_blobs.is_some())
     {
         bail!("{id} has an absent-blob record; a direct import cannot keep it");
+    }
+    let rule = match &base_manifest {
+        Some(manifest) => walgit_wal::contents_of(host, &id, manifest)?,
+        None => walgit_wal::contents_of(host, &id, &Manifest::default())?,
+    };
+    if rule.is_on() {
+        bail!("{id} has a contents rule; a direct import cannot keep it");
     }
     // Idempotent: the manifest already holds exactly this pack set (and a history pack when asked
     // for) → nothing to do, 0 uploads, 0 CAS. Checked before `--replace` is required.
@@ -2116,6 +2134,22 @@ mod resume_tests {
             let stored = scoped.get_bytes(&keys::pack_key(&pack.checksum)).await;
             assert!(stored.unwrap().is_none());
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contents_rule_is_rejected_before_any_upload() {
+        use futures::TryStreamExt;
+        let src = source();
+        let store = walgit_store::memory::MemoryStore::shared();
+        let mut host = Config::default();
+        host.contents.text_only = true;
+        let options = opts(src.path(), "t/ruled");
+        let imported = run_into(options, store.clone(), &host, false).await;
+        let error = format!("{:#}", imported.unwrap_err());
+        let text = "t/ruled has a contents rule; a direct import cannot keep it";
+        assert!(error.contains(text), "{error}");
+        let listed: Vec<_> = store.list("", None).try_collect().await.unwrap();
+        assert!(listed.is_empty(), "{listed:?}");
     }
 
     #[tokio::test]

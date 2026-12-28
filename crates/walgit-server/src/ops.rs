@@ -11,16 +11,18 @@ use tracing::Instrument;
 use prost::Message;
 use serde::Serialize;
 
-use walgit_git::content_rule::{PathList, missing_contents, select_contents};
+use walgit_git::content_rule::{ContentRule, PathList, missing_contents, select_contents};
+use walgit_git::repair::refs_to;
 use walgit_git::stop::{StopSignal, stoppable};
 use walgit_git::{AbsentSet, GitError, LocalRepo, RefView, RepoId};
 use walgit_proto::v1::Manifest;
 use walgit_store::ObjectStoreExt;
-use walgit_wal::{AbsentRecord, RepoHandle};
+use walgit_wal::{AbsentRecord, AbsentUpdate, RepoHandle};
 
 use crate::AppState;
 use crate::audit_view::AuditView;
 use crate::fsck_findings::Findings;
+use crate::guarded_push::NewRefusals;
 
 /// Callback that receives human-readable progress lines.
 pub type Log<'a> = &'a (dyn Fn(String) + Send + Sync);
@@ -334,6 +336,196 @@ fn flag(params: &HashMap<String, String>, key: &str) -> bool {
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
 }
 
+/// Desired state: every object reachable from refs is in a live pack.
+/// Input: fsck.pb's missing list (the audit); source: upstream.git
+/// (GitHub serves blob/tree wants by SHA); output: one pack published as
+/// a COMPACT entry superseding nothing (exactly what `wal add-pack --tier 0`
+/// did by hand for a large repository's 1,952 blobs, the original large-repository measurements).
+/// The contents that the contents rule refuses go into the absent-blob record.
+async fn repair(
+    state: &Arc<AppState>,
+    handle: &Arc<RepoHandle>,
+    log: Log<'_>,
+) -> Result<(String, serde_json::Value), String> {
+    let id = handle.id();
+    let cfg = handle.effective_config();
+    let upstream = cfg
+        .upstream
+        .git
+        .clone()
+        .ok_or("repair: no upstream.git for this repository")?;
+    let fsck = read_fsck(handle)
+        .await?
+        .ok_or("repair: no fsck.pb (run fsck first)")?;
+    // Such an audit can list blobs that must stay absent.
+    drop(handle.sync_refs().await.map_err(|e| e.to_string())?);
+    let (refs, manifest) = handle
+        .refs_and_manifest()
+        .await
+        .map_err(|e| e.to_string())?;
+    if audit_predates_record(&fsck, &manifest) {
+        return Err("repair: the audit predates the absent-blob record (run fsck first)".into());
+    }
+    if fsck.missing.is_empty() {
+        return Ok((
+            "nothing to repair".into(),
+            serde_json::json!({"missing": 0}),
+        ));
+    }
+    if fsck.missing_total as usize > fsck.missing.len() {
+        log(format!(
+            "fsck listed {} of {} missing objects; repairing those, the next fsck finds the rest",
+            fsck.missing.len(),
+            fsck.missing_total
+        ));
+    }
+    let contents = handle.contents_for(&manifest).map_err(|e| e.to_string())?;
+    let rule = ContentRule::parse(&contents).map_err(|e| e.to_string())?;
+    let record = handle.load_absent(&manifest).await;
+    let record = record.map_err(|e| e.to_string())?.unwrap_or_else(|| {
+        Arc::new(AbsentRecord {
+            object_format: manifest.object_format.clone(),
+            blobs: Arc::default(),
+            refused: Arc::default(),
+            ranges: Vec::new(),
+            paths: Vec::new(),
+        })
+    });
+    let token = match cfg.upstream.token_env.as_deref() {
+        Some(name) => Some(
+            state
+                .lfs_upstream
+                .secret(name)
+                .await
+                .map_err(|e| format!("upstream token: {e}"))?,
+        ),
+        None => None,
+    };
+    let t0 = Instant::now();
+    log(format!(
+        "fetching {} object(s) from {upstream}",
+        fsck.missing.len()
+    ));
+    let limit = state.cfg.content_fetch.timeout;
+    let fetched = walgit_git::repair::fetch_objects_as_pack(
+        &upstream,
+        token.as_deref(),
+        &fsck.missing,
+        &state.cfg.cache.dir.join("repair"),
+        &rule,
+        limit,
+    )
+    .await
+    .map_err(|e| match e {
+        GitError::TimeLimit => "repair: the test of the contents reached the time limit".into(),
+        e => format!("repair fetch: {e}"),
+    })?;
+
+    let mut refused = fetched.refused;
+    let mut targets = Vec::new();
+    if !refused.is_empty() {
+        log(format!(
+            "repair: {} content(s) refused by the contents rule",
+            refused.len()
+        ));
+        // The record cannot permit an absent ref target. The guard keeps the tags readable.
+        let guard = handle.sync().await.map_err(|e| e.to_string())?;
+        let (local, dir) = (handle.local().clone(), fetched.dir.path().to_path_buf());
+        let ids = refused.clone();
+        let named = stoppable(Instant::now().checked_add(limit), move |stop| {
+            refs_to(&local, &dir, &refs, &ids, stop)
+        });
+        let named = named.await.map_err(|e| format!("repair: {e}"))?;
+        for (name, id) in &named {
+            let Some(refusal) = refused.get(id) else {
+                continue;
+            };
+            targets.push(format!(
+                "{name} points to content that the repository refuses: {id} ({})",
+                refusal.reason.as_str()
+            ));
+        }
+        drop(guard);
+        for (_, id) in &named {
+            refused.remove(id);
+        }
+    }
+
+    let known = |(id, refusal)| record.refused.get(id) == Some(refusal);
+    let publishes = !refused.iter().all(known);
+    // Without a publish, a new audit starts only if no ref target is refused.
+    let mut seq = if targets.is_empty() {
+        manifest.head_seq
+    } else {
+        0
+    };
+    // The record comes first: after a stop here, the audit is older than the record, so
+    // the next unit is an audit.
+    if publishes {
+        let mut reasons = Arc::clone(&record.refused);
+        Arc::make_mut(&mut reasons).extend(refused);
+        let blobs = record.blobs.as_slice().iter().chain(reasons.keys());
+        let blobs = AbsentSet::from_unsorted(blobs.copied().collect());
+        let next = AbsentRecord {
+            refused: reasons,
+            ..AbsentRecord::clone(&record)
+        };
+        let next = next.with_blobs(blobs);
+        let new = NewRefusals::of(&record.refused, &next.refused);
+        let absent = AbsentUpdate::new(&manifest, next).tested(Arc::clone(&contents));
+        let meta = HashMap::from([("agent".to_owned(), "walgit repair".to_owned())]);
+        let txn = walgit_proto::v1::RefTransaction::default();
+        let result = handle
+            .publish_push_with_absent(None, txn, meta, absent, true)
+            .await
+            .map_err(|e| format!("publish of the record: {e}"))?;
+        new.count();
+        seq = result.seq;
+    }
+    let (mut objects, mut bytes) = (0, 0);
+    if let Some(pack) = &fetched.pack {
+        (objects, bytes) = (pack.objects, pack.bytes);
+        log(format!(
+            "packed {objects} object(s), {bytes} bytes in {:.1}s; publishing",
+            t0.elapsed().as_secs_f64()
+        ));
+        seq = handle
+            .add_tested_pack(&pack.pack, &pack.idx, 0, None, &contents)
+            .await
+            .map_err(|e| format!("publish: {e}"))?;
+    }
+    drop(fetched.dir);
+    if seq > 0 {
+        // Record the repair on the audit so the unit is not due again until the
+        // next fsck re-verifies (it will: the plan compares seqs).
+        let done = walgit_proto::v1::FsckReport {
+            repaired_seq: seq,
+            ..fsck
+        };
+        handle
+            .store()
+            .put_bytes(
+                walgit_proto::keys::FSCK,
+                done.encode_to_vec(),
+                walgit_store::PutMode::Overwrite,
+            )
+            .await
+            .map_err(|e| format!("writing fsck.pb: {e}"))?;
+        metrics::counter!("walgit_repair_objects_total", "repo" => id.to_string())
+            .increment(objects);
+        tracing::info!(repo = %id, seq, objects, bytes, %upstream, elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX), "repair published");
+    }
+    // Only a change of the ref or of the rule helps. Without a publish the audit stays as
+    // it is, so audit and repair do not start each other.
+    if !targets.is_empty() {
+        return Err(format!("repair: {}", targets.join("; ")));
+    }
+    Ok((
+        format!("repaired {objects} object(s) ({bytes} bytes) from upstream at seq {seq}"),
+        serde_json::json!({"seq": seq, "objects": objects, "bytes": bytes}),
+    ))
+}
+
 async fn run(
     state: &Arc<AppState>,
     id: &RepoId,
@@ -476,101 +668,7 @@ async fn run(
             let host = crate::maintain::host_name(state);
             crate::pack_checks::run(&host, &handle, flag(params, "due"), log).await
         }
-        "repair" => {
-            // Desired state: every object reachable from refs is in a live pack.
-            // Input: fsck.pb's missing list (the audit); source: upstream.git
-            // (GitHub serves blob/tree wants by SHA); output: one pack published as
-            // a COMPACT entry superseding nothing (exactly what `wal add-pack --tier 0`
-            // did by hand for a large repository's 1,952 blobs, the original large-repository measurements).
-            let cfg = handle.effective_config();
-            let upstream = cfg
-                .upstream
-                .git
-                .clone()
-                .ok_or("repair: no upstream.git for this repository")?;
-            let fsck = read_fsck(&handle)
-                .await?
-                .ok_or("repair: no fsck.pb (run fsck first)")?;
-            // Such an audit can list blobs that must stay absent.
-            drop(handle.sync_refs().await.map_err(|e| e.to_string())?);
-            if audit_predates_record(&fsck, &handle.manifest()) {
-                return Err(
-                    "repair: the audit predates the absent-blob record (run fsck first)".into(),
-                );
-            }
-            if fsck.missing.is_empty() {
-                return Ok((
-                    "nothing to repair".into(),
-                    serde_json::json!({"missing": 0}),
-                ));
-            }
-            if fsck.missing_total as usize > fsck.missing.len() {
-                log(format!(
-                    "fsck listed {} of {} missing objects; repairing those, the next fsck finds the rest",
-                    fsck.missing.len(),
-                    fsck.missing_total
-                ));
-            }
-            let token = match cfg.upstream.token_env.as_deref() {
-                Some(name) => Some(
-                    state
-                        .lfs_upstream
-                        .secret(name)
-                        .await
-                        .map_err(|e| format!("upstream token: {e}"))?,
-                ),
-                None => None,
-            };
-            let t0 = Instant::now();
-            log(format!(
-                "fetching {} object(s) from {upstream}",
-                fsck.missing.len()
-            ));
-            let pack = walgit_git::repair::fetch_objects_as_pack(
-                &upstream,
-                token.as_deref(),
-                &fsck.missing,
-                &state.cfg.cache.dir.join("repair"),
-            )
-            .await
-            .map_err(|e| format!("repair fetch: {e}"))?;
-            log(format!(
-                "packed {} object(s), {} bytes in {:.1}s; publishing",
-                pack.objects,
-                pack.bytes,
-                t0.elapsed().as_secs_f64()
-            ));
-            let seq = handle
-                .add_pack(&pack.pack, &pack.idx, 0, None)
-                .await
-                .map_err(|e| format!("publish: {e}"))?;
-            let _ = tokio::fs::remove_dir_all(&pack.dir).await;
-            // Record the repair on the audit so the unit is not due again until the
-            // next fsck re-verifies (it will: the plan compares seqs).
-            let done = walgit_proto::v1::FsckReport {
-                repaired_seq: seq,
-                ..fsck
-            };
-            handle
-                .store()
-                .put_bytes(
-                    walgit_proto::keys::FSCK,
-                    done.encode_to_vec(),
-                    walgit_store::PutMode::Overwrite,
-                )
-                .await
-                .map_err(|e| format!("writing fsck.pb: {e}"))?;
-            metrics::counter!("walgit_repair_objects_total", "repo" => id.to_string())
-                .increment(pack.objects);
-            tracing::info!(repo = %id, seq, objects = pack.objects, bytes = pack.bytes, %upstream, elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX), "repair published");
-            Ok((
-                format!(
-                    "repaired {} object(s) ({} bytes) from upstream at seq {seq}",
-                    pack.objects, pack.bytes
-                ),
-                serde_json::json!({"seq": seq, "objects": pack.objects, "bytes": pack.bytes}),
-            ))
-        }
+        "repair" => repair(state, &handle, log).await,
         "follow" => crate::follow::op(state, &handle, id, params, log).await,
         "rev-index" => {
             // Desired state: every pack in the manifest advertises a `.rev`.

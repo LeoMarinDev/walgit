@@ -72,6 +72,27 @@ struct LfsError {
     message: String,
 }
 
+/// Refuses an upload if the contents rule is on: it cannot examine an LFS object.
+fn check_upload(handle: &walgit_wal::RepoHandle) -> Result<(), ApiError> {
+    let rule = handle.contents_for(&handle.manifest());
+    if rule.map_err(crate::smart::wal_err)?.is_on() {
+        let text = "the contents rule of this repository permits no LFS objects";
+        return Err(ApiError::Refused(text.into()));
+    }
+    Ok(())
+}
+
+/// The LFS upstream, whose objects a read stores here. `None` with a contents rule, also
+/// if nobody can read the rule.
+fn upstream_of<'a>(
+    handle: &walgit_wal::RepoHandle,
+    cfg: &'a walgit_config::Config,
+) -> Option<&'a String> {
+    let upstream = cfg.upstream.lfs.as_ref()?;
+    let rule = handle.contents_for(&handle.manifest());
+    rule.is_ok_and(|rule| !rule.is_on()).then_some(upstream)
+}
+
 /// `POST /{repo}/info/lfs/objects/batch`
 pub async fn batch(
     st: &AppState,
@@ -114,6 +135,9 @@ pub async fn batch(
     for o in &body.objects {
         require_lfs_oid(&o.oid)?;
     }
+    if is_upload {
+        check_upload(&handle)?;
+    }
     // Local presence first; then one bounded upstream batch for the misses.
     let mut local = Vec::with_capacity(body.objects.len());
     let mut missing = Vec::new();
@@ -124,7 +148,7 @@ pub async fn batch(
             missing.push((o.oid.clone(), o.size));
         }
     }
-    let upstream_has = match (&cfg.upstream.lfs, missing.is_empty()) {
+    let upstream_has = match (upstream_of(&handle, &cfg), missing.is_empty()) {
         (Some(upstream), false) => {
             st.lfs_upstream
                 .batch(upstream, cfg.upstream.token_env.as_deref(), &missing)
@@ -253,7 +277,7 @@ pub async fn get_object(
     let store = handle.store().clone();
     let key = keys::lfs_key(oid);
     let cfg = handle.effective_config();
-    if let Some(upstream) = &cfg.upstream.lfs
+    if let Some(upstream) = upstream_of(&handle, &cfg)
         && !store.exists(&key).await.unwrap_or(false)
     {
         let size = query
@@ -261,7 +285,7 @@ pub async fn get_object(
             .find_map(|kv| kv.strip_prefix("size="))
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
-        return read_through(st, &cfg, upstream, store, oid, size, key, method).await;
+        return read_through(st, &cfg, upstream, &handle, oid, size, key, method).await;
     }
     match crate::static_object::serve(
         &store,
@@ -294,7 +318,7 @@ async fn read_through(
     st: &AppState,
     cfg: &walgit_config::Config,
     upstream: &str,
-    store: walgit_store::Prefixed,
+    handle: &std::sync::Arc<walgit_wal::RepoHandle>,
     oid: &str,
     size: u64,
     key: String,
@@ -335,6 +359,7 @@ async fn read_through(
     let expected_oid = oid.to_string();
     let expected_len = len;
     let repo_key = key.clone();
+    let handle = std::sync::Arc::clone(handle);
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(8);
     tokio::spawn(async move {
         use futures::StreamExt;
@@ -369,8 +394,14 @@ async fn read_through(
             && hex::encode(hasher.finalize()) == expected_oid
             && spool.flush().await.is_ok();
         drop(spool);
-        if ok {
-            match store
+        // The rule can be new since the start of the download.
+        let permitted = ok && handle.sync_refs().await.is_ok() && check_upload(&handle).is_ok();
+        if ok && !permitted {
+            metrics::counter!("walgit_lfs_upstream_total", "op" => "persist", "result" => "refused").increment(1);
+            tracing::warn!(oid = %expected_oid, "lfs read-through: the repository has a contents rule; not persisted");
+        } else if ok {
+            match handle
+                .store()
                 .put(
                     &repo_key,
                     PutBody::File(spool_path.clone()),
@@ -424,6 +455,7 @@ pub async fn put_object(
     let handle = open_repo(st, &route.id, false).await?;
     // An open handle can belong to a deleted repository.
     drop(handle.sync_refs().await.map_err(crate::smart::wal_err)?);
+    check_upload(&handle)?;
     let store = handle.store().clone();
     let key = keys::lfs_key(oid);
     let max = st.cfg.lfs.max_object_bytes.as_u64();
@@ -461,6 +493,9 @@ pub async fn put_object(
     if hex::encode(hasher.finalize()) != oid {
         return Err(ApiError::BadRequest("lfs object sha256 mismatch".into()));
     }
+    // The rule can be new since the start of the upload.
+    drop(handle.sync_refs().await.map_err(crate::smart::wal_err)?);
+    check_upload(&handle)?;
     store
         .put(
             &key,

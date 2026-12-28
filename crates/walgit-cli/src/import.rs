@@ -119,6 +119,9 @@ async fn import_into(
     if handle.manifest().absent_blobs.is_some() {
         bail!("{id} has an absent-blob record; an import cannot keep it");
     }
+    if handle.contents_for(&handle.manifest())?.is_on() {
+        bail!("{id} has a contents rule; an import cannot keep it");
+    }
     // Collect refs from the source repo.
     let refs_output = git_command_in(&git_dir)?
         .args(["for-each-ref", "--format=%(objectname) %(refname)"])
@@ -621,7 +624,7 @@ mod absent_record_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_import_refuses_a_repository_with_an_absent_record() {
+    async fn an_import_refuses_a_repository_with_a_record_or_a_contents_rule() {
         let src = tempfile::tempdir().unwrap();
         git(src.path(), &["init", "-q", "-b", "main", "."]);
         git(src.path(), &["config", "user.email", "t@t"]);
@@ -669,6 +672,29 @@ mod absent_record_tests {
         let after = scoped.get_bytes(keys::MANIFEST).await.unwrap().unwrap().1;
         assert_eq!(after.to_vec(), bytes);
         assert_eq!(stored_keys(&store).await, before);
+
+        // A contents rule stops the import also without a record.
+        for reuse_packs in [false, true] {
+            let cache = tempfile::tempdir().unwrap();
+            let mut cfg = Config::default();
+            cfg.cache.dir = cache.path().to_path_buf();
+            cfg.contents.text_only = true;
+            let cfg = Arc::new(cfg);
+            let imported = import_into(
+                store.clone(),
+                walgit_git::RepoId::new("t", "ruled").unwrap(),
+                resolve_git_dir(src.path()).unwrap(),
+                ObjectFormat::Sha1,
+                reuse_packs,
+                vec![],
+                &cfg,
+            );
+            let text = format!("{:#}", imported.await.unwrap_err());
+            let expected = "t/ruled has a contents rule; an import cannot keep it";
+            assert!(text.contains(expected), "{text}");
+        }
+        let keys = stored_keys(&store).await;
+        assert!(!keys.iter().any(|key| key.contains(".pack")), "{keys:?}");
     }
 }
 

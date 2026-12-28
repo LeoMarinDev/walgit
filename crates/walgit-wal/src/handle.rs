@@ -212,6 +212,90 @@ impl ObjectAccess {
     }
 }
 
+/// The contents rule of `manifest` on a host with the configuration `host`, for a caller
+/// without a handle. See [`RepoHandle::contents_for`].
+pub fn contents_of(
+    host: &walgit_config::Config,
+    id: &RepoId,
+    manifest: &Manifest,
+) -> Result<Arc<walgit_config::ContentsConfig>, WalError> {
+    match validated_config(host, id, manifest) {
+        Ok(cfg) => Ok(Arc::new(cfg.contents.clone())),
+        Err(e) => {
+            let text = manifest.settings.as_ref().map_or("", |s| s.toml.as_str());
+            match text.parse::<toml::Table>() {
+                Ok(doc) if !doc.contains_key("contents") => Ok(Arc::new(host.contents.clone())),
+                _ => Err(e),
+            }
+        }
+    }
+}
+
+fn validated_config(
+    host: &walgit_config::Config,
+    id: &RepoId,
+    manifest: &Manifest,
+) -> Result<Arc<walgit_config::Config>, WalError> {
+    let toml = manifest.settings.as_ref().map_or("", |s| s.toml.as_str());
+    let rev = manifest.settings.as_ref().map_or(0, |s| s.revision);
+    // Bucket-data compatibility, deliberately absent from Config::with_settings:
+    // host files and new settings writes must reject the removed section.
+    let mut migrated = None;
+    if toml.len() <= walgit_config::SETTINGS_MAX_BYTES
+        && let Ok(mut doc) = toml.parse::<toml::Table>()
+    {
+        let mut changed = false;
+        if matches!(doc.get("bundles"), Some(toml::Value::Table(_))) {
+            doc.remove("bundles");
+            changed = true;
+            tracing::warn!(repo = %id, revision = rev,
+                "migrating saved repo settings: ignoring obsolete [bundles]; durable settings and history are unchanged");
+        }
+        if let Some(toml::Value::Table(old)) = doc.get("compaction").cloned() {
+            if doc.contains_key("packs") {
+                return Err(WalError::Invalid("saved settings contain both [compaction] and [packs]; explicit administrator rewrite required".into()));
+            }
+            let mut packs = toml::Table::new();
+            let mut disabled = false;
+            for (key, value) in old {
+                let target = match key.as_str() {
+                    "enabled" => "enabled",
+                    "factor" => "geometric_factor",
+                    "trigger_packs" => "fold_when_fresh_packs_reach",
+                    "lease_ttl" => "lease_ttl",
+                    "trigger_bytes" | "retention_superseded" => {
+                        disabled = true;
+                        continue;
+                    }
+                    "engine" if value.as_str() == Some("git") => continue,
+                    _ => {
+                        return Err(WalError::Invalid(format!(
+                            "saved compaction setting {key} cannot be migrated; administrator rewrite required"
+                        )));
+                    }
+                };
+                packs.insert(target.to_string(), value);
+            }
+            if disabled {
+                packs.insert("enabled".into(), toml::Value::Boolean(false));
+                tracing::warn!(repo = %id, revision = rev,
+                    "saved compaction byte/retention policy has no safe pack-lifecycle mapping; packs disabled until administrator rewrites settings");
+            }
+            doc.remove("compaction");
+            doc.insert("packs".into(), toml::Value::Table(packs));
+            changed = true;
+            tracing::warn!(repo = %id, revision = rev,
+                "migrating supported saved [compaction] settings to [packs]; durable settings and history are unchanged");
+        }
+        if changed {
+            migrated = Some(doc.to_string());
+        }
+    }
+    host.with_settings(migrated.as_deref().unwrap_or(toml))
+        .map(Arc::new)
+        .map_err(|e| WalError::Invalid(format!("saved settings revision {rev}: {e:#}")))
+}
+
 impl RepoHandle {
     #[expect(
         clippy::too_many_arguments,
@@ -1477,15 +1561,7 @@ impl RepoHandle {
         let result = match known.as_ref() {
             Some((of, result)) if of == text => result.clone(),
             _ => {
-                let result = match self.validated_config_for_manifest(manifest) {
-                    Ok(cfg) => Ok(Arc::new(cfg.contents.clone())),
-                    Err(e) => match text.parse::<toml::Table>() {
-                        Ok(doc) if !doc.contains_key("contents") => {
-                            Ok(Arc::new(self.cfg.contents.clone()))
-                        }
-                        _ => Err(e.to_string()),
-                    },
-                };
+                let result = contents_of(&self.cfg, &self.id, manifest).map_err(|e| e.to_string());
                 *known = Some((text.to_owned(), result.clone()));
                 result
             }
@@ -1497,65 +1573,7 @@ impl RepoHandle {
         &self,
         manifest: &Manifest,
     ) -> Result<Arc<walgit_config::Config>, WalError> {
-        let toml = manifest.settings.as_ref().map_or("", |s| s.toml.as_str());
-        let rev = manifest.settings.as_ref().map_or(0, |s| s.revision);
-        // Bucket-data compatibility, deliberately absent from Config::with_settings:
-        // host files and new settings writes must reject the removed section.
-        let mut migrated = None;
-        if toml.len() <= walgit_config::SETTINGS_MAX_BYTES
-            && let Ok(mut doc) = toml.parse::<toml::Table>()
-        {
-            let mut changed = false;
-            if matches!(doc.get("bundles"), Some(toml::Value::Table(_))) {
-                doc.remove("bundles");
-                changed = true;
-                tracing::warn!(repo = %self.id, revision = rev,
-                    "migrating saved repo settings: ignoring obsolete [bundles]; durable settings and history are unchanged");
-            }
-            if let Some(toml::Value::Table(old)) = doc.get("compaction").cloned() {
-                if doc.contains_key("packs") {
-                    return Err(WalError::Invalid("saved settings contain both [compaction] and [packs]; explicit administrator rewrite required".into()));
-                }
-                let mut packs = toml::Table::new();
-                let mut disabled = false;
-                for (key, value) in old {
-                    let target = match key.as_str() {
-                        "enabled" => "enabled",
-                        "factor" => "geometric_factor",
-                        "trigger_packs" => "fold_when_fresh_packs_reach",
-                        "lease_ttl" => "lease_ttl",
-                        "trigger_bytes" | "retention_superseded" => {
-                            disabled = true;
-                            continue;
-                        }
-                        "engine" if value.as_str() == Some("git") => continue,
-                        _ => {
-                            return Err(WalError::Invalid(format!(
-                                "saved compaction setting {key} cannot be migrated; administrator rewrite required"
-                            )));
-                        }
-                    };
-                    packs.insert(target.to_string(), value);
-                }
-                if disabled {
-                    packs.insert("enabled".into(), toml::Value::Boolean(false));
-                    tracing::warn!(repo = %self.id, revision = rev,
-                        "saved compaction byte/retention policy has no safe pack-lifecycle mapping; packs disabled until administrator rewrites settings");
-                }
-                doc.remove("compaction");
-                doc.insert("packs".into(), toml::Value::Table(packs));
-                changed = true;
-                tracing::warn!(repo = %self.id, revision = rev,
-                    "migrating supported saved [compaction] settings to [packs]; durable settings and history are unchanged");
-            }
-            if changed {
-                migrated = Some(doc.to_string());
-            }
-        }
-        self.cfg
-            .with_settings(migrated.as_deref().unwrap_or(toml))
-            .map(Arc::new)
-            .map_err(|e| WalError::Invalid(format!("saved settings revision {rev}: {e:#}")))
+        validated_config(&self.cfg, &self.id, manifest)
     }
 
     /// D24: validate and publish new settings (whole-document replace): a

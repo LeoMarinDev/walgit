@@ -189,10 +189,15 @@ async fn add_pack(
         idx.display()
     );
     let handle = registry.open(&id).await?;
+    drop(handle.sync_refs().await?);
     // D50: the repair path keeps the record; an operator must not change it by hand.
     anyhow::ensure!(
         handle.manifest().absent_blobs.is_none(),
         "{id} has an absent-blob record; add-pack cannot keep it"
+    );
+    anyhow::ensure!(
+        !handle.contents_for(&handle.manifest())?.is_on(),
+        "{id} has a contents rule; add-pack cannot keep it"
     );
     if let Some(b) = &history_of {
         anyhow::ensure!(
@@ -585,5 +590,29 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("absent-blob record"), "{error}");
         assert_eq!(handle.manifest().head_seq, before.head_seq);
+    }
+
+    #[tokio::test]
+    async fn add_pack_refuses_a_repository_with_a_contents_rule() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.cache.dir = cache.path().to_path_buf();
+        cfg.store.bucket = "test".into();
+        cfg.contents.text_only = true;
+        let store = walgit_store::memory::MemoryStore::shared();
+        let registry = Registry::new(store, Arc::new(cfg));
+        let id = walgit_git::RepoId::new("t", "ruled").unwrap();
+        let handle = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+        let before = handle.manifest().head_seq;
+        let pack = cache.path().join("pack-00.pack");
+        std::fs::write(&pack, "").unwrap();
+        std::fs::write(pack.with_extension("idx"), "").unwrap();
+        let error = add_pack(&registry, "t/ruled", &pack, None, 1).await;
+        let error = error.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "t/ruled has a contents rule; add-pack cannot keep it"
+        );
+        assert_eq!(handle.manifest().head_seq, before);
     }
 }

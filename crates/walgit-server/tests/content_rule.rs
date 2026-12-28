@@ -8450,3 +8450,188 @@ async fn wider_patterns_wait_for_a_fetch_that_names_the_ref() {
     assert!(!record(&handle).await.absent.contains(&logo));
     assert!(has(&stored_ids(&handle).await, &logo));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upstream_follow_refuses_a_repository_with_a_contents_rule() {
+    let logs = Logs::get();
+    let src = source();
+    let (url, connections) = closing_upstream().await;
+    let started = Server::start_with_tweak(|c| {
+        c.cache.mode = walgit_config::CacheMode::Disk;
+        c.upstream.git = Some(url);
+        c.upstream.follow = vec![MAIN.into()];
+        c.contents.text_only = true;
+    });
+    let server = step("start", started).await.unwrap();
+    let plain = sibling_front(&server, |_| {}).await;
+    store_with(&plain, &src, "ruled-follower", &[]).await;
+    let handle = open(&server, "ruled-follower").await;
+    let before = manifest_bytes(&handle).await;
+
+    let round = walgit_server::follow::run_pass(&server.state);
+    let report = step("round", round).await.unwrap();
+    assert_eq!((report.repos, report.failed), (0, 0));
+    let text = logs.text();
+    let warned = text.lines().any(|line| {
+        line.contains("WARN")
+            && line.contains("o/ruled-follower")
+            && line.contains("the repository has a contents rule; skipping")
+    });
+    assert!(warned, "the round gave no warning");
+    for flags in [&[][..], &["prefetched"][..]] {
+        let (result, _) = op(&server.state, "ruled-follower", "follow", flags).await;
+        let error = result.unwrap_err();
+        let text = "o/ruled-follower has a contents rule; upstream follow cannot keep it";
+        assert!(error.contains(text), "{error}");
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    assert_eq!(manifest_bytes(&handle).await, before);
+}
+
+/// A host with a rule and an upstream, and `o/r` with `c3` and the objects `extra`. The
+/// upstream also has the commits `tips`. No host with a rule wrote the two repositories.
+async fn damaged(src: &Source, tips: &[&str], extra: &[&str]) -> (Server, Server, Arc<RepoHandle>) {
+    let started = Server::start_with_tweak(|c| c.git.allow_any_sha1_in_want = true);
+    let plain = step("start", started).await.unwrap();
+    step("put repo", plain.put_repo("o", "up")).await.unwrap();
+    let upstream = plain.repo_url("o", "up");
+    let (work, url) = (src.dir.path().to_path_buf(), upstream.clone());
+    let specs = tips.iter().map(|tip| format!("{tip}:refs/heads/{tip}"));
+    let specs: Vec<String> = specs.collect();
+    let push = tokio::task::spawn_blocking(move || {
+        let mut args = vec!["push", "-q", &url];
+        args.extend(specs.iter().map(String::as_str));
+        git(&work, &args, "")
+    });
+    step("push", push).await.unwrap();
+    let copy = store_with(&plain, src, "r", &[]).await;
+    add_ids(&copy, src, extra).await;
+    let ruled = plain.start_sibling_with(|c| {
+        small_text(c);
+        c.upstream.git = Some(upstream);
+        c.maintenance.checkpoints = false;
+        c.packs.enabled = false;
+        c.maintenance.fsck_interval = Duration::from_hours(1);
+    });
+    let ruled = step("start sibling", ruled).await.unwrap();
+    (plain, ruled, copy)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repair_records_each_refused_content() {
+    let src = source();
+    let files = [("x.bin", Some("a\0b")), ("ok.txt", Some("valid\n"))];
+    let first = commit_files(&src, &src.c3, &files);
+    let second = commit_files(&src, &first, &[("y.bin", Some("c\0d"))]);
+    let trees = [tree_of(&src, &first), tree_of(&src, &second)];
+    let (x, ok) = (blob(&src, &first, "x.bin"), blob(&src, &first, "ok.txt"));
+    let y = blob(&src, &second, "y.bin");
+    // The repair also gets a tree, which is no content.
+    let extra = [first.as_str(), &second, &trees[1]];
+    let (_plain, server, copy) = damaged(&src, &[&second], &extra).await;
+    point(&copy, WS, &first).await;
+    let handle = open(&server, "r").await;
+    audit(&server.state, &handle, &[]).await;
+    // A missing tree hides its contents from the audit, so the tree comes first.
+    let mut entries = Vec::new();
+    for _ in 0..3 {
+        if !matches!(next(&server, &handle).await, Unit::Repair(_)) {
+            break;
+        }
+        let (value, log) = op(&server.state, "r", "repair", &[]).await;
+        value.unwrap();
+        entries.extend(log);
+        let unit = next(&server, &handle).await;
+        assert!(matches!(unit, Unit::Fsck(_)), "{unit:?}");
+        audit(&server.state, &handle, &[]).await;
+    }
+    let text = "repair: 1 content(s) refused by the contents rule";
+    assert!(
+        entries.iter().any(|line| line.contains(text)),
+        "{entries:#?}"
+    );
+    assert_eq!(refused(&handle).await, [(x.clone(), "binary", 3)]);
+    let ids = stored_ids(&handle).await;
+    assert!(has(&ids, &trees[0]) && has(&ids, &ok) && !has(&ids, &x));
+    let unit = next(&server, &handle).await;
+    assert!(!matches!(unit, Unit::Repair(_) | Unit::Fsck(_)), "{unit:?}");
+
+    // Now the rule refuses each missing content, so there is no pack.
+    drop(step("sync", copy.sync()).await.unwrap());
+    let txn = ref_update(WS, &first, &second);
+    let moved = copy.publish_push_synced(None, txn, HashMap::new());
+    step("move", moved).await.unwrap();
+    drop(step("sync", handle.sync()).await.unwrap());
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.missing, sorted(&[&y]));
+    let packs = handle.manifest().packs.len();
+    let (value, _) = op(&server.state, "r", "repair", &[]).await;
+    assert_eq!(value.unwrap()["objects"], 0);
+    let mut expected = vec![(x, "binary", 3), (y, "binary", 3)];
+    expected.sort_unstable();
+    assert_eq!(refused(&handle).await, expected);
+    assert_eq!(handle.manifest().packs.len(), packs);
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    assert_eq!((found.missing.len(), found.problems), (0, 0));
+    let unit = next(&server, &handle).await;
+    assert!(!matches!(unit, Unit::Repair(_) | Unit::Fsck(_)), "{unit:?}");
+    assert!(private_repairs(&server).is_empty());
+}
+
+fn private_repairs(server: &Server) -> Vec<PathBuf> {
+    let dir = server.state.cfg.cache.dir.join("repair");
+    let entries = std::fs::read_dir(dir).unwrap();
+    entries.map(|entry| entry.unwrap().path()).collect()
+}
+
+/// The record cannot permit an absent ref target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repair_of_a_refused_ref_target_ends_with_an_error() {
+    let src = source();
+    let files = [("x.bin", Some("a\0b")), ("ok.txt", Some("valid\n"))];
+    let tip = commit_files(&src, &src.c3, &files);
+    let (binary, ok) = (blob(&src, &tip, "x.bin"), blob(&src, &tip, "ok.txt"));
+    let tag =
+        format!("object {binary}\ntype blob\ntag t\ntagger T <t@example.invalid> 1 +0000\n\nt\n");
+    let tag = git(src.dir.path(), &["mktag"], &tag);
+    let direct = "refs/keep/content";
+    let extra = [tip.as_str(), &tree_of(&src, &tip), &tag];
+    let (_plain, server, copy) = damaged(&src, &[&tip], &extra).await;
+    point(&copy, WS, &tip).await;
+    point(&copy, TAG, &tag).await;
+    point(&copy, direct, &binary).await;
+    let handle = open(&server, "r").await;
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.missing, sorted(&[&binary, &ok]));
+
+    // The first repair stores the valid content, so an audit follows.
+    let failed = |error: &str| {
+        for name in [TAG, direct] {
+            let text =
+                format!("{name} points to content that the repository refuses: {binary} (binary)");
+            assert!(error.contains(&text), "{error}");
+        }
+    };
+    let (outcome, _) = op(&server.state, "r", "repair", &[]).await;
+    failed(&outcome.unwrap_err());
+    let ids = stored_ids(&handle).await;
+    assert!(has(&ids, &ok) && !has(&ids, &binary));
+    let unit = next(&server, &handle).await;
+    assert!(matches!(unit, Unit::Fsck(_)), "{unit:?}");
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.missing, sorted(&[&binary]));
+
+    // Each later pass has one repair and no audit, and the store stays as it is.
+    let bytes = manifest_bytes(&handle).await;
+    let audited = found.encode_to_vec();
+    for _ in 0..2 {
+        assert_eq!(next(&server, &handle).await, Unit::Repair(1));
+        let (outcome, _) = op(&server.state, "r", "repair", &[]).await;
+        failed(&outcome.unwrap_err());
+        assert_eq!(manifest_bytes(&handle).await, bytes);
+        let found = step("read finding", ops::read_fsck(&handle)).await;
+        assert_eq!(found.unwrap().unwrap().encode_to_vec(), audited);
+    }
+    assert_eq!(refused(&handle).await, []);
+    assert!(private_repairs(&server).is_empty());
+}

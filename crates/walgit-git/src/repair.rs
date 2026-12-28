@@ -9,12 +9,27 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Instant;
 
-use crate::{GitError, git_command_in};
+use gix_hash::ObjectId;
+use tempfile::TempDir;
+
+use crate::content_rule::{ContentRule, git_records};
+use crate::content_test::{Refusals, refused_contents};
+use crate::stop::{StopSignal, stoppable};
+use crate::{GitError, LocalRepo, RefSnapshotData, git_command_in};
+
+/// What the upstream gave.
+pub struct Fetched {
+    /// The scratch repository, which has also the refused contents. Its drop removes it.
+    pub dir: TempDir,
+    /// The contents that the rule refuses. `pack` does not have them.
+    pub refused: Refusals,
+    /// None if the rule refuses each object.
+    pub pack: Option<RepairPack>,
+}
 
 pub struct RepairPack {
-    /// Scratch directory holding the repo and the pack; the caller removes it after publishing.
-    pub dir: PathBuf,
     pub pack: PathBuf,
     pub idx: PathBuf,
     pub objects: u64,
@@ -22,18 +37,20 @@ pub struct RepairPack {
 }
 
 /// Fetch every oid in `oids` from `upstream` into a scratch repo under `dir`,
-/// then `pack-objects` exactly those oids into `pack-<sha>.pack` + `.idx`.
+/// then `pack-objects` those oids that `rule` permits into `pack-<sha>.pack` + `.idx`.
+/// `limit` is the time for the test of the contents.
 /// Wants are sent in batches (argv length, server limits).
 pub async fn fetch_objects_as_pack(
     upstream: &str,
     token: Option<&str>,
     oids: &[String],
     dir: &Path,
-) -> Result<RepairPack, GitError> {
-    let scratch = dir.join(format!("repair-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&scratch)
-        .await
-        .map_err(GitError::Io)?;
+    rule: &ContentRule,
+    limit: std::time::Duration,
+) -> Result<Fetched, GitError> {
+    tokio::fs::create_dir_all(dir).await.map_err(GitError::Io)?;
+    let holder = tempfile::Builder::new().prefix("repair-").tempdir_in(dir)?;
+    let scratch = holder.path().to_path_buf();
     let git = |args: &[&str]| {
         let mut c = tokio::process::Command::from(git_command_in(&scratch)?);
         c.args(args)
@@ -97,7 +114,23 @@ pub async fn fetch_objects_as_pack(
         )?;
     }
 
-    // Pack exactly the requested objects (no --revs: no closure, what was asked).
+    let refused = test(&scratch, oids, rule, Instant::now().checked_add(limit)).await?;
+    let oids: Vec<&str> = oids
+        .iter()
+        .map(String::as_str)
+        .filter(|hex| {
+            ObjectId::from_hex(hex.as_bytes()).map_or(true, |id| !refused.contains_key(&id))
+        })
+        .collect();
+    if oids.is_empty() {
+        return Ok(Fetched {
+            dir: holder,
+            refused,
+            pack: None,
+        });
+    }
+
+    // Pack exactly the permitted objects (no --revs: no closure, what was asked).
     let pack_base = scratch.join("pack");
     let mut child = git(&[
         "pack-objects",
@@ -141,11 +174,11 @@ pub async fn fetch_objects_as_pack(
         .map_err(|e| GitError::Gix(Box::new(e)))?;
     let mut objects = 0u64;
     let mut first_missing = None;
-    for o in oids {
+    for o in &oids {
         match gix_hash::ObjectId::from_hex(o.as_bytes()) {
             Ok(id) if index.lookup(id).is_some() => objects += 1,
             _ => {
-                first_missing.get_or_insert(o.as_str());
+                first_missing.get_or_insert(*o);
             }
         }
     }
@@ -155,13 +188,91 @@ pub async fn fetch_objects_as_pack(
             oids.len()
         )));
     }
-    Ok(RepairPack {
-        dir: scratch,
-        pack,
-        idx,
-        objects,
-        bytes,
+    Ok(Fetched {
+        dir: holder,
+        refused,
+        pack: Some(RepairPack {
+            pack,
+            idx,
+            objects,
+            bytes,
+        }),
     })
+}
+
+/// The blobs of `oids` that `rule` refuses. The list can also have trees and commits.
+async fn test(
+    scratch: &Path,
+    oids: &[String],
+    rule: &ContentRule,
+    deadline: Option<Instant>,
+) -> Result<Refusals, GitError> {
+    if !rule.tests_contents() {
+        return Ok(Refusals::new());
+    }
+    let (dir, rule) = (scratch.to_path_buf(), rule.clone());
+    let names = oids.join("\n") + "\n";
+    stoppable(deadline, move |stop| {
+        let mut blobs = Vec::new();
+        let args = [
+            "cat-file",
+            "--batch-check=%(objecttype) %(objectname)",
+            "--buffer",
+        ];
+        git_records(&dir, &args, names.as_bytes(), b'\n', stop, |record| {
+            if let Some(hex) = record.strip_prefix(b"blob ") {
+                blobs.push(ObjectId::from_hex(hex).map_err(|e| GitError::Gix(Box::new(e)))?);
+            }
+            Ok(())
+        })?;
+        refused_contents(&dir, &blobs, &rule, stop)
+    })
+    .await
+}
+
+/// Each ref that names one of `ids`, directly or through tags. The peeled ID of a ref is
+/// not sufficient: it is empty if the target was absent. A tag can be in `scratch`.
+/// Blocks: call it on a blocking thread.
+pub fn refs_to(
+    local: &LocalRepo,
+    scratch: &Path,
+    refs: &RefSnapshotData,
+    ids: &Refusals,
+    stop: &StopSignal,
+) -> Result<Vec<(String, ObjectId)>, GitError> {
+    let gix_error = |e: gix::open::Error| GitError::Gix(Box::new(e));
+    let repos = [local.gix(), gix::open(scratch).map_err(gix_error)?];
+    let mut found = Vec::new();
+    for r in &refs.refs {
+        let Ok(mut id) = ObjectId::from_hex(r.oid.as_bytes()) else {
+            continue;
+        };
+        loop {
+            stop.check()?;
+            if ids.contains_key(&id) {
+                found.push((r.name.clone(), id));
+                break;
+            }
+            let object = |repo: &gix::Repository| {
+                let header = repo.find_header(id).ok()?;
+                if header.kind() != gix_object::Kind::Tag {
+                    return Some(None);
+                }
+                let data = repo.find_object(id).ok()?.detach().data;
+                let tag = gix_object::TagRef::from_bytes(&data, id.kind()).ok()?;
+                Some(Some(tag.target()))
+            };
+            match repos.iter().find_map(object) {
+                Some(Some(target)) => id = target,
+                Some(None) => break,
+                None => {
+                    let text = format!("cannot read object {id} of {}", r.name);
+                    return Err(GitError::Fsck(text));
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 const FETCH_BATCH: usize = 500;

@@ -139,6 +139,17 @@ pub async fn run_pass(state: &Arc<AppState>) -> anyhow::Result<FollowReport> {
             warn!(repo = %id, "follow: the repository has an absent-blob record; skipping");
             continue;
         }
+        match handle.contents_for(&handle.manifest()) {
+            Ok(rule) if !rule.is_on() => {}
+            Ok(_) => {
+                warn!(repo = %id, "follow: the repository has a contents rule; skipping");
+                continue;
+            }
+            Err(error) => {
+                warn!(repo = %id, %error, "follow: the contents rule is not readable; skipping");
+                continue;
+            }
+        }
         report.repos += 1;
         if !handle.packs_fit() {
             warn!(repo = %id, "follow: the whole object set must be local on this host (negotiation + thin-pack bases); skipping");
@@ -307,6 +318,12 @@ pub(crate) async fn op(
     if handle.manifest().absent_blobs.is_some() {
         return Err(format!(
             "follow: {id} has an absent-blob record; upstream follow cannot keep it"
+        ));
+    }
+    let rule = handle.contents_for(&handle.manifest());
+    if rule.map_err(|e| format!("follow: {e}"))?.is_on() {
+        return Err(format!(
+            "follow: {id} has a contents rule; upstream follow cannot keep it"
         ));
     }
     let local = handle.local().clone();
