@@ -36,6 +36,9 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     pub events: EventsConfig,
     pub content_fetch: ContentFetchConfig,
+    // Not a key yet: some ways into a repository do not apply the rule.
+    #[serde(skip)]
+    pub contents: ContentsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1117,6 +1120,7 @@ impl Config {
             "packfile_uri.max_uris_per_fetch must be 1..=64"
         );
         self.content_fetch.validate()?;
+        self.contents.validate()?;
         anyhow::ensure!(!self.store.bucket.is_empty(), "store.bucket must be set");
         if let Some(p) = &self.policy.baseline {
             anyhow::ensure!(
@@ -1743,6 +1747,46 @@ webhook_secret = "s"
     }
 
     #[test]
+    fn the_contents_rule_has_limits_and_is_off_by_default() {
+        let check = |contents: ContentsConfig| {
+            let mut config = Config::default();
+            config.store.bucket = "b".into();
+            config.contents = contents;
+            config.validate().map_err(|e| e.to_string())
+        };
+        let paths = |paths: Vec<String>| ContentsConfig {
+            paths,
+            ..ContentsConfig::default()
+        };
+        let size = |max_file_bytes| ContentsConfig {
+            max_file_bytes,
+            ..ContentsConfig::default()
+        };
+        let text = ContentsConfig {
+            text_only: true,
+            ..ContentsConfig::default()
+        };
+        assert!(!Config::default().contents.is_on());
+        for on in [size(Some(1)), text, paths(vec!["*".into()])] {
+            assert!(on.is_on(), "{on:?}");
+            check(on).unwrap();
+        }
+        check(paths(vec!["a".repeat(256); 1024])).unwrap();
+
+        let error = check(size(Some(0))).unwrap_err();
+        assert!(error.contains("max_file_bytes"), "{error}");
+        let error = check(paths(vec!["a".into(); 1025])).unwrap_err();
+        assert!(error.contains("more than 1024"), "{error}");
+        let error = check(paths(vec!["a".into(), "b".repeat(257)])).unwrap_err();
+        assert!(error.contains("pattern 2 is longer"), "{error}");
+        assert!(!error.contains("bbb"), "{error}");
+
+        // The key comes only when each way into a repository applies the rule.
+        let error = Config::default().with_settings("[contents]\ntext_only = true\n");
+        assert!(error.is_err());
+    }
+
+    #[test]
     fn private_hosts_are_exact_and_host_only() {
         assert!(Config::default().content_fetch.private_hosts.is_empty());
         let with = |host: &str| {
@@ -1818,6 +1862,51 @@ impl Default for PackfileUriConfig {
     }
 }
 
+/// The contents that a repository refuses to store. By default it refuses none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ContentsConfig {
+    /// The largest permitted content. None: no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_file_bytes: Option<u64>,
+    /// Refuse each content with a NUL byte or with invalid UTF-8.
+    pub text_only: bool,
+    /// Ordered path patterns, as in a content fetch. A content needs a permitted path in
+    /// both lists. Empty: each path.
+    pub paths: Vec<String>,
+}
+
+impl ContentsConfig {
+    const MAX_PATTERNS: usize = 1024;
+    const MAX_PATTERN_BYTES: usize = 256;
+
+    /// Whether the rule can refuse a content.
+    pub fn is_on(&self) -> bool {
+        self.max_file_bytes.is_some() || self.text_only || !self.paths.is_empty()
+    }
+
+    /// The parser of the patterns examines their syntax.
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.max_file_bytes != Some(0),
+            "contents.max_file_bytes must be greater than 0"
+        );
+        anyhow::ensure!(
+            self.paths.len() <= Self::MAX_PATTERNS,
+            "contents.paths: more than {} patterns",
+            Self::MAX_PATTERNS
+        );
+        for (n, pattern) in (1..).zip(&self.paths) {
+            anyhow::ensure!(
+                pattern.len() <= Self::MAX_PATTERN_BYTES,
+                "contents.paths: pattern {n} is longer than {} bytes",
+                Self::MAX_PATTERN_BYTES
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Access to remotes that a caller names. Host-only: a repository setting cannot change it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -1828,8 +1917,9 @@ pub struct ContentFetchConfig {
     /// and for the indexed result, each one alone. A request can only decrease it.
     pub max_bytes: ByteSize,
     /// Upper limit for the time of one content fetch. A request can only decrease it.
-    /// Also the limit for the walks through the trees of one push and of one audit in a
-    /// repository with an absent-blob record.
+    /// Also the limit for the walks through the trees and for the test of the contents of
+    /// one push and of one audit in a repository with an absent-blob record or a contents
+    /// rule.
     /// And the time without progress after which the server stops the checks of any push.
     /// Keep it below `server.request_timeout`, so that a push without side-band gets a report.
     #[serde(with = "humantime_serde")]

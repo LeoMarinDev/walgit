@@ -4,16 +4,18 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ChildStdout, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::glob::wildmatch::Mode;
 use gix_hash::ObjectId;
+use walgit_config::ContentsConfig;
 
+use crate::content_test::{Refusal, RefusalReason};
 use crate::special_files::{self, SpecialFiles};
-use crate::stop::StopSignal;
+use crate::stop::{ChildClock, StopSignal};
 use crate::{AbsentSet, GitError, git_command_in};
 
 /// Time between two looks at the stop signal while `git` writes nothing.
@@ -34,9 +36,11 @@ const CLASS_NAMES: [&[u8]; 12] = [
 /// A pattern without `/` matches the last component of a path. Otherwise the
 /// pattern matches the full path, `*` stays inside one component, and a component
 /// `**` stands for any number of components.
+///
+/// After [`PathList::and`], a path must pass each of the lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PathList {
-    patterns: Vec<Pattern>,
+    lists: Vec<Vec<Pattern>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,18 +76,73 @@ impl PathList {
                 "every path pattern excludes, so the list allows no path".into(),
             ));
         }
-        Ok(Self { patterns: parsed })
+        let mut lists = Vec::new();
+        if !parsed.is_empty() {
+            lists.push(parsed);
+        }
+        Ok(Self { lists })
+    }
+
+    /// The list that allows a path only if `self` and `other` allow it.
+    #[must_use]
+    pub fn and(&self, other: &Self) -> Self {
+        Self {
+            lists: [self.lists.as_slice(), &other.lists].concat(),
+        }
     }
 
     pub fn allows(&self, path: &BStr) -> bool {
-        if self.patterns.is_empty() {
+        if self.lists.is_empty() {
             return true;
         }
         let components: Vec<&BStr> = path.split(|b| *b == b'/').map(ByteSlice::as_bstr).collect();
-        self.patterns
-            .iter()
-            .rfind(|p| p.matches(&components))
-            .is_some_and(|p| !p.exclude)
+        self.lists.iter().all(|patterns| {
+            patterns
+                .iter()
+                .rfind(|p| p.matches(&components))
+                .is_some_and(|p| !p.exclude)
+        })
+    }
+}
+
+/// The parsed form of [`ContentsConfig`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentRule {
+    max_file_bytes: Option<u64>,
+    text_only: bool,
+    paths: PathList,
+}
+
+impl ContentRule {
+    pub fn parse(config: &ContentsConfig) -> Result<Self, GitError> {
+        Ok(Self {
+            max_file_bytes: config.max_file_bytes,
+            text_only: config.text_only,
+            paths: PathList::parse(&config.paths)?,
+        })
+    }
+
+    /// The paths of the rule together with the list of a record or of a request.
+    pub fn paths_with(&self, list: &PathList) -> PathList {
+        self.paths.and(list)
+    }
+
+    /// Whether the rule examines the contents and not only their paths.
+    pub fn tests_contents(&self) -> bool {
+        self.max_file_bytes.is_some() || self.text_only
+    }
+
+    pub(crate) fn text_only(&self) -> bool {
+        self.text_only
+    }
+
+    pub(crate) fn too_large(&self, size: u64) -> bool {
+        self.max_file_bytes.is_some_and(|max| size > max)
+    }
+
+    /// Whether the rule also refuses a content that an older rule refused.
+    pub fn still_refuses(&self, refusal: &Refusal) -> bool {
+        self.too_large(refusal.size) || (refusal.reason == RefusalReason::Binary && self.text_only)
     }
 }
 
@@ -428,13 +487,27 @@ fn unexpected(command: &str) -> GitError {
 /// those of the repository: no replacement and no fetch on demand. An error means
 /// that `each` can have seen a part of the output only. `stop` ends `git` also while it
 /// writes nothing.
-fn git_records(
+pub(crate) fn git_records(
     git_dir: &Path,
     args: &[&str],
     input: &[u8],
     separator: u8,
     stop: &StopSignal,
     each: impl FnMut(&[u8]) -> Result<(), GitError>,
+) -> Result<(), GitError> {
+    with_git(git_dir, args, input, stop, |output| {
+        read_records(output, separator, stop, each)
+    })
+}
+
+/// Runs `git` as [`git_records`] does. `read` gets its output and returns whether the
+/// output was complete.
+pub(crate) fn with_git(
+    git_dir: &Path,
+    args: &[&str],
+    input: &[u8],
+    stop: &StopSignal,
+    read: impl FnOnce(ChildStdout) -> Result<bool, GitError>,
 ) -> Result<(), GitError> {
     let mut child = git_command_in(git_dir)?
         .current_dir(git_dir)
@@ -459,6 +532,7 @@ fn git_records(
         });
         let (failed, failure) = mpsc::channel::<()>();
         let child = &mut child;
+        let mut clock = ChildClock::new(stop, child.id());
         let watcher = scope.spawn(move || {
             let result = loop {
                 match failure.recv_timeout(STOP_POLL) {
@@ -466,7 +540,7 @@ fn git_records(
                     Err(RecvTimeoutError::Disconnected) => return Ok(()),
                     Err(RecvTimeoutError::Timeout) => {}
                 }
-                if let Err(e) = stop.check() {
+                if let Err(e) = clock.check() {
                     break Err(e);
                 }
             };
@@ -474,7 +548,7 @@ fn git_records(
             let _ = child.kill();
             result
         });
-        let read = read_records(stdout, separator, stop, each);
+        let read = read(stdout);
         if read.is_err() {
             let _ = failed.send(());
         }
@@ -539,6 +613,40 @@ mod tests {
             Err(GitError::InvalidInput(text)) => text,
             other => panic!("{patterns:?}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_path_must_pass_each_list() {
+        let both = list(&["src/**"]).and(&list(&["**", "!*.png"]));
+        for (path, allowed) in [("src/a", true), ("src/a.png", false), ("a", false)] {
+            assert_eq!(both.allows(path.into()), allowed, "{path}");
+        }
+        let one = list(&["src/**"]);
+        assert_eq!(one.and(&PathList::default()), one);
+        assert_eq!(PathList::default().and(&one), one);
+        assert_eq!(list(&[]).and(&list(&[])), PathList::default());
+    }
+
+    #[test]
+    fn a_wider_rule_no_longer_refuses() {
+        let rule = |max_file_bytes, text_only| {
+            let paths = Vec::new();
+            ContentRule::parse(&ContentsConfig {
+                max_file_bytes,
+                text_only,
+                paths,
+            })
+            .unwrap()
+        };
+        let refusal = |reason, size| Refusal { reason, size };
+        let large = refusal(RefusalReason::TooLarge, 11);
+        let binary = refusal(RefusalReason::Binary, 5);
+        assert!(rule(Some(10), false).still_refuses(&large));
+        assert!(!rule(Some(11), true).still_refuses(&large));
+        assert!(rule(None, true).still_refuses(&binary));
+        assert!(!rule(Some(5), false).still_refuses(&binary));
+        assert!(rule(Some(4), false).still_refuses(&binary));
+        assert!(!rule(None, false).tests_contents());
     }
 
     #[test]

@@ -25,12 +25,58 @@ impl StopSignal {
 
     /// An error stays an error: no later call gives `Ok` again.
     pub fn check(&self) -> Result<(), GitError> {
+        self.check_end()?;
+        self.step();
+        Ok(())
+    }
+
+    /// As [`Self::check`], but a wait is no progress.
+    fn check_end(&self) -> Result<(), GitError> {
         let late = self.deadline.is_some_and(|end| Instant::now() >= end);
         if late || self.dropped.load(Ordering::Relaxed) {
             return Err(GitError::TimeLimit);
         }
+        Ok(())
+    }
+
+    fn step(&self) {
         if let Some(progress) = &self.progress {
             progress.step();
+        }
+    }
+}
+
+/// For a blocking wait for the process `pid`. Only its CPU time is progress.
+pub(crate) struct ChildClock<'a> {
+    stop: &'a StopSignal,
+    pid: u32,
+    readable: bool,
+    seen: Option<u64>,
+    looked: Instant,
+}
+
+impl<'a> ChildClock<'a> {
+    pub(crate) fn new(stop: &'a StopSignal, pid: u32) -> Self {
+        Self {
+            stop,
+            pid,
+            // Without `/proc`, nobody can see a hang, so the work must continue.
+            readable: cpu_time(std::process::id()).is_some(),
+            seen: None,
+            looked: Instant::now(),
+        }
+    }
+
+    pub(crate) fn check(&mut self) -> Result<(), GitError> {
+        self.stop.check_end()?;
+        if self.stop.progress.is_none() || self.looked.elapsed() < CPU_INTERVAL {
+            return Ok(());
+        }
+        self.looked = Instant::now();
+        let time = cpu_time(self.pid);
+        if !self.readable || (time.is_some() && time != self.seen) {
+            self.seen = time;
+            self.stop.step();
         }
         Ok(())
     }
@@ -295,5 +341,35 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the child stays");
+    }
+
+    /// A blocking wait looks at the limit often. Only the work of the child is progress.
+    #[tokio::test]
+    async fn a_blocking_wait_is_no_progress() {
+        const LIMIT: Duration = Duration::from_secs(3);
+        let wait = |script: &'static str| {
+            stoppable(None, move |stop| {
+                let mut child = std::process::Command::new("sh")
+                    .args(["-c", script])
+                    .spawn()?;
+                let mut clock = ChildClock::new(stop, child.id());
+                let result = loop {
+                    if child.try_wait()?.is_some() {
+                        break Ok(());
+                    }
+                    if let Err(e) = clock.check() {
+                        break Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                let _ = child.kill();
+                child.wait()?;
+                result
+            })
+        };
+        let busy = bounded(watched(LIMIT, wait("ulimit -t 5; while :; do :; done"))).await;
+        assert!(busy.is_some(), "a child with progress");
+        let idle = bounded(watched(LIMIT, wait("exec sleep 60"))).await;
+        assert!(idle.is_none(), "a child without progress");
     }
 }
