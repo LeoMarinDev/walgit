@@ -8508,6 +8508,15 @@ async fn upstream_follow_refuses_a_repository_with_a_contents_rule() {
 /// A host with a rule and an upstream, and `o/r` with `c3` and the objects `extra`. The
 /// upstream also has the commits `tips`. No host with a rule wrote the two repositories.
 async fn damaged(src: &Source, tips: &[&str], extra: &[&str]) -> (Server, Server, Arc<RepoHandle>) {
+    damaged_with(src, tips, extra, small_text).await
+}
+
+async fn damaged_with(
+    src: &Source,
+    tips: &[&str],
+    extra: &[&str],
+    rule: impl FnOnce(&mut Config),
+) -> (Server, Server, Arc<RepoHandle>) {
     let started = Server::start_with_tweak(|c| c.git.allow_any_sha1_in_want = true);
     let plain = step("start", started).await.unwrap();
     step("put repo", plain.put_repo("o", "up")).await.unwrap();
@@ -8524,7 +8533,7 @@ async fn damaged(src: &Source, tips: &[&str], extra: &[&str]) -> (Server, Server
     let copy = store_with(&plain, src, "r", &[]).await;
     add_ids(&copy, src, extra).await;
     let ruled = plain.start_sibling_with(|c| {
-        small_text(c);
+        rule(c);
         c.upstream.git = Some(upstream);
         c.maintenance.checkpoints = false;
         c.packs.enabled = false;
@@ -8599,6 +8608,75 @@ fn private_repairs(server: &Server) -> Vec<PathBuf> {
     let dir = server.state.cfg.cache.dir.join("repair");
     let entries = std::fs::read_dir(dir).unwrap();
     entries.map(|entry| entry.unwrap().path()).collect()
+}
+
+fn no_images(c: &mut Config) {
+    c.contents.paths = vec!["**".into(), "!*.png".into()];
+}
+
+/// An old commit, which is also lost, has the permitted path of one content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repair_stores_no_content_with_only_excluded_paths() {
+    let src = source();
+    let first = commit_files(&src, &src.c3, &[("logo.txt", Some("two paths\n"))]);
+    let second = commit_files(&src, &first, &[("logo.txt", None)]);
+    let images = [
+        ("logo.png", Some("two paths\n")),
+        ("only.png", Some("one path\n")),
+    ];
+    let third = commit_files(&src, &second, &images);
+    let (both, only) = (
+        blob(&src, &third, "logo.png"),
+        blob(&src, &third, "only.png"),
+    );
+    let extra = [third.as_str(), &tree_of(&src, &third)];
+    let (_plain, server, copy) = damaged_with(&src, &[&third], &extra, no_images).await;
+    point(&copy, WS, &third).await;
+    let handle = open(&server, "r").await;
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    assert!(has(&found.missing, &both) && has(&found.missing, &only));
+    for _ in 0..5 {
+        if !matches!(next(&server, &handle).await, Unit::Repair(_)) {
+            break;
+        }
+        let (value, _) = op(&server.state, "r", "repair", &[]).await;
+        value.unwrap();
+        assert!(!has(&stored_ids(&handle).await, &only));
+        audit(&server.state, &handle, &[]).await;
+    }
+    let ids = stored_ids(&handle).await;
+    for id in [&first, &second, &tree_of(&src, &first), &both] {
+        assert!(has(&ids, id), "{id}");
+    }
+    assert!(!has(&ids, &only));
+    assert_eq!(record(&handle).await.absent, [only]);
+    let (found, log) = audit(&server.state, &handle, &[]).await;
+    assert_eq!((found.missing.len(), found.problems), (0, 0), "{log:#?}");
+    let unit = next(&server, &handle).await;
+    assert!(!matches!(unit, Unit::Repair(_) | Unit::Fsck(_)), "{unit:?}");
+    assert!(private_repairs(&server).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repair_names_a_content_without_a_path() {
+    let src = source();
+    let tip = commit_files(&src, &src.c3, &[("ok.txt", Some("no path\n"))]);
+    let id = blob(&src, &tip, "ok.txt");
+    let tag = format!("object {id}\ntype blob\ntag t\ntagger T <t@example.invalid> 1 +0000\n\nt\n");
+    let tag = git(src.dir.path(), &["mktag"], &tag);
+    let (_plain, server, copy) = damaged_with(&src, &[&tip], &[&tag], no_images).await;
+    point(&copy, TAG, &tag).await;
+    let handle = open(&server, "r").await;
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.missing, sorted(&[&id]));
+    let bytes = manifest_bytes(&handle).await;
+    let (outcome, _) = op(&server.state, "r", "repair", &[]).await;
+    let error = outcome.unwrap_err();
+    let text = format!("no path of the missing content {id} is known, so it stays absent");
+    assert!(error.contains(&text), "{error}");
+    assert_eq!(manifest_bytes(&handle).await, bytes);
+    assert!(!has(&stored_ids(&handle).await, &id));
+    assert!(private_repairs(&server).is_empty());
 }
 
 /// The record cannot permit an absent ref target.

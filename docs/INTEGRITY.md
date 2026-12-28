@@ -110,7 +110,15 @@ the requested oids, verify every oid is in the resulting idx (a refused want is 
 then `RepoHandle::add_pack(tier 0)` → one **COMPACT entry superseding nothing** (what `walgit wal add-pack … --tier
 0` did by hand for a large repository, seq 11). `fsck.pb.repaired_seq` is set so the next pass re-audits instead of repairing
 again. An audit that predates the absent-blob record starts no repair, and the op refuses it: the fetch would bring
-permitted blobs back. Counter `walgit_repair_objects_total{repo}`. Test: `tests/maintain.rs
+permitted blobs back.
+
+A contents rule (D72) also applies here. The unit does not store a refused content, or a content that has only excluded
+paths in the history of the refs. It adds the content to the absent-blob record. One allowed path is sufficient to
+store a content. While a commit or a tree is lost, a path can be hidden, so the unit stores only commits and trees, and
+the next audit lists the contents again. A content without a known path stays absent, and the unit ends with an error
+that names its ID.
+
+Counter `walgit_repair_objects_total{repo}`. Test: `tests/maintain.rs
 fsck_unit_records_missing_objects_and_repair_unit_fetches_them_from_upstream` (hole → audit → repair over HTTP from
 a second repository → re-audit clean → idle).
 

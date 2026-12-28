@@ -344,7 +344,7 @@ fn flag(params: &HashMap<String, String>, key: &str) -> bool {
 /// (GitHub serves blob/tree wants by SHA); output: one pack published as
 /// a COMPACT entry superseding nothing (exactly what `wal add-pack --tier 0`
 /// did by hand for a large repository's 1,952 blobs, the original large-repository measurements).
-/// The contents that the contents rule refuses go into the absent-blob record.
+/// The contents that the contents rule refuses or excludes go into the absent-blob record.
 async fn repair(
     state: &Arc<AppState>,
     handle: &Arc<RepoHandle>,
@@ -410,12 +410,18 @@ async fn repair(
         fsck.missing.len()
     ));
     let limit = state.cfg.content_fetch.timeout;
+    // The paths of the contents are in the trees of the packs, which the guard keeps.
+    let guard = match rule.paths() {
+        Some(_) => Some(handle.sync().await.map_err(|e| e.to_string())?),
+        None => None,
+    };
     let fetched = walgit_git::repair::fetch_objects_as_pack(
         &upstream,
         token.as_deref(),
         &fsck.missing,
         &state.cfg.cache.dir.join("repair"),
         &rule,
+        (handle.local(), &refs),
         limit,
     )
     .await
@@ -424,38 +430,53 @@ async fn repair(
         e => format!("repair fetch: {e}"),
     })?;
 
+    drop(guard);
+
     let mut refused = fetched.refused;
-    let mut targets = Vec::new();
-    if !refused.is_empty() {
+    let mut excluded = fetched.excluded;
+    let without_path = fetched.without_path.iter();
+    let mut targets: Vec<String> = without_path
+        .map(|id| format!("no path of the missing content {id} is known, so it stays absent"))
+        .collect();
+    if !excluded.is_empty() {
         log(format!(
-            "repair: {} content(s) refused by the contents rule",
-            refused.len()
+            "repair: {} content(s) excluded by the paths of the contents rule",
+            excluded.len()
         ));
+    }
+    if !refused.is_empty() || !excluded.is_empty() {
+        if !refused.is_empty() {
+            log(format!(
+                "repair: {} content(s) refused by the contents rule",
+                refused.len()
+            ));
+        }
         // The record cannot permit an absent ref target. The guard keeps the tags readable.
         let guard = handle.sync().await.map_err(|e| e.to_string())?;
         let (local, dir) = (handle.local().clone(), fetched.dir.path().to_path_buf());
-        let ids = refused.clone();
+        let ids = refused.keys().chain(&excluded).copied().collect();
+        let ids = AbsentSet::from_unsorted(ids);
         let named = stoppable(Instant::now().checked_add(limit), move |stop| {
             refs_to(&local, &dir, &refs, &ids, stop)
         });
         let named = named.await.map_err(|e| format!("repair: {e}"))?;
         for (name, id) in &named {
-            let Some(refusal) = refused.get(id) else {
-                continue;
-            };
+            let reason = refused.get(id).map(|refusal| refusal.reason.as_str());
             targets.push(format!(
                 "{name} points to content that the repository refuses: {id} ({})",
-                refusal.reason.as_str()
+                reason.unwrap_or("excluded path")
             ));
         }
         drop(guard);
         for (_, id) in &named {
             refused.remove(id);
         }
+        excluded.retain(|id| named.iter().all(|(_, target)| target != id));
     }
 
     let known = |(id, refusal)| record.refused.get(id) == Some(refusal);
-    let publishes = !refused.iter().all(known);
+    let publishes =
+        !refused.iter().all(known) || !excluded.iter().all(|id| record.blobs.contains(id));
     // Without a publish, a new audit starts only if no ref target is refused.
     let mut seq = if targets.is_empty() {
         manifest.head_seq
@@ -468,6 +489,7 @@ async fn repair(
         let mut reasons = Arc::clone(&record.refused);
         Arc::make_mut(&mut reasons).extend(refused);
         let blobs = record.blobs.as_slice().iter().chain(reasons.keys());
+        let blobs = blobs.chain(&excluded);
         let blobs = AbsentSet::from_unsorted(blobs.copied().collect());
         let next = AbsentRecord {
             refused: reasons,

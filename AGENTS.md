@@ -815,9 +815,10 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   setting of the host or of the repository (D24). Only the content decides about the size and the text, never the name
   of the file. The commits and trees stay complete, and a refused blob is absent as in D50.
   - **Before the store.** A push and a content fetch test the new contents in private files and make a pack without the
-    refused ones. The complete push fails if a ref points to a refused content. A repair does the same test. Upstream
-    follow, both imports and `wal add-pack` do not test contents, so they refuse such a repository. An LFS upload gets
-    the status 403, and an LFS download does not ask the upstream.
+    refused ones. The complete push fails if a ref points to a refused content. A repair does the same test, and it
+    looks for the paths of each lost content in the full history (`docs/INTEGRITY.md` §3). Upstream follow, both imports
+    and `wal add-pack` do not test contents, so they refuse such a repository. An LFS upload gets the status 403, and an
+    LFS download does not ask the upstream.
   - **Record.** Version 2 of the absent-blob record has the reason and the size of each refused blob, and the blob API
     shows them. The server writes version 2 only for a record with such a blob. A record keeps a refused blob until a
     fetch or a push brings its content under a rule that permits it.

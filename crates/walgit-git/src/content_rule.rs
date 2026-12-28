@@ -127,6 +127,11 @@ impl ContentRule {
         self.paths.and(list)
     }
 
+    /// The path patterns of the rule. None if it has no pattern.
+    pub fn paths(&self) -> Option<&PathList> {
+        (self.paths != PathList::default()).then_some(&self.paths)
+    }
+
     /// Whether the rule examines the contents and not only their paths.
     pub fn tests_contents(&self) -> bool {
         self.max_file_bytes.is_some() || self.text_only
@@ -340,43 +345,7 @@ pub fn select_contents(
     })?;
 
     if !input.is_empty() {
-        let args = [
-            "diff-tree",
-            "--stdin",
-            "-r",
-            "-m",
-            "--root",
-            "--no-commit-id",
-            "--raw",
-            "--no-renames",
-            "--no-abbrev",
-            "-z",
-        ];
-        // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
-        let mut path_follows = false;
-        let mut content: Option<(Vec<u8>, ObjectId)> = None;
-        git_records(git_dir, &args, input.as_bytes(), 0, stop, |record| {
-            path_follows = !path_follows;
-            if !path_follows {
-                if let Some((mode, id)) = content.take() {
-                    note(&mode, id, record);
-                }
-                return Ok(());
-            }
-            let entry = record
-                .strip_prefix(b":")
-                .ok_or_else(|| unexpected("diff-tree"))?;
-            let mut fields = entry.split(|b| *b == b' ').skip(1);
-            let mode = fields.next().unwrap_or_default();
-            // A deletion and a submodule have no content here.
-            if !matches!(mode, b"000000" | b"160000") {
-                content = Some((mode.to_vec(), parse_id(fields.nth(1), "diff-tree")?));
-            }
-            Ok(())
-        })?;
-        if path_follows {
-            return Err(unexpected("diff-tree"));
-        }
+        changed_contents(git_dir, input.as_bytes(), stop, &mut note)?;
     }
 
     let (required, excluded): (Vec<_>, Vec<_>) =
@@ -389,6 +358,99 @@ pub fn select_contents(
         excluded: set(excluded),
         special,
     })
+}
+
+/// Gives mode, ID and path of each content that the commits of `input` bring, compared
+/// with each parent. `input` is the input of `diff-tree --stdin`.
+fn changed_contents(
+    git_dir: &Path,
+    input: &[u8],
+    stop: &StopSignal,
+    each: &mut impl FnMut(&[u8], ObjectId, &[u8]),
+) -> Result<(), GitError> {
+    let args = [
+        "diff-tree",
+        "--stdin",
+        "-r",
+        "-m",
+        "--root",
+        "--no-commit-id",
+        "--raw",
+        "--no-renames",
+        "--no-abbrev",
+        "-z",
+    ];
+    // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
+    let mut path_follows = false;
+    let mut content: Option<(Vec<u8>, ObjectId)> = None;
+    git_records(git_dir, &args, input, 0, stop, |record| {
+        path_follows = !path_follows;
+        if !path_follows {
+            if let Some((mode, id)) = content.take() {
+                each(&mode, id, record);
+            }
+            return Ok(());
+        }
+        let entry = record
+            .strip_prefix(b":")
+            .ok_or_else(|| unexpected("diff-tree"))?;
+        let mut fields = entry.split(|b| *b == b' ').skip(1);
+        let mode = fields.next().unwrap_or_default();
+        // A deletion and a submodule have no content here.
+        if !matches!(mode, b"000000" | b"160000") {
+            content = Some((mode.to_vec(), parse_id(fields.nth(1), "diff-tree")?));
+        }
+        Ok(())
+    })?;
+    if path_follows {
+        return Err(unexpected("diff-tree"));
+    }
+    Ok(())
+}
+
+/// Whether each of `ids` has an allowed path in the history of `tips`. An ID without a
+/// path is absent. None if a commit or a tree is absent: it can hide a path.
+/// Blocks: call it on a blocking thread.
+pub(crate) fn allowed_in_history(
+    git_dir: &Path,
+    tips: &str,
+    ids: &[ObjectId],
+    paths: &PathList,
+    stop: &StopSignal,
+) -> Result<Option<HashMap<ObjectId, bool>>, GitError> {
+    let args = [
+        "rev-list",
+        "--objects",
+        "--filter=blob:none",
+        "--missing=print",
+        "--stdin",
+    ];
+    let mut complete = true;
+    git_records(git_dir, &args, tips.as_bytes(), b'\n', stop, |record| {
+        complete = complete && !record.starts_with(b"?");
+        Ok(())
+    })?;
+    if !complete {
+        return Ok(None);
+    }
+    let mut commits = Vec::new();
+    let args = ["rev-list", "--stdin"];
+    git_records(git_dir, &args, tips.as_bytes(), b'\n', stop, |record| {
+        commits.extend_from_slice(record);
+        commits.push(b'\n');
+        Ok(())
+    })?;
+    let ids: HashSet<&ObjectId> = ids.iter().collect();
+    let mut found = HashMap::new();
+    if !commits.is_empty() {
+        changed_contents(git_dir, &commits, stop, &mut |_, id, path| {
+            if ids.contains(&id) {
+                let allowed = found.entry(id).or_insert(false);
+                *allowed = *allowed || paths.allows(path.as_bstr());
+            }
+        })?;
+    }
+    Ok(Some(found))
 }
 
 /// The input of `diff-tree`: one line for each commit of the range, and a second
