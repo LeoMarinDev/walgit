@@ -3,6 +3,7 @@ name: wgproto
 
 x-limits: &limits
   cpus: 4
+  cpuset: ${RULE_CPUS:-}
   mem_limit: 4g
   networks: [net]
   restart: "no"
@@ -83,6 +84,17 @@ services:
       - cache-base:/var/lib/walgit
       - trust:/trust:ro
 
+  # The last commit that does not know version 2 of the absent-blob record.
+  walgit-return:
+    <<: *server
+    image: wgproto/walgit:return
+    pull_policy: never
+    profiles: [base]
+    volumes:
+      - ./walgit.toml:/etc/walgit/walgit.toml:ro
+      - cache-return:/var/lib/walgit
+      - trust:/trust:ro
+
   client:
     <<: *limits
     image: wgproto/walgit:patched
@@ -105,4 +117,5 @@ volumes:
   trust:
   cache:
   cache-base:
+  cache-return:
   client-cache:

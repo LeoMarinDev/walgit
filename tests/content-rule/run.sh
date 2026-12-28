@@ -7,6 +7,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 P=wgproto
 BASE=80e9a20b29e29aefd16a4dae6f8e274cce85cca5 # the last commit without the content rule
+RETURN=bb32a555da650c8a997c09d2928b6de4ef582f47 # the last commit without the contents rule
 LABEL=content-rule-test=1
 BUILDKIT=moby/buildkit:buildx-stable-1
 
@@ -32,6 +33,7 @@ down() {
 	compose down --volumes --remove-orphans --timeout 5 >/dev/null 2>&1 || true
 	docker buildx rm "$P-patched" >/dev/null 2>&1 || true
 	docker buildx rm "$P-base" >/dev/null 2>&1 || true
+	docker buildx rm "$P-return" >/dev/null 2>&1 || true
 	docker image ls -aq --filter "label=$LABEL" | sort -u | xargs -r docker image rm -f >/dev/null 2>&1 || true
 	# This tag exists only if build() pulled the image of the builders.
 	if docker image inspect "$P/builder:pulled" >/dev/null 2>&1; then
@@ -119,7 +121,7 @@ keys() {
 	done
 }
 
-# Memory in GiB and disk in GB that must be free: five containers with 4 GiB, two builds.
+# Memory in GiB and disk in GB that must be free: five containers with 4 GiB, three builds.
 room() {
 	local m d
 	m=$(awk '/^MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
@@ -132,12 +134,13 @@ room() {
 build() {
 	[ -z "$(git -C "$ROOT" status --porcelain -- . ':!tests' ':!AGENTS.md')" ] || fail "build: uncommitted changes"
 	local i commit
+	local -A from=([patched]=HEAD [base]=$BASE [return]=$RETURN)
 	room
 	if ! docker image inspect "$BUILDKIT" >/dev/null 2>&1; then
 		docker pull -q "$BUILDKIT" >/dev/null; docker tag "$BUILDKIT" "$P/builder:pulled"
 	fi
-	for i in patched base; do
-		commit=$(git -C "$ROOT" rev-parse "$([ "$i" = base ] && echo "$BASE" || echo HEAD)")
+	for i in patched base return; do
+		commit=$(git -C "$ROOT" rev-parse "${from[$i]}")
 		docker buildx inspect "$P-$i" >/dev/null 2>&1 || docker buildx create --name "$P-$i" \
 			--driver docker-container --driver-opt "image=$BUILDKIT,cpuset-cpus=${RULE_BUILD_CPUS:-0-3},memory=4g" >/dev/null
 		git -C "$ROOT" archive "$commit" | docker buildx build --builder "$P-$i" --load --label "$LABEL" \
@@ -234,11 +237,11 @@ in_cache() { # "<type> <ID>" of each object in the serving copy
 }
 blobs() { in_cache "$1" | sed -n 's/^blob //p' | xargs; }
 # All refs. Without the option, the server lists only refs.advertise.
-refs() { client 'git ls-remote --server-option=ref-view=all "http://walgit:8080/$1.git"' "$1" | sort; }
-client() { # <script> [argument...]: git in the client, with the token of the writer
+refs() { client 'git ls-remote --server-option=ref-view=all "http://$SERVER:8080/$1.git"' "$1" | sort; }
+client() { # <script> [argument...]: git in the client, with the token of the writer. SERVER as for call.
 	local script=$1; shift
-	in_service client bash -c 'set -e
-		export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.http://walgit:8080/.extraHeader
+	in_service -e "SERVER=${SERVER:-walgit}" client bash -c 'set -e
+		export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.http://$SERVER:8080/.extraHeader"
 		export GIT_CONFIG_VALUE_0="Authorization: Bearer $RULE_TOKEN" GIT_TERMINAL_PROMPT=0
 		export GIT_AUTHOR_NAME=c GIT_AUTHOR_EMAIL=c@example.com GIT_COMMITTER_NAME=c GIT_COMMITTER_EMAIL=c@example.com
 		'"$script" client "$@"
@@ -474,6 +477,112 @@ contents_rule() {
 	clean_cache
 }
 
+# push_each <repository> <script> <ref>...: each ref has its own work tree. The script changes the
+# files of work tree $n, and then a commit goes to the ref. Prints the commits.
+push_each() {
+	client 'repo=$1 script=$2 n=0; shift 2
+		for ref in "$@"; do
+			n=$((n + 1)); dir=/tmp/$repo/$n
+			[ -d "$dir" ] || git init -q "$dir"
+			cd "$dir"; eval "$script"; git add -A; git commit -qm "$n"
+			git push -q "http://$SERVER:8080/$repo.git" "+HEAD:$ref"; git rev-parse HEAD
+		done' "$@"
+}
+# The command has its own cache, because the server uses the other one.
+drop_refusals() {
+	in_service walgit sh -c 'WALGIT__CACHE__DIR=$(mktemp -d); export WALGIT__CACHE__DIR RUST_LOG=off
+		trap "rm -rf $WALGIT__CACHE__DIR" EXIT; walgit wal drop-refusals "$@" 2>&1' drop "$@"
+}
+
+# The return to an image that cannot read version 2 of the record. The second repository has only tags.
+return_refusals() {
+	local r n out before names ids commit other old=walgit-return
+	local -A of=([o/return]="refs/heads/main refs/tags/v1 refs/private/u/w" [o/return-tags]="refs/tags/v1 refs/tags/v2 refs/tags/v3")
+	local -A listed absents
+	local -a want
+	for r in "${!of[@]}"; do
+		create $r; push_each $r 'echo small >a.txt' ${of[$r]} >/dev/null
+		set_rule $r
+		push_each $r 'printf "b$n\0\n" >data.bin; echo "0123456789$n" >long.txt' ${of[$r]} >/dev/null
+		want=()
+		for n in 1 2 3; do
+			want+=("$(printf "b$n\0\n" | git hash-object --stdin):binary:4" "$(git hash-object --stdin <<<"0123456789$n"):too_large:12")
+		done
+		check "return: $r: record with reasons" "$(refusals $r)" "$(expect_refusals "${want[@]}")"
+	done
+
+	cold $old cache-return
+	for r in "${!of[@]}"; do
+		before=$(digest $r)
+		out=$(SERVER=$old op $r fsck)
+		[[ $out = error* && $out = *"unsupported version 2"* ]] || fail "return: $r: audit of the older image: $out"
+		out=$(SERVER=$old client '! git -C "/tmp/$1/1" push "http://$SERVER:8080/$1.git" HEAD:refs/tags/other 2>&1' $r) ||
+			fail "return: $r: the older image accepted a push"
+		[[ $out = *"unsupported version 2"* ]] || fail "return: $r: push to the older image: $out"
+		check "return: $r: the older image changes nothing" "$(digest $r)" "$before"
+	done
+	compose rm -sf $old >/dev/null 2>&1
+
+	for r in "${!of[@]}"; do
+		before=$(digest $r)
+		! out=$(drop_refusals $r --apply) || fail "return: $r: the command accepted a rule"
+		[[ $out = *"has a contents rule"* ]] || fail "return: $r: command with a rule: $out"
+		check "return: $r: no change with a rule" "$(digest $r)" "$before"
+		check "return: $r: rule off" "$(AS=RULE_ADMIN_TOKEN status DELETE "/$r/api/settings")" 200
+
+		before=$(digest $r); listed[$r]=$(refs $r); absents[$r]=$(absent $r)
+		names=$(record $r | json '"\n".join(f"{i} {v[0]} {v[1]}" for i, v in sorted(d["refused"].items()))')
+		check "return: $r: list" "$(drop_refusals $r | grep -E '^[0-9a-f]{40} ')" "$names"
+		check "return: $r: no change without --apply" "$(digest $r)" "$before"
+		out=$(drop_refusals $r --apply) || fail "return: $r: --apply: $out"
+		check "return: $r: list with --apply" "$(grep -E '^[0-9a-f]{40} ' <<<"$out")" "$names"
+		check "return: $r: record without reasons" "$(refusals $r)" "(1, [])"
+		check "return: $r: absent contents" "$(absent $r)" "${absents[$r]}"
+		check "return: $r: refs" "$(refs $r)" "${listed[$r]}"
+		before=$(digest $r)
+		contains "return: $r: second run" "$(drop_refusals $r --apply)" "nothing"
+		check "return: $r: no change in the second run" "$(digest $r)" "$before"
+	done
+
+	compose stop walgit >/dev/null 2>&1
+	cold $old cache-return
+	for r in "${!of[@]}"; do
+		SERVER=$old audit $r; SERVER=$old compact $r >/dev/null; SERVER=$old audit $r
+		check "return: $r: refs on the older image" "$(SERVER=$old refs $r)" "${listed[$r]}"
+		ids=$(SERVER=$old push_each $r 'echo "new$n" >new.txt' ${of[$r]} | sort)
+		check "return: $r: pushes to the older image" "$(SERVER=$old refs $r | grep -v HEAD | cut -f1)" "$ids"
+		check "return: $r: absent contents after the pushes" "$(absent $r)" "${absents[$r]}"
+	done
+
+	# A renamed file: git does not send its content, because the older commit has it.
+	r=o/return; before=$(digest $r); n=$(git hash-object --stdin <<<01234567891)
+	commit=$(client 'git -C "/tmp/$1/1" rev-parse HEAD' $r)
+	out=$(SERVER=$old client 'cd "/tmp/$1/1"; git mv long.txt moved.txt; git commit -qm moved
+		! git push "http://$SERVER:8080/$1.git" HEAD:refs/heads/main 2>&1' $r) || fail "return: the older image accepted the rename"
+	[[ $out = *"missing content for permitted paths: $n"* ]] || fail "return: rename: $out"
+	check "return: no change after the rename" "$(digest $r)" "$before"
+	check "return: read an absent content" "$(SERVER=$old status GET "/$r/api/blob/$commit/long.txt")" 404
+	check "return: read a stored content" "$(SERVER=$old raw $r "$commit" a.txt)" $'small\n\n200'
+
+	# A repository without the older commits sends the content. Then the rename has it too.
+	SERVER=$old client 'rm -rf /tmp/sent; git init -q /tmp/sent; cd /tmp/sent; echo 01234567891 >sent.txt
+		git add .; git commit -qm sent; git push -q "http://$SERVER:8080/$1.git" HEAD:refs/heads/sent' $r
+	lacks "return: the sent content is not absent" "$(absent $r)" "$n"
+	contains "return: the sent content is in the bucket" "$(in_bucket $r | xargs)" "$n"
+	other=$(SERVER=$old client 'cd "/tmp/$1/1"; git push -q "http://$SERVER:8080/$1.git" HEAD:refs/heads/main; git rev-parse HEAD' $r)
+	contains "return: rename after the content" "$(SERVER=$old refs $r | xargs)" "$other"
+	SERVER=$old audit $r
+
+	compose rm -sf $old >/dev/null 2>&1
+	cold walgit cache
+	for r in "${!of[@]}"; do
+		audit $r; ids=$(push_each $r 'echo "last$n" >last.txt' ${of[$r]} | xargs)
+		contains "return: $r: pushes to the new image" "$(refs $r | xargs)" "$ids"
+		audit $r
+	done
+	clean_cache
+}
+
 # list <url> [seconds]: "<status> <code>: <text>" of the list of refs, or "200 " and the JSON text.
 list() {
 	local out
@@ -641,7 +750,7 @@ git_behavior() { compose exec -T client bash -s <"$HERE/git-behavior.sh"; }
 
 run_tests() {
 	fixture; git_behavior
-	first_fetch; maintenance; new_server; filtered_push; remote_refs; credential_fetch; rewritten_ref; contents_rule
+	first_fetch; maintenance; new_server; filtered_push; remote_refs; credential_fetch; rewritten_ref; contents_rule; return_refusals
 	echo "ok   all tests"
 }
 
