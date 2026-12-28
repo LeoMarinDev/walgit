@@ -8,6 +8,43 @@ use walgit_git::ObjectFormat;
 use crate::AppState;
 use crate::error::ApiError;
 use crate::repo::RepoRoute;
+use crate::smart::wal_err;
+
+/// The storage ID of the repository, or [`NO_STORAGE_ID`].
+pub const STORAGE_HEADER: &str = "walgit-storage-id";
+/// Names a repository without a storage ID, in the header and in the query of a DELETE.
+const NO_STORAGE_ID: &str = "none";
+
+pub(crate) fn storage_header(handle: &walgit_wal::RepoHandle) -> [(&'static str, String); 1] {
+    let id = match handle.storage_id() {
+        "" => NO_STORAGE_ID,
+        id => id,
+    };
+    [(STORAGE_HEADER, id.to_owned())]
+}
+
+/// `?storage_id=`: the repository that a DELETE means. A client with an empty variable
+/// must get an error, and never a delete without the check.
+fn expected_storage(query: &str) -> Result<Option<String>, ApiError> {
+    let url = reqwest::Url::parse(&format!("http://localhost/?{query}"))
+        .map_err(|_| ApiError::BadRequest("invalid query".into()))?;
+    let mut values = url
+        .query_pairs()
+        .filter_map(|(key, value)| (key == "storage_id").then_some(value));
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ApiError::BadRequest("more than one storage_id".into()));
+    }
+    if value == NO_STORAGE_ID {
+        return Ok(Some(String::new()));
+    }
+    if !walgit_wal::is_storage_id(&value) {
+        return Err(ApiError::BadRequest("invalid storage_id".into()));
+    }
+    Ok(Some(value.into_owned()))
+}
 
 /// `PUT /{owner}/{repo}` — create repo. 201 on new, 409 if it exists.
 pub async fn create(
@@ -31,7 +68,7 @@ pub async fn create(
         None => ObjectFormat::from(st.cfg.git.object_format),
     };
     match st.registry.create(&route.id, format).await {
-        Ok(_h) => Ok((StatusCode::CREATED, "created").into_response()),
+        Ok(h) => Ok((StatusCode::CREATED, storage_header(&h), "created").into_response()),
         Err(walgit_wal::WalError::AlreadyExists) => {
             Ok((StatusCode::CONFLICT, "already exists").into_response())
         }
@@ -39,14 +76,18 @@ pub async fn create(
     }
 }
 
-/// `DELETE /{owner}/{repo}` — admin-only deletion of the manifest and every object under the repo prefix.
+/// `DELETE /{owner}/{repo}` — admin-only deletion of the repository and its objects. With
+/// `?storage_id=`, only the repository with this ID; 412 if the name has another one.
 pub async fn delete(
     st: &AppState,
     route: &RepoRoute,
     headers: &HeaderMap,
+    query: &str,
 ) -> Result<Response, ApiError> {
     let _principal = st.auth.require_admin(headers).await.map_err(auth_err)?;
-    st.registry.delete(&route.id).await.map_err(wal_err)?;
+    let expected = expected_storage(query)?;
+    let deleted = st.registry.delete_if(&route.id, expected.as_deref()).await;
+    deleted.map_err(wal_err)?;
     Ok((StatusCode::NO_CONTENT, "").into_response())
 }
 
@@ -79,11 +120,5 @@ fn auth_err(e: crate::auth::AuthError) -> ApiError {
         crate::auth::AuthError::Unavailable => {
             ApiError::ServiceUnavailable("auth provider unavailable".into())
         }
-    }
-}
-fn wal_err(e: walgit_wal::WalError) -> ApiError {
-    match &e {
-        walgit_wal::WalError::NotFound => ApiError::NotFound(e.to_string()),
-        _ => ApiError::Internal(format!("wal: {e}")),
     }
 }

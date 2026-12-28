@@ -321,7 +321,7 @@ impl<'a> Push<'a> {
 
     /// The ref policy for all updates of the push. `view` has the new commits.
     async fn evaluate(&self, view: &LocalRepo) -> Result<Eval, Stop> {
-        let policy = policy::load(&self.st.store, self.handle.id())
+        let policy = policy::load(self.handle.store())
             .await
             .map_err(|e| ApiError::Internal(format!("load policy: {e}")))?;
         let baseline = self.st.policy_baseline.as_ref();

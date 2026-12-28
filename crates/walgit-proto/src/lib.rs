@@ -21,8 +21,11 @@ pub const WAL_FORMAT_VERSION: u32 = 1;
 /// `Manifest.format_version` of a repository with an absent-blob record. An older
 /// reader refuses it, and thus does not report the absent blobs as corruption.
 pub const WAL_FORMAT_VERSION_ABSENT: u32 = 1001;
+/// `Manifest.format_version` of a repository with a storage ID, and of a deleted entry.
+pub const WAL_FORMAT_VERSION_STORAGE: u32 = 1002;
 
-/// Repo-relative object keys. Everything is under `repos/<owner>/<repo>/`.
+/// Repo-relative object keys. The manifest is under `repos/<owner>/<repo>/`. All other keys are
+/// there too, or in the folder `storage/<id>/` below it if the repository has a storage ID.
 pub mod keys {
     use sha2::{Digest, Sha256};
 
@@ -31,6 +34,8 @@ pub mod keys {
         format!("repos/{owner}/{name}/")
     }
     pub const MANIFEST: &str = "manifest.pb";
+    /// Parent of the object folders of a repository.
+    pub const STORAGE_DIR: &str = "storage/";
     pub const LOG_DIR: &str = "log/";
     pub const WAL_DIR: &str = "wal/";
     pub const CHECKPOINTS_DIR: &str = "checkpoints/";
@@ -51,10 +56,6 @@ pub mod keys {
     pub const CATALOG: &str = "meta/repos.pb";
     /// Per-repo push policy (JSON). Not on the WAL; CAS'd independently.
     pub const POLICY: &str = "policy.json";
-
-    pub fn policy_key(owner: &str, name: &str) -> String {
-        format!("{}{POLICY}", repo_prefix(owner, name))
-    }
 
     /// `log/<first_seq:016x>.pb`
     pub fn log_segment_key(first_seq: u64) -> String {

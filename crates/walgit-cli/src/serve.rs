@@ -154,7 +154,7 @@ async fn run_compaction_pass(registry: &walgit_wal::Registry) -> anyhow::Result<
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use walgit_git::{IngestOptions, ObjectFormat, RepoId};
     use walgit_proto::v1::{RefTransaction, RefUpdate};
     use walgit_wal::Registry;
@@ -191,8 +191,8 @@ mod tests {
         out.stdout
     }
 
-    /// Push one commit to a new repository. Its pack is then in the cache.
-    async fn push_one_pack(registry: &Arc<Registry>) -> RepoId {
+    /// Push one commit to a new repository. Its pack is then in the directory of the result.
+    async fn push_one_pack(registry: &Arc<Registry>) -> PathBuf {
         let id = RepoId::new("t", "loop").unwrap();
         let handle = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -219,11 +219,11 @@ mod tests {
             .publish_push(ingested, txn, HashMap::new())
             .await
             .unwrap();
-        id
+        handle.local().path().to_path_buf()
     }
 
-    fn has_pack(cache: &Path, id: &RepoId) -> bool {
-        std::fs::read_dir(id.local_dir(cache).join("objects/pack"))
+    fn has_pack(repo: &Path) -> bool {
+        std::fs::read_dir(repo.join("objects/pack"))
             .unwrap()
             .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "pack"))
     }
@@ -244,11 +244,8 @@ mod tests {
         let cleanup = tokio::spawn(evict_loop(registry.clone(), SHORT_INTERVAL));
         // The first pass finds an empty cache.
         tokio::time::sleep(SHORT_INTERVAL * 5).await;
-        let id = push_one_pack(&registry).await;
-        wait_until("no later pass removed the packs", || {
-            !has_pack(cache.path(), &id)
-        })
-        .await;
+        let repo = push_one_pack(&registry).await;
+        wait_until("no later pass removed the packs", || !has_pack(&repo)).await;
         assert!(!cleanup.is_finished());
         cleanup.abort();
     }
@@ -258,10 +255,10 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let store = walgit_store::memory::MemoryStore::shared();
         let registry = Registry::new(store, Arc::new(config(cache.path(), 0)));
-        let id = push_one_pack(&registry).await;
+        let repo = push_one_pack(&registry).await;
         let cleanup = evict_loop(registry.clone(), SHORT_INTERVAL);
         let ended = tokio::time::timeout(SHORT_INTERVAL * 10, cleanup).await;
-        assert!(has_pack(cache.path(), &id), "the loop removed the packs");
+        assert!(has_pack(&repo), "the loop removed the packs");
         assert!(ended.is_ok(), "the loop runs without a limit");
     }
 
@@ -274,11 +271,11 @@ mod tests {
         cfg.cache.mode = walgit_config::CacheMode::Disk;
         cfg.cache.disk_high_watermark = f64::MIN_POSITIVE;
         let registry = Registry::new(store, Arc::new(cfg));
-        let id = push_one_pack(&registry).await;
+        let repo = push_one_pack(&registry).await;
         let cleanup = tokio::spawn(evict_loop(registry.clone(), SHORT_INTERVAL));
         wait_until("no pass removed the packs", || {
             assert!(!cleanup.is_finished(), "disk mode has no cleanup");
-            !has_pack(cache.path(), &id)
+            !has_pack(&repo)
         })
         .await;
         cleanup.abort();

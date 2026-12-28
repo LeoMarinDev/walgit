@@ -738,7 +738,8 @@ async fn compatible(
     let manifest = Manifest::decode(journal.manifest.as_slice())?;
     walgit_wal::validate_manifest(&manifest)?;
     ensure!(
-        manifest.repo == current.manifest.repo,
+        manifest.repo == current.manifest.repo
+            && manifest.storage_id == current.manifest.storage_id,
         "scratch repository changed"
     );
     let (bytes, live) = (journal.refs.clone(), current.refs.clone());

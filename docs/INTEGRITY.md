@@ -34,7 +34,7 @@ Lowest-priority maintainer unit (`maintenance.fsck_interval`, default 7 d; 0 = o
 holds the whole pack set (`packs_fit()` — the SSD host for a large repository; never over a linked/remote base). Runs
 `git fsck --connectivity-only --no-dangling` (`ops.rs` `fsck`, `connectivity=1`), then `git fsck --no-full` for the
 `.rev`, `.bitmap`, multi-pack index and commit-graph files, which the first command ignores from Git 2.56. It writes
-the verdict to **`repos/<o>/<r>/fsck.pb`** (`FsckReport {seq, at, host, missing[≤100 k], missing_total, problems,
+the verdict to **`fsck.pb`** (`FsckReport {seq, at, host, missing[≤100 k], missing_total, problems,
 elapsed_secs, repaired_seq}`; overwritten, not WAL). Missing objects are a *finding* (unit ok, plan shows `repair`
 next), corrupt objects a failure. Gauges `walgit_repo_missing_objects{repo}` and `walgit_repo_fsck_problems{repo}` are
 set from the report on every pass. Due when: never audited, older than the interval, or a repair landed since
@@ -81,7 +81,7 @@ If the repository has `upstream.git`, an audit with missing objects from before 
 
 **Check of the packs: the `verify-packs` unit.** `connectivity=1` does not read the content of the files, so this unit
 reads each live pack and its index one time from the bucket and compares them with their checksums. A pack is due when
-it is in the manifest and has no record in **`repos/<o>/<r>/pack-checks.pb`** (`PackChecks`, CAS). So the entry that
+it is in the manifest and has no record in **`pack-checks.pb`** (`PackChecks`, CAS). So the entry that
 adds a pack starts the check, not a timer. The unit needs no local copy and also runs for a linked or remote base. A
 finding ends when the pack leaves the manifest or when `verify-packs` reads the same pack again and it is clean. No
 audit ends it. A full audit with a problem makes each clean pack due again, which shows if the bucket or only the disk

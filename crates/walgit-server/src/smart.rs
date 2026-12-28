@@ -1240,7 +1240,7 @@ async fn receive_pack_process(
 
     let unpack_result: Result<(), String> = Ok(());
 
-    let policy = crate::policy::load(&st.store, &route_id)
+    let policy = crate::policy::load(handle.store())
         .await
         .map_err(|e| ApiError::Internal(format!("load policy: {e}")))?;
     let baseline = st.policy_baseline.as_ref();
@@ -1738,10 +1738,12 @@ fn git_err(e: walgit_git::GitError) -> ApiError {
 pub(crate) fn wal_err(e: walgit_wal::WalError) -> ApiError {
     match &e {
         walgit_wal::WalError::NotFound => ApiError::NotFound(e.to_string()),
-        // `Retry`: other writers won each attempt, and nothing landed.
-        walgit_wal::WalError::TooLarge { .. } | walgit_wal::WalError::Retry { .. } => {
-            ApiError::ServiceUnavailable(e.to_string())
-        }
+        walgit_wal::WalError::StorageMismatch => ApiError::PreconditionFailed(e.to_string()),
+        // `Retry`: other writers won each attempt, and nothing landed. `Replaced`: the next
+        // request opens the new repository.
+        walgit_wal::WalError::TooLarge { .. }
+        | walgit_wal::WalError::Retry { .. }
+        | walgit_wal::WalError::Replaced => ApiError::ServiceUnavailable(e.to_string()),
         // A store call that timed out / was throttled: fail fast, let the
         // client retry (never hang the request on the bucket).
         walgit_wal::WalError::Store(se) if se.is_retryable() || se.is_conflict() => {

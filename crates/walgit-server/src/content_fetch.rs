@@ -1047,7 +1047,7 @@ impl Fetch<'_> {
 impl Fetch<'_> {
     /// A protected ref stops only an update that moves it.
     async fn check_policy(&self, txn: &RefTransaction, moves: &[Move]) -> Result<(), Stop> {
-        let policy = crate::policy::load(&self.st.store, self.handle.id()).await;
+        let policy = crate::policy::load(self.handle.store()).await;
         let policy = policy.map_err(|e| FetchFailure::internal(&e))?;
         let rewritten = self.req.refs.iter().zip(moves);
         let rewritten = rewritten.filter(|(_, kind)| **kind == Move::Rewrite);

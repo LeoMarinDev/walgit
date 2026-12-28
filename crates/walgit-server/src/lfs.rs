@@ -104,6 +104,8 @@ pub async fn batch(
 
     not_served_here(st, &route.id)?;
     let handle = open_repo(st, &route.id, false).await?;
+    // An open handle can belong to a deleted repository.
+    drop(handle.sync_refs().await.map_err(crate::smart::wal_err)?);
     let store = handle.store().clone();
     let base = base_url(st, route, headers);
     let cfg = handle.effective_config();
@@ -246,6 +248,8 @@ pub async fn get_object(
     let oid = route_sub_last(&route.subpath)?;
     require_lfs_oid(oid)?;
     let handle = open_repo(st, &route.id, false).await?;
+    // An open handle can belong to a deleted repository.
+    drop(handle.sync_refs().await.map_err(crate::smart::wal_err)?);
     let store = handle.store().clone();
     let key = keys::lfs_key(oid);
     let cfg = handle.effective_config();
@@ -418,6 +422,8 @@ pub async fn put_object(
     let oid = route_sub_last(&route.subpath)?;
     require_lfs_oid(oid)?;
     let handle = open_repo(st, &route.id, false).await?;
+    // An open handle can belong to a deleted repository.
+    drop(handle.sync_refs().await.map_err(crate::smart::wal_err)?);
     let store = handle.store().clone();
     let key = keys::lfs_key(oid);
     let max = st.cfg.lfs.max_object_bytes.as_u64();
@@ -481,6 +487,8 @@ pub async fn verify(
     require_lfs_oid(&body.oid)?;
     let _ = st.auth.require_write(headers).await.map_err(auth_err)?;
     let handle = open_repo(st, &route.id, false).await?;
+    // An open handle can belong to a deleted repository.
+    drop(handle.sync_refs().await.map_err(crate::smart::wal_err)?);
     let store = handle.store().clone();
     let key = keys::lfs_key(&body.oid);
     let meta = store.head(&key).await.map_err(store_err)?;

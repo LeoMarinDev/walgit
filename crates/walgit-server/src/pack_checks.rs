@@ -486,6 +486,8 @@ async fn check_read(state: &AppState, failed_read: &FailedRead) -> Result<(), St
         offset,
     } = failed_read;
     let handle = state.registry.open(repo).await.map_err(|e| e.to_string())?;
+    // Without this, a finding could go into the folder of a deleted repository.
+    drop(handle.sync_refs().await.map_err(|e| e.to_string())?);
     if !handle.manifest().packs.iter().any(|p| p.checksum == *pack) {
         return Ok(());
     }

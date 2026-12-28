@@ -85,7 +85,7 @@ writers (any host, broker, CLI, import) ── manifest.pb CAS ──► bucket 
                                                                                → webhook → CAS cursor → log line
 ```
 
-`catch_up(repo)` = read `repos/<o>/<r>/events/cursor.json` → fresh manifest → log entries `(cursor, head_seq]` →
+`catch_up(repo)` = read `events/cursor.json` of the repository → fresh manifest → log entries `(cursor, head_seq]` →
 `ref` events → webhook → CAS the cursor to `head_seq`. A webhook error leaves the cursor; the next wake-up replays
 the same range. A cold cursor starts at the oldest readable seq (`min_seq − 1`: everything still in the manifest's
 log window is published once; pre-seed the cursor to skip history). Every published event is also one structured

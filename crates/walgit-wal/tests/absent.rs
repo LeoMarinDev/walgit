@@ -16,7 +16,7 @@ use prost::Message;
 use walgit_git::{AbsentSet, IngestOptions, IngestedPack, ObjectFormat, RepoId};
 use walgit_proto::keys;
 use walgit_proto::v1::{ContentRange, Manifest, RefTransaction, RefUpdate};
-use walgit_store::fault::{FaultPlan, FaultStore};
+use walgit_store::fault::{FaultPlan, FaultStore, snapshot_keys};
 use walgit_store::memory::MemoryStore;
 use walgit_store::{DynStore, ObjectStore, ObjectStoreExt, PutMode};
 use walgit_wal::{AbsentRecord, AbsentUpdate, PublishResult, Registry, RepoHandle, WalError};
@@ -222,7 +222,7 @@ async fn first_record_lands_with_pack_and_refs() {
     assert_eq!((manifest.head_seq, log.len()), (1, 1));
     assert!(log[0].pack.is_some() && log[0].txn.is_some());
     assert_eq!(local_ref(&one.handle, MAIN), Some(c1));
-    assert_eq!(manifest.format_version, 1001);
+    assert_eq!(manifest.format_version, 1002);
     let named = manifest.absent_blobs.clone().unwrap();
     assert_eq!((named.seq, named.count), (1, 1));
     let object = one.handle.store().get_bytes(&named.key).await.unwrap();
@@ -231,9 +231,21 @@ async fn first_record_lands_with_pack_and_refs() {
     assert_eq!(named.size, bytes.len() as u64);
     assert_eq!(stored_blobs(store.clone()).await, [Z]);
 
+    // The versions 1 and 1001 have their objects directly below the name.
+    let objects: walgit_store::DynStore = store.clone();
+    let folder = one.handle.store().prefix();
+    let name = one.handle.id().store_prefix();
+    for key in snapshot_keys(&objects, folder).await.unwrap().keys() {
+        let (_, bytes) = store.get_bytes(key).await.unwrap().unwrap();
+        let key = key.replacen(folder, &name, 1);
+        let put = store.put_bytes(&key, bytes, PutMode::Create);
+        put.await.unwrap();
+    }
     for (format_version, absent_blobs, opens) in [
         (1, None, true),
         (1001, Some(named.clone()), true),
+        (1002, Some(named.clone()), true),
+        (1002, None, true),
         (1, Some(named), false),
         (1001, None, false),
         (2, None, false),
@@ -242,6 +254,11 @@ async fn first_record_lands_with_pack_and_refs() {
         let changed = Manifest {
             format_version,
             absent_blobs,
+            storage_id: if format_version == 1002 {
+                manifest.storage_id.clone()
+            } else {
+                String::new()
+            },
             ..manifest.clone()
         };
         let bytes = changed.encode_to_vec();
@@ -469,7 +486,7 @@ async fn added_pack_leaves_the_record() {
     let manifest = handle.manifest();
     let named = manifest.absent_blobs.clone().unwrap();
     assert_eq!((named.seq, named.count, manifest.head_seq), (seq, 1, seq));
-    assert_eq!(manifest.format_version, 1001);
+    assert_eq!(manifest.format_version, 1002);
     assert_eq!(stored_blobs(store.clone()).await, [Z]);
     let known = handle.load_absent(&manifest).await.unwrap().unwrap();
     assert_eq!(known.blobs.len(), 1);
@@ -498,7 +515,7 @@ async fn wrong_record_does_not_fail_its_batch() {
     assert!(matches!(refused, Err(WalError::Invalid(_))));
     assert_eq!(landed.unwrap().seq, 1);
     assert!(one.handle.manifest().absent_blobs.is_none());
-    assert_eq!(one.handle.manifest().format_version, 1);
+    assert_eq!(one.handle.manifest().format_version, 1002);
 }
 
 #[tokio::test]

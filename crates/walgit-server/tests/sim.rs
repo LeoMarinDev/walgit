@@ -272,11 +272,13 @@ impl Cluster {
     fn observer(&self) -> Instance {
         Instance::new(&self.truth, "observer", 0, &|_| {})
     }
-    fn repo_prefix(&self) -> String {
-        format!("repos/{}/{}/", self.id.owner(), self.id.name())
+    /// The place of the objects. Only `manifest.pb` is directly below the name.
+    async fn object_prefix(&self) -> Result<String> {
+        let storage_id = self.truth_manifest().await?.storage_id;
+        Ok(format!("{}storage/{storage_id}/", self.id.store_prefix()))
     }
     async fn truth_manifest(&self) -> Result<Manifest> {
-        let key = format!("{}manifest.pb", self.repo_prefix());
+        let key = format!("{}manifest.pb", self.id.store_prefix());
         let (_, b) = self
             .truth
             .get_bytes(&key)
@@ -485,7 +487,7 @@ async fn check_truth(c: &Cluster, pushers: &[Pusher]) -> Result<()> {
     let handle = obs.open(&c.id).await?;
     // The checkpoint (if any) folds the log prefix: refs from its RefSnapshot,
     // entries after it from the tail. Both must exist in the bucket.
-    let prefix = c.repo_prefix();
+    let prefix = c.object_prefix().await?;
     let cp_seq = manifest.checkpoint.as_ref().map_or(0, |cp| cp.seq);
     let mut folded: HashMap<String, String> = HashMap::new();
     if let Some(cp) = &manifest.checkpoint {
@@ -1291,7 +1293,7 @@ async fn liveness_orphaned_log_segment_does_not_block_writers() -> Result<()> {
     let head = c.truth_manifest().await?.head_seq;
     let orphan = format!(
         "{}{}",
-        c.repo_prefix(),
+        c.object_prefix().await?,
         walgit_proto::keys::log_segment_key(head + 1)
     );
     ensure!(
@@ -1601,8 +1603,24 @@ async fn seed_blobby_repo(
     Ok(id)
 }
 
+/// The directory of the repository on the disk of `inst`, also without an open handle.
+fn local_dir_of(inst: &Instance, id: &RepoId) -> PathBuf {
+    let plain = id.local_dir(&inst.cfg.cache.dir);
+    let start = format!("{}@", id.name());
+    let entries = std::fs::read_dir(plain.parent().unwrap());
+    let mut found = entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&start))
+        .map(|e| e.path());
+    let dir = found.next().unwrap_or(plain);
+    assert!(found.next().is_none(), "two directories of {id}");
+    dir
+}
+
 fn pack_dir_of(inst: &Instance, id: &RepoId) -> PathBuf {
-    id.local_dir(&inst.cfg.cache.dir).join("objects/pack")
+    local_dir_of(inst, id).join("objects/pack")
 }
 
 fn has_pack(inst: &Instance, id: &RepoId) -> bool {
@@ -1631,7 +1649,7 @@ async fn eviction_takes_the_oldest_idle_packs_and_stops_at_the_limit() -> Result
     }
     let total: u64 = ids
         .iter()
-        .map(|id| dir_size_of(&id.local_dir(&probe.cfg.cache.dir)))
+        .map(|id| dir_size_of(&local_dir_of(&probe, id)))
         .sum();
     let pack_set = dir_size_of(&pack_dir_of(&probe, &ids[0]));
 
@@ -1655,9 +1673,7 @@ async fn eviction_takes_the_oldest_idle_packs_and_stops_at_the_limit() -> Result
     ensure!(!has_pack(&front, &ids[0]), "the oldest one kept its packs");
     ensure!(has_pack(&front, &ids[1]), "the pass went below the limit");
     ensure!(has_pack(&front, &ids[2]), "the one in use lost its packs");
-    let sizes = ids
-        .iter()
-        .map(|id| dir_size_of(&id.local_dir(&front.cfg.cache.dir)));
+    let sizes = ids.iter().map(|id| dir_size_of(&local_dir_of(&front, id)));
     let measured: u64 = sizes.sum();
     ensure!(
         report.remaining_bytes == measured,
@@ -1710,7 +1726,7 @@ async fn a_restart_gives_each_repository_one_idle_period() -> Result<()> {
     drop(c.instances[i].open(&id).await?.sync_full().await?);
     c.restart_keep_disk(i, &tweak);
     let front = &c.instances[i];
-    let dir = id.local_dir(&front.cfg.cache.dir);
+    let dir = local_dir_of(front, &id);
     let old = std::time::SystemTime::now() - Duration::from_hours(1);
     for p in [dir.join("walgit-state.json"), dir.join("objects/pack"), dir] {
         std::fs::File::open(&p)?.set_modified(old)?;
@@ -1733,7 +1749,7 @@ async fn a_restart_gives_each_repository_one_idle_period() -> Result<()> {
         "still kept after one period: {report:?}"
     );
     ensure!(
-        !id.local_dir(&front.cfg.cache.dir).exists(),
+        !local_dir_of(front, &id).exists(),
         "the directory is still there"
     );
     Ok(())
@@ -1764,7 +1780,7 @@ async fn seed_pushes(writer: &Instance, name: &str, pushes: usize) -> Result<(Re
 }
 
 fn state_file(inst: &Instance, id: &RepoId) -> PathBuf {
-    id.local_dir(&inst.cfg.cache.dir).join("walgit-state.json")
+    local_dir_of(inst, id).join("walgit-state.json")
 }
 
 fn state_json(inst: &Instance, id: &RepoId) -> Result<serde_json::Value> {
@@ -1776,7 +1792,7 @@ fn state_json(inst: &Instance, id: &RepoId) -> Result<serde_json::Value> {
 /// Clone the local copy, and let Git examine each object of the clone.
 fn check_clone(inst: &Instance, id: &RepoId, tip: &str) -> Result<()> {
     let target = tempfile::tempdir()?;
-    let source = id.local_dir(&inst.cfg.cache.dir);
+    let source = local_dir_of(inst, id);
     let source = source.to_str().context("the path is not UTF-8")?;
     let args = ["clone", "-q", "--mirror", "--no-local", source, "copy.git"];
     git_line(target.path(), &args);
@@ -1937,7 +1953,7 @@ async fn a_pass_clears_old_downloads_and_a_second_pass_changes_nothing() -> Resu
     let (id, _) = seed_pushes(&writer, "twice", 1).await?;
     let front = Instance::new(&truth, "front", 2, &evict_all);
     drop(front.open(&id).await?.sync_full().await?);
-    let scratch = id.local_dir(&front.cfg.cache.dir).join(".walgit-tmp");
+    let scratch = local_dir_of(&front, &id).join(".walgit-tmp");
     std::fs::create_dir_all(&scratch)?;
     let old = scratch.join("old-download");
     std::fs::write(&old, "partial")?;
@@ -2107,7 +2123,7 @@ async fn a_pass_clears_old_downloads_of_a_repository_without_packs() -> Result<(
     let front = Instance::new(&truth, "front", 1, &evict_all);
     let id = RepoId::new("sim", "only-downloads")?;
     front.registry.create(&id, ObjectFormat::Sha1).await?;
-    let scratch = id.local_dir(&front.cfg.cache.dir).join(".walgit-tmp");
+    let scratch = local_dir_of(&front, &id).join(".walgit-tmp");
     std::fs::create_dir_all(&scratch)?;
     let old = scratch.join("old-download");
     std::fs::write(&old, "partial")?;
@@ -2292,7 +2308,7 @@ async fn a_create_waits_until_the_delete_of_the_same_name_ends() -> Result<()> {
     let front = Instance::new(&truth, "front", 1, &|_| {});
     let (id, _) = seed_pushes(&front, "again", 1).await?;
     let pack = front.open(&id).await?.manifest().packs[0].checksum.clone();
-    // The manifest is gone at this point, so only the gate stops a `create`.
+    // The name has a deleted entry at this point, so only the lock of the removal stops a `create`.
     let gate = front
         .link
         .gate_next("delete", &walgit_proto::keys::pack_key(&pack));
@@ -2301,6 +2317,12 @@ async fn a_create_waits_until_the_delete_of_the_same_name_ends() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(20), gate.entered())
         .await
         .context("the delete does not start")?;
+    let open = tokio::time::timeout(Duration::from_secs(5), front.registry.open(&id)).await;
+    let open = open.context("an open waits for the removal")?;
+    ensure!(
+        matches!(open, Err(WalError::NotFound)),
+        "a deleted repository opens"
+    );
     let (registry, name) = (front.registry.clone(), id.clone());
     let create =
         tokio::spawn(async move { registry.create(&name, ObjectFormat::Sha1).await.map(drop) });
@@ -2495,8 +2517,7 @@ fn midx_file(inst: &Instance, id: &RepoId) -> PathBuf {
 }
 
 fn graph_dir(inst: &Instance, id: &RepoId) -> PathBuf {
-    id.local_dir(&inst.cfg.cache.dir)
-        .join("objects/info/commit-graphs")
+    local_dir_of(inst, id).join("objects/info/commit-graphs")
 }
 
 /// The chain is not empty, and each layer that it names has its file.
@@ -2859,7 +2880,7 @@ async fn run_checkpoint_crash(seed: u64, crash_at: &str) -> Result<()> {
     for key in [cp.key.clone(), cp.refs_key.clone()] {
         ensure!(
             c.truth
-                .head(&format!("{}{}", c.repo_prefix(), key))
+                .head(&format!("{}{}", c.object_prefix().await?, key))
                 .await?
                 .is_some(),
             "{key} missing after commit"
@@ -3823,7 +3844,7 @@ fn history_pack(manifest: &Manifest) -> &walgit_proto::v1::PackRef {
 }
 
 async fn in_store(c: &Cluster, key: String) -> Result<bool> {
-    let key = format!("{}{key}", c.repo_prefix());
+    let key = format!("{}{key}", c.object_prefix().await?);
     Ok(c.truth.head(&key).await?.is_some())
 }
 
@@ -4214,7 +4235,7 @@ async fn a_base_rebuild_works_beside_a_unit_that_lost_its_lease() -> Result<()> 
     at_family.await?;
     let lease = format!(
         "{}{}",
-        c.repo_prefix(),
+        c.object_prefix().await?,
         walgit_proto::keys::lease_key("compact")
     );
     c.truth.delete(&lease, None).await?;
@@ -4682,7 +4703,7 @@ async fn run_cache_pressure(seed: u64) -> Result<()> {
         let on_disk: u64 = ids
             .iter()
             .chain(std::iter::once(&big))
-            .map(|i| i.local_dir(&front.cfg.cache.dir))
+            .map(|i| local_dir_of(&front, i))
             .filter(|p| p.exists())
             .map(|p| dir_size_of(&p))
             .sum();
@@ -4781,5 +4802,137 @@ async fn checkpoint_retry_never_regresses_a_newer_checkpoint() -> Result<()> {
     );
     ensure!(c.truth_manifest().await?.checkpoint == Some(checkpoint));
     check_truth(&c, std::slice::from_ref(&p)).await?;
+    Ok(())
+}
+
+/// The pack in the answer of a fetch: band 1 of the packets.
+fn pack_of(answer: &[u8]) -> Result<Vec<u8>> {
+    let (mut pack, mut rest) = (Vec::new(), answer);
+    while let Some((length, after)) = rest.split_first_chunk::<4>() {
+        let length = usize::from_str_radix(std::str::from_utf8(length)?, 16)?;
+        // The lengths below 4 are separators.
+        let size = length.saturating_sub(4);
+        ensure!(after.len() >= size, "the answer ends inside a packet");
+        let (packet, next) = after.split_at(size);
+        match packet.split_first() {
+            Some((1, data)) => pack.extend_from_slice(data),
+            Some((3, text)) => bail!("{}", String::from_utf8_lossy(text)),
+            _ => {}
+        }
+        rest = next;
+    }
+    Ok(pack)
+}
+
+/// A clone holds its read guard until its stream ends, as `git-upload-pack` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clone_in_progress_ends_with_the_content_of_the_deleted_repository() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let truth: DynStore = MemoryStore::shared();
+    let front = Instance::new(&truth, "front", 1, &|_| {});
+    let id = seed_blobby_repo(&front, "streamed", 1024, &mut Lcg(7)).await?;
+    let old = front.open(&id).await?;
+    let guard = in_time("the sync", old.sync_full()).await?;
+    let old_dir = old.local().path().to_path_buf();
+    let tip = git_line(&old_dir, &["rev-parse", "refs/heads/main"]);
+    let request = walgit_git::build_v2_fetch_request(&walgit_git::UploadPackRequest {
+        wants: vec![gix_hash::ObjectId::from_hex(tip.as_bytes())?],
+        done: true,
+        no_progress: true,
+        ..Default::default()
+    });
+    // The pipe is much smaller than the pack, so the stream waits for its reader.
+    let (sink, mut answer) = tokio::io::duplex(1024);
+    let local = old.local().clone();
+    let stream = tokio::spawn(async move {
+        let protocol = walgit_git::pkt::Protocol::V2;
+        local.upload_pack_raw(protocol, &request[..], sink).await
+    });
+    let mut bytes = vec![0; 1];
+    let limit = Duration::from_secs(20);
+    tokio::time::timeout(limit, answer.read_exact(&mut bytes)).await??;
+
+    in_time("the delete", front.registry.delete(&id)).await?;
+    let new = in_time("the create", front.registry.create(&id, ObjectFormat::Sha1)).await?;
+    // Time for a wrong removal of the directory.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ensure!(!stream.is_finished(), "the stream did not wait");
+    ensure!(old_dir.join("objects").is_dir(), "the clone lost its files");
+    ensure!(new.local().path() != old_dir, "one directory for both");
+
+    tokio::time::timeout(limit, answer.read_to_end(&mut bytes)).await??;
+    stream.await??;
+    let target = tempfile::tempdir()?;
+    git_line(target.path(), &["init", "-q", "--bare"]);
+    let pack = target.path().join("objects/pack/pack-clone.pack");
+    std::fs::write(&pack, pack_of(&bytes)?)?;
+    git_line(target.path(), &["index-pack", pack.to_str().unwrap()]);
+    git_line(target.path(), &["update-ref", "refs/heads/main", &tip]);
+    git_line(target.path(), &["fsck", "--full", "--strict"]);
+
+    drop(guard);
+    let gone = async {
+        while old_dir.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let gone = tokio::time::timeout(limit, gone).await;
+    gone.context("the directory stays after the last reader")?;
+    ensure!(local_dir_of(&front, &id) == new.local().path());
+    Ok(())
+}
+
+/// `auto_create_on_push` uses `open_or_create`. The slower server finds the repository of
+/// the faster one, and its push must land there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_first_pushes_to_a_deleted_name_both_land() -> Result<()> {
+    let truth: DynStore = MemoryStore::shared();
+    let stopped = Instance::new(&truth, "stopped", 1, &|_| {});
+    let (id, _) = seed_pushes(&stopped, "raced", 1).await?;
+    let old = stopped.open(&id).await?;
+    let old_folder = old.store().prefix().to_string();
+    // This server stops at its first DELETE of an object, so the entry keeps its list.
+    let gate = stopped.link.gate_next("delete", &old_folder);
+    let (registry, name) = (stopped.registry.clone(), id.clone());
+    let delete = tokio::spawn(async move { registry.delete(&name).await });
+    let limit = Duration::from_secs(20);
+    let entered = tokio::time::timeout(limit, gate.entered()).await;
+    entered.context("the delete does not start")?;
+
+    let fast = Instance::new(&truth, "fast", 2, &|_| {});
+    let slow = Instance::new(&truth, "slow", 3, &|_| {});
+    let create = slow.link.gate_next("put", "manifest.pb");
+    let (registry, name) = (slow.registry.clone(), id.clone());
+    let opened =
+        tokio::spawn(async move { registry.open_or_create(&name, ObjectFormat::Sha1).await });
+    let entered = tokio::time::timeout(limit, create.entered()).await;
+    entered.context("the slow create does not start")?;
+    let first = fast.registry.open_or_create(&id, ObjectFormat::Sha1);
+    let first = in_time("the fast create", first).await?;
+    let (mut one, mut two) = (Pusher::new(0), Pusher::new(1));
+    push_file(&mut one, &fast, &id, false).await?;
+    create.release();
+    let second = tokio::time::timeout(limit, opened).await???;
+    ensure!(first.storage_id() == second.storage_id());
+    let (a, b) = tokio::join!(
+        push_file(&mut one, &fast, &id, false),
+        push_file(&mut two, &slow, &id, false)
+    );
+    a?;
+    b?;
+
+    let observer = Instance::new(&truth, "observer", 4, &|_| {});
+    let seen = observer.open(&id).await?;
+    drop(in_time("the sync", seen.sync_full()).await?);
+    for p in [&one, &two] {
+        let tip = git_line(seen.local().path(), &["rev-parse", &p.refname]);
+        ensure!(tip == p.tip, "{} is lost", p.refname);
+    }
+    let manifest = format!("{}manifest.pb", id.store_prefix());
+    let keys = walgit_store::fault::snapshot_keys(&truth, &id.store_prefix()).await?;
+    let new_folder = seen.store().prefix();
+    let mut others = keys.keys().filter(|k| !k.starts_with(new_folder));
+    ensure!(others.next() == Some(&manifest) && others.next().is_none());
+    delete.abort();
     Ok(())
 }

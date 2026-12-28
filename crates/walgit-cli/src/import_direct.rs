@@ -24,10 +24,12 @@ use walgit_config::Config;
 use walgit_git::git_command_in;
 use walgit_proto::keys;
 use walgit_proto::v1::{Checkpoint, CheckpointRef, Manifest, PackRef, Ref, RefSnapshot};
-use walgit_proto::{WAL_FORMAT_VERSION, time};
+use walgit_proto::{WAL_FORMAT_VERSION_STORAGE, time};
 use walgit_store::{
-    ObjectStore, ObjectStoreExt, Prefixed, PutBody, PutMode, PutOptions, StoreError, open_store,
+    ObjectStore, ObjectStoreExt, Prefixed, PutBody, PutMode, PutOptions, StoreError, Version,
+    open_store,
 };
+use walgit_wal::WalError;
 
 use crate::cli::parse_repo_id;
 
@@ -129,8 +131,17 @@ pub struct ImportMarker {
     pub repo: String,
     /// SHA-1 over the sorted `oid name` lines of the ref snapshot being published.
     pub tips_hash: String,
-    /// Target manifest version when the import started (`None` = the repository did not exist).
+    /// Target manifest version when the import started (`None` = no live repository).
     pub base_manifest_version: Option<String>,
+    /// The `deleted` UUID of the target when the import started, or empty.
+    #[serde(default)]
+    pub base_deleted: String,
+    /// The storage ID that the uploads belong to. Empty for a repository without one.
+    #[serde(default)]
+    pub storage_id: String,
+    /// Storage IDs of discarded imports. No manifest names their uploads yet.
+    #[serde(default)]
+    pub discarded: Vec<String>,
     pub base_head_seq: u64,
     /// The seq this import publishes at.
     pub seq: u64,
@@ -218,11 +229,22 @@ pub enum ResumeDecision {
     },
 }
 
+/// What the name points to when an import starts.
+#[derive(Debug, Clone, Copy)]
+pub enum Target<'a> {
+    Live {
+        version: &'a str,
+        storage_id: &'a str,
+    },
+    /// No live repository. `deleted` is the UUID of the deleted entry, or empty.
+    Free { deleted: &'a str },
+}
+
 pub fn decide_resume(
     marker: Option<&ImportMarker>,
     repo: &str,
     tips: &str,
-    current_version: Option<&str>,
+    target: Target<'_>,
     force: bool,
 ) -> ResumeDecision {
     let Some(m) = marker else {
@@ -231,17 +253,39 @@ pub fn decide_resume(
     if m.repo != repo || m.tips_hash != tips {
         return ResumeDecision::Fresh;
     }
-    if m.base_manifest_version.as_deref() != current_version {
+    let (version, storage_id) = match target {
+        Target::Live {
+            version,
+            storage_id,
+        } => (version, storage_id),
+        // Another UUID: this import can have landed, and a delete can have removed its
+        // uploads. The same is possible for an import that started on a live repository.
+        Target::Free { deleted } => {
+            let same = m.base_manifest_version.is_none()
+                && m.base_deleted == deleted
+                && walgit_wal::is_storage_id(&m.storage_id);
+            return if same {
+                ResumeDecision::Resume
+            } else {
+                ResumeDecision::Fresh
+            };
+        }
+    };
+    if m.base_manifest_version.as_deref() != Some(version) {
         return if force {
             ResumeDecision::Fresh
         } else {
             ResumeDecision::Refuse {
                 started_at: m.base_manifest_version.clone(),
-                now: current_version.map(str::to_owned),
+                now: Some(version.to_owned()),
             }
         };
     }
-    ResumeDecision::Resume
+    if m.storage_id == storage_id {
+        ResumeDecision::Resume
+    } else {
+        ResumeDecision::Fresh
+    }
 }
 
 pub async fn run(opts: DirectOptions, cfg: &Arc<Config>, force: bool) -> Result<()> {
@@ -334,12 +378,14 @@ pub async fn run_with_store(
         .collect();
 
     // ---- store: is this import already there? resume or fresh? ----------------------
-    let repo_store = Prefixed::new(store, id.store_prefix());
-    let existing = repo_store.get_bytes(keys::MANIFEST).await?;
-    let (base_manifest, base_version) = match existing {
-        Some((meta, bytes)) => {
-            let m = Manifest::decode(bytes.as_ref()).context("decoding existing manifest")?;
-            walgit_wal::validate_manifest(&m).context("validating existing manifest")?;
+    let name_store = Prefixed::new(store, id.store_prefix());
+    let mut base_deleted = String::new();
+    let (base_manifest, base_version) = match read_target(&name_store).await? {
+        Some((_, m)) if !m.deleted.is_empty() => {
+            base_deleted = m.deleted;
+            (None, None)
+        }
+        Some((version, m)) => {
             anyhow::ensure!(
                 m.repo == id.to_string(),
                 "manifest repository identity disagrees with target"
@@ -351,7 +397,7 @@ pub async fn run_with_store(
                     format.as_str()
                 );
             }
-            (Some(m), Some(meta.version))
+            (Some(m), Some(version))
         }
         None => (None, None),
     };
@@ -395,15 +441,20 @@ pub async fn run_with_store(
     }
     let marker_path = opts.marker_path(&pack_dir, &id);
     let current_version = base_version.as_ref().map(|v| v.as_str().to_string());
-    let mut marker = match decide_resume(
-        read_import_marker(&marker_path).as_ref(),
-        &repo_key,
-        &tips,
-        current_version.as_deref(),
-        force,
-    ) {
+    let live_id = base_manifest.as_ref().map(|m| m.storage_id.as_str());
+    let target = match (&current_version, live_id) {
+        (Some(version), Some(storage_id)) => Target::Live {
+            version,
+            storage_id,
+        },
+        _ => Target::Free {
+            deleted: &base_deleted,
+        },
+    };
+    let found = read_import_marker(&marker_path);
+    let mut marker = match decide_resume(found.as_ref(), &repo_key, &tips, target, force) {
         ResumeDecision::Resume => {
-            let m = read_import_marker(&marker_path).unwrap();
+            let m = found.expect("a resume has a marker");
             println!(
                 "resuming import started at manifest {:?} (phase {:?} done, {} object(s) uploaded)",
                 m.base_manifest_version,
@@ -424,10 +475,17 @@ pub async fn run_with_store(
                     marker_path.display()
                 );
             }
+            // Each attempt without a live repository has a new ID: a delete can have listed
+            // the old one, and a listed ID must never become live.
+            let storage_id =
+                live_id.map_or_else(|| format!("{:032x}", rand::random::<u128>()), str::to_owned);
             let m = ImportMarker {
                 repo: repo_key.clone(),
                 tips_hash: tips.clone(),
                 base_manifest_version: current_version.clone(),
+                base_deleted: base_deleted.clone(),
+                discarded: discarded_ids(found.filter(|m| m.repo == repo_key), &storage_id),
+                storage_id,
                 base_head_seq: base_manifest.as_ref().map_or(0, |m| m.head_seq),
                 seq: base_manifest.as_ref().map_or(0, |m| m.head_seq) + 1,
                 phase: ImportPhase::Started,
@@ -440,6 +498,7 @@ pub async fn run_with_store(
     };
     let seq = marker.seq;
     report.seq = seq;
+    let repo_store = name_store.with_storage(&marker.storage_id);
 
     // ---- the invariant: every published tip's closure is in the pack set -----------
     if marker.phase < ImportPhase::Verified {
@@ -762,11 +821,24 @@ pub async fn run_with_store(
     // Replace repository content on the captured CAS basis, preserving unrelated durable state.
     // A conflict refuses the import; --force starts a new attempt against the changed manifest.
     let mut manifest = base_manifest.clone().unwrap_or_else(|| Manifest {
-        format_version: WAL_FORMAT_VERSION,
+        format_version: WAL_FORMAT_VERSION_STORAGE,
         repo: id.to_string(),
         object_format: format.as_str().to_string(),
+        storage_id: marker.storage_id.clone(),
         ..Default::default()
     });
+    if manifest.storage_id.is_empty() {
+        // Such a manifest has no list, so a delete of the repository keeps these folders.
+        for storage_id in &marker.discarded {
+            println!("the uploads of a discarded import stay in storage/{storage_id}/");
+        }
+    } else {
+        for storage_id in &marker.discarded {
+            if !manifest.removed_storage.contains(storage_id) {
+                manifest.removed_storage.push(storage_id.clone());
+            }
+        }
+    }
     let removed: Vec<_> = manifest
         .packs
         .iter()
@@ -795,32 +867,17 @@ pub async fn run_with_store(
     manifest.writer = writer;
     manifest.revision += 1;
     walgit_wal::validate_manifest(&manifest).context("validating import manifest")?;
-    let mode = match base_version {
-        Some(v) => PutMode::Update(v),
-        None => PutMode::Create,
+    let published = match base_version {
+        Some(version) => put_manifest(&name_store, &manifest, PutMode::Update(version)).await?,
+        None => publish_new(&name_store, &mut manifest, &base_deleted).await?,
     };
-    match repo_store
-        .put(
-            keys::MANIFEST,
-            PutBody::Bytes(manifest.encode_to_vec().into()),
-            mode.into(),
+    let Some(version) = published else {
+        bail!(
+            "manifest changed underneath the import (concurrent writer); re-run (the marker keeps the uploads; --force to accept the new base)"
         )
-        .await
-    {
-        Ok(meta) => {
-            report.cas = 1;
-            println!(
-                "published {} at seq {} (manifest {})",
-                id, seq, meta.version
-            );
-        }
-        Err(StoreError::PreconditionFailed { .. }) => {
-            bail!(
-                "manifest changed underneath the import (concurrent writer); re-run (the marker keeps the uploads; --force to accept the new base)"
-            )
-        }
-        Err(e) => return Err(e.into()),
-    }
+    };
+    report.cas = 1;
+    println!("published {id} at seq {seq} (manifest {version})");
 
     // Done: the marker goes (a re-run is answered by the manifest itself).
     let _ = std::fs::remove_file(&marker_path);
@@ -829,6 +886,84 @@ pub async fn run_with_store(
 }
 
 // ---- helpers -------------------------------------------------------------------
+
+/// The manifest of the name, live or deleted, after its validation.
+async fn read_target(name_store: &Prefixed) -> Result<Option<(Version, Manifest)>> {
+    let Some((meta, bytes)) = name_store.get_bytes(keys::MANIFEST).await? else {
+        return Ok(None);
+    };
+    let manifest = Manifest::decode(bytes.as_ref()).context("decoding existing manifest")?;
+    match walgit_wal::validate_manifest(&manifest) {
+        Ok(()) => {}
+        Err(WalError::NotFound) if !manifest.deleted.is_empty() => {}
+        Err(e) => return Err(e).context("validating existing manifest"),
+    }
+    Ok(Some((meta.version, manifest)))
+}
+
+/// The storage IDs whose uploads nobody uses after `marker` goes.
+fn discarded_ids(marker: Option<ImportMarker>, current: &str) -> Vec<String> {
+    let Some(marker) = marker else {
+        return Vec::new();
+    };
+    let mut ids = marker.discarded;
+    ids.push(marker.storage_id);
+    ids.retain(|id| !id.is_empty() && id != current);
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// `None`: another writer changed the manifest.
+async fn put_manifest(
+    name_store: &Prefixed,
+    manifest: &Manifest,
+    mode: PutMode,
+) -> Result<Option<Version>> {
+    let body = PutBody::Bytes(manifest.encode_to_vec().into());
+    match name_store.put(keys::MANIFEST, body, mode.into()).await {
+        Ok(meta) => Ok(Some(meta.version)),
+        Err(StoreError::PreconditionFailed { .. }) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+const PUBLISH_ATTEMPTS: u32 = 5;
+
+/// Publish the manifest of a new repository, as `Registry::create` does: the name gets it
+/// only when no object of a deleted repository is left. `None`: the name is not in the state
+/// of the start of the import, so a delete can have removed the uploads.
+async fn publish_new(
+    name_store: &Prefixed,
+    manifest: &mut Manifest,
+    base_deleted: &str,
+) -> Result<Option<Version>> {
+    for _ in 0..PUBLISH_ATTEMPTS {
+        let mut entry = read_target(name_store).await?;
+        if entry
+            .as_ref()
+            .is_some_and(|(_, e)| e.deleted == base_deleted && !e.removed_storage.is_empty())
+        {
+            walgit_wal::remove_deleted_objects(name_store, PUBLISH_ATTEMPTS).await?;
+            entry = read_target(name_store).await?;
+        }
+        let mode = match entry {
+            None if base_deleted.is_empty() => PutMode::Create,
+            Some((version, e)) if !e.deleted.is_empty() && e.deleted == base_deleted => {
+                if !e.removed_storage.is_empty() {
+                    continue;
+                }
+                manifest.revision = e.revision + 1;
+                PutMode::Update(version)
+            }
+            _ => return Ok(None),
+        };
+        if let Some(version) = put_manifest(name_store, manifest, mode).await? {
+            return Ok(Some(version));
+        }
+    }
+    Ok(None)
+}
 
 /// Immutable small candidates are never overwritten. A precondition failure is safe
 /// only when the existing bytes match; all verification reads stay on that failure path.
@@ -1306,32 +1441,39 @@ mod resume_tests {
             repo: "o/r".into(),
             tips_hash: "t1".into(),
             base_manifest_version: Some("v1".into()),
+            base_deleted: String::new(),
+            storage_id: "a".repeat(32),
+            discarded: vec![],
             base_head_seq: 3,
             seq: 4,
             phase: ImportPhase::Uploaded,
             uploaded: vec![],
             history_pack: None,
         };
+        let live = |version| Target::Live {
+            version,
+            storage_id: &m.storage_id,
+        };
         assert_eq!(
-            decide_resume(None, "o/r", "t1", Some("v1"), false),
+            decide_resume(None, "o/r", "t1", live("v1"), false),
             ResumeDecision::Fresh
         );
         assert_eq!(
-            decide_resume(Some(&m), "o/r", "t1", Some("v1"), false),
+            decide_resume(Some(&m), "o/r", "t1", live("v1"), false),
             ResumeDecision::Resume
         );
         assert_eq!(
-            decide_resume(Some(&m), "o/r", "t2", Some("v1"), false),
+            decide_resume(Some(&m), "o/r", "t2", live("v1"), false),
             ResumeDecision::Fresh,
             "other ref set = other import"
         );
         assert_eq!(
-            decide_resume(Some(&m), "o/x", "t1", Some("v1"), false),
+            decide_resume(Some(&m), "o/x", "t1", live("v1"), false),
             ResumeDecision::Fresh,
             "other repo"
         );
         assert_eq!(
-            decide_resume(Some(&m), "o/r", "t1", Some("v2"), false),
+            decide_resume(Some(&m), "o/r", "t1", live("v2"), false),
             ResumeDecision::Refuse {
                 started_at: Some("v1".into()),
                 now: Some("v2".into())
@@ -1339,17 +1481,45 @@ mod resume_tests {
             "the target moved: refuse without --force"
         );
         assert_eq!(
-            decide_resume(Some(&m), "o/r", "t1", Some("v2"), true),
+            decide_resume(Some(&m), "o/r", "t1", live("v2"), true),
             ResumeDecision::Fresh,
             "--force starts over"
         );
         assert_eq!(
-            decide_resume(Some(&m), "o/r", "t1", None, false),
+            decide_resume(Some(&m), "o/r", "t1", Target::Free { deleted: "d1" }, false),
+            ResumeDecision::Fresh,
+            "repo deleted meanwhile: its uploads can be gone"
+        );
+        let other = Target::Live {
+            version: "v1",
+            storage_id: "",
+        };
+        assert_eq!(
+            decide_resume(Some(&m), "o/r", "t1", other, false),
+            ResumeDecision::Fresh,
+            "the uploads belong to another storage ID"
+        );
+        let new = ImportMarker {
+            base_manifest_version: None,
+            base_deleted: "d1".into(),
+            ..m.clone()
+        };
+        for (deleted, expected) in [
+            ("d1", ResumeDecision::Resume),
+            ("d2", ResumeDecision::Fresh),
+            ("", ResumeDecision::Fresh),
+        ] {
+            let target = Target::Free { deleted };
+            let decision = decide_resume(Some(&new), "o/r", "t1", target, false);
+            assert_eq!(decision, expected, "deleted entry {deleted:?}");
+        }
+        assert_eq!(
+            decide_resume(Some(&new), "o/r", "t1", live("v1"), false),
             ResumeDecision::Refuse {
-                started_at: Some("v1".into()),
-                now: None
+                started_at: None,
+                now: Some("v1".into())
             },
-            "repo deleted meanwhile"
+            "somebody created the repository meanwhile"
         );
         assert!(
             ImportPhase::Started < ImportPhase::Verified
@@ -1458,6 +1628,7 @@ mod resume_tests {
         let cas = r.cas;
         assert!(
             repo_store
+                .with_storage(&m.storage_id)
                 .get_bytes(keys::BUNDLE_LIST)
                 .await
                 .unwrap()
@@ -1494,6 +1665,16 @@ mod resume_tests {
         let src = source();
         let store = walgit_store::memory::MemoryStore::shared();
         let repo = "t/moved";
+        let id = walgit_git::RepoId::new("t", "moved").unwrap();
+        let repo_store = Prefixed::new(store.clone(), id.store_prefix());
+        let mut m = Manifest {
+            format_version: walgit_proto::WAL_FORMAT_VERSION,
+            repo: id.to_string(),
+            object_format: "sha1".into(),
+            ..Default::default()
+        };
+        let put = repo_store.put_bytes(keys::MANIFEST, m.encode_to_vec(), PutMode::Create);
+        put.await.unwrap();
         set_abort(repo, Some(ImportPhase::Uploaded));
         assert!(
             run_with_store(opts(src.path(), repo), store.clone(), false)
@@ -1501,23 +1682,10 @@ mod resume_tests {
                 .is_err()
         );
         set_abort(repo, None);
-        // Someone creates the repository (manifest appears) meanwhile.
-        let id = walgit_git::RepoId::new("t", "moved").unwrap();
-        let repo_store = Prefixed::new(store.clone(), id.store_prefix());
-        let m = Manifest {
-            format_version: WAL_FORMAT_VERSION,
-            repo: id.to_string(),
-            object_format: "sha1".into(),
-            ..Default::default()
-        };
-        repo_store
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(m.encode_to_vec().into()),
-                PutOptions::from(PutMode::Create),
-            )
-            .await
-            .unwrap();
+        // Someone changes the repository meanwhile.
+        m.revision += 1;
+        let put = repo_store.put_bytes(keys::MANIFEST, m.encode_to_vec(), PutMode::Overwrite);
+        put.await.unwrap();
         let r = run_with_store(opts(src.path(), repo), store.clone(), false).await;
         let err = r.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(err.contains("--force"), "refused with the fix: {err}");
@@ -1530,6 +1698,191 @@ mod resume_tests {
             "{r:?}"
         );
     }
+
+    async fn all_keys(store: &walgit_store::DynStore) -> Vec<String> {
+        use futures::TryStreamExt;
+        let listed = store.list("", None).map_ok(|meta| meta.key);
+        listed.try_collect().await.unwrap()
+    }
+
+    fn registry(store: &walgit_store::DynStore, cache: &Path) -> Arc<walgit_wal::Registry> {
+        let mut cfg = Config::default();
+        cfg.cache.dir = cache.to_path_buf();
+        walgit_wal::Registry::new(store.clone(), Arc::new(cfg))
+    }
+
+    /// Import until `phase`, and give the marker with its path.
+    async fn stopped_import(
+        src: &Path,
+        store: &walgit_store::DynStore,
+        repo: &str,
+        phase: ImportPhase,
+    ) -> (PathBuf, ImportMarker) {
+        set_abort(repo, Some(phase));
+        let stopped = run_with_store(opts(src, repo), store.clone(), false).await;
+        set_abort(repo, None);
+        assert!(stopped.is_err(), "{stopped:?}");
+        let (owner, name) = repo.split_once('/').unwrap();
+        let id = walgit_git::RepoId::new(owner, name).unwrap();
+        let git_dir = crate::import::resolve_git_dir(src).unwrap();
+        let path = opts(src, repo).marker_path(&git_dir.join("objects/pack"), &id);
+        let marker = read_import_marker(&path).unwrap();
+        (path, marker)
+    }
+
+    /// A deleted entry names old objects while an import uploads. A delete removes only the
+    /// named objects. Without that delete, the import removes them before it publishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_during_an_import_keeps_the_uploads() {
+        let src = source();
+        let old = "b".repeat(32);
+        for (n, listed, with_delete) in [
+            (0, old.as_str(), true),
+            (1, old.as_str(), false),
+            (2, "", true),
+            (3, "", false),
+        ] {
+            let store: walgit_store::DynStore = walgit_store::memory::MemoryStore::shared();
+            let repo = format!("t/during{n}");
+            let id = walgit_git::RepoId::new("t", format!("during{n}")).unwrap();
+            let name = Prefixed::new(store.clone(), id.store_prefix());
+            let entry = Manifest {
+                format_version: WAL_FORMAT_VERSION_STORAGE,
+                repo: repo.clone(),
+                object_format: "sha1".into(),
+                revision: 7,
+                removed_storage: vec![listed.into()],
+                deleted: "6f1c1c1e-3b0a-4f5e-9d57-0d8f3c2b1a00".into(),
+                ..Default::default()
+            };
+            let put = name.put_bytes(keys::MANIFEST, entry.encode_to_vec(), PutMode::Create);
+            put.await.unwrap();
+            let folder = name.with_storage(listed);
+            for key in ["wal/old.pack", "log/1.pb"] {
+                let put = folder.put_bytes(key, b"old".to_vec(), PutMode::Create);
+                put.await.unwrap();
+            }
+            let old_keys = ["wal/old.pack", "log/1.pb"].map(|key| folder.prefix().to_owned() + key);
+
+            let (_, marker) =
+                stopped_import(src.path(), &store, &repo, ImportPhase::CheckpointPrepared).await;
+            let uploads = format!("{}storage/{}/", id.store_prefix(), marker.storage_id);
+            let before = all_keys(&store).await;
+            assert!(
+                old_keys.iter().all(|key| before.contains(key)),
+                "{before:?}"
+            );
+            let uploaded: Vec<_> = before.iter().filter(|k| k.starts_with(&uploads)).collect();
+            assert!(uploaded.len() > 2, "{before:?}");
+            if with_delete {
+                let cache = tempfile::tempdir().unwrap();
+                registry(&store, cache.path()).delete(&id).await.unwrap();
+                let after = all_keys(&store).await;
+                assert!(uploaded.iter().all(|key| after.contains(key)), "{after:?}");
+                assert!(!old_keys.iter().any(|key| after.contains(key)), "{after:?}");
+            }
+            let report = run_with_store(opts(src.path(), &repo), store.clone(), false).await;
+            let report = report.unwrap();
+            assert!(report.resumed, "{report:?}");
+            assert_eq!(report.skipped, marker.uploaded.len(), "{report:?}");
+            let live = manifest(&name).await;
+            assert_eq!(live.storage_id, marker.storage_id);
+            assert!(live.deleted.is_empty() && live.removed_storage.is_empty());
+            assert!(live.revision > 7, "{live:?}");
+            let after = all_keys(&store).await;
+            assert!(!old_keys.iter().any(|key| after.contains(key)), "{after:?}");
+            for pack in &live.packs {
+                let key = format!("{uploads}wal/{}.pack", pack.checksum);
+                assert!(after.contains(&key), "{key} is absent: {after:?}");
+            }
+        }
+    }
+
+    /// The process stops after its CAS and before it removes the marker. Then a delete
+    /// removes the uploads that the marker names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_after_a_delete_uploads_all_packs_again() {
+        let src = source();
+        let store: walgit_store::DynStore = walgit_store::memory::MemoryStore::shared();
+        let repo = "t/landed";
+        let id = walgit_git::RepoId::new("t", "landed").unwrap();
+        let name = Prefixed::new(store.clone(), id.store_prefix());
+        let (path, marker) =
+            stopped_import(src.path(), &store, repo, ImportPhase::CheckpointPrepared).await;
+        let landed = run_with_store(opts(src.path(), repo), store.clone(), false).await;
+        assert_eq!(landed.unwrap().cas, 1);
+        write_import_marker(&path, &marker).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        registry(&store, cache.path()).delete(&id).await.unwrap();
+
+        let report = run_with_store(opts(src.path(), repo), store.clone(), false).await;
+        let report = report.unwrap();
+        assert!(!report.resumed && !report.noop, "{report:?}");
+        assert_eq!(report.skipped, 0, "{report:?}");
+        assert!(report.uploaded >= marker.uploaded.len(), "{report:?}");
+        let live = manifest(&name).await;
+        assert_ne!(live.storage_id, marker.storage_id);
+        let keys = all_keys(&store).await;
+        for pack in &live.packs {
+            let key = format!(
+                "{}storage/{}/wal/{}.pack",
+                id.store_prefix(),
+                live.storage_id,
+                pack.checksum
+            );
+            assert!(keys.contains(&key), "{key} is absent: {keys:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_discarded_import_leaves_its_storage_id_for_the_next_delete() {
+        let src = source();
+        let store: walgit_store::DynStore = walgit_store::memory::MemoryStore::shared();
+        let repo = "t/discard";
+        let id = walgit_git::RepoId::new("t", "discard").unwrap();
+        let name = Prefixed::new(store.clone(), id.store_prefix());
+        let mut discarded = Vec::new();
+        // Each import has other refs, so it discards the marker of the one before.
+        for n in 0..2 {
+            let (_, marker) = stopped_import(src.path(), &store, repo, ImportPhase::Uploaded).await;
+            assert_eq!(marker.discarded.len(), n, "{marker:?}");
+            discarded.push(marker.storage_id);
+            sh(src.path(), &["tag", &format!("next{n}")]);
+        }
+        let report = run_with_store(opts(src.path(), repo), store.clone(), false).await;
+        let report = report.unwrap();
+        assert!(!report.resumed && report.skipped == 0, "{report:?}");
+        let live = manifest(&name).await;
+        discarded.sort();
+        assert_eq!(live.removed_storage, discarded);
+        assert!(!discarded.contains(&live.storage_id));
+        let cache = tempfile::tempdir().unwrap();
+        registry(&store, cache.path()).delete(&id).await.unwrap();
+        let left = all_keys(&store).await;
+        assert_eq!(left, [format!("{}manifest.pb", id.store_prefix())]);
+    }
+
+    /// The marker of an older version has no storage ID. Its uploads are not in a folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_marker_without_a_storage_id_starts_fresh() {
+        let src = source();
+        let store: walgit_store::DynStore = walgit_store::memory::MemoryStore::shared();
+        let repo = "t/older";
+        let (path, marker) =
+            stopped_import(src.path(), &store, repo, ImportPhase::CheckpointPrepared).await;
+        let mut older = serde_json::to_value(&marker).unwrap();
+        for field in ["storage_id", "base_deleted", "discarded"] {
+            older.as_object_mut().unwrap().remove(field).unwrap();
+        }
+        std::fs::write(&path, older.to_string()).unwrap();
+        let report = run_with_store(opts(src.path(), repo), store.clone(), false).await;
+        let report = report.unwrap();
+        assert!(!report.resumed && report.skipped == 0, "{report:?}");
+        let live = manifest(&Prefixed::new(store, "repos/t/older/")).await;
+        assert!(walgit_wal::is_storage_id(&live.storage_id));
+        assert_ne!(live.storage_id, marker.storage_id);
+    }
+
     async fn manifest(store: &Prefixed) -> Manifest {
         let (_, bytes) = store.get_bytes(keys::MANIFEST).await.unwrap().unwrap();
         Manifest::decode(bytes.as_ref()).unwrap()
@@ -1546,6 +1899,7 @@ mod resume_tests {
         run_with_store(options, store.clone(), false).await.unwrap();
         let scoped = Prefixed::new(store.clone(), "repos/t/preserve/");
         let mut before = manifest(&scoped).await;
+        let folder = scoped.with_storage(&before.storage_id);
         before.settings = Some(walgit_proto::v1::RepoSettings {
             toml: "[compaction]\ntrigger_packs = 7\n".into(),
             revision: 5,
@@ -1562,7 +1916,7 @@ mod resume_tests {
         let original_pack = before.packs[0].clone();
         // Exercise an earlier checkpoint whose refs pointer exists only in its metadata.
         let cp = before.checkpoint.as_mut().unwrap();
-        let (_, original_cp_bytes) = scoped.get_bytes(&cp.key).await.unwrap().unwrap();
+        let (_, original_cp_bytes) = folder.get_bytes(&cp.key).await.unwrap().unwrap();
         let original_cp = Checkpoint::decode(original_cp_bytes.as_ref()).unwrap();
         let old_refs_key = original_cp.refs_key;
         cp.refs_key.clear();
@@ -1592,10 +1946,10 @@ mod resume_tests {
                 .find(|p| p.checksum == original_pack.checksum),
             Some(&original_pack)
         );
-        assert!(scoped.get_bytes(&old_refs_key).await.unwrap().is_some());
+        assert!(folder.get_bytes(&old_refs_key).await.unwrap().is_some());
         let cp = after.checkpoint.as_ref().unwrap();
         assert!(cp.key.contains("/attempts/"));
-        let (_, bytes) = scoped.get_bytes(&cp.refs_key).await.unwrap().unwrap();
+        let (_, bytes) = folder.get_bytes(&cp.refs_key).await.unwrap().unwrap();
         let snap = walgit_proto::snapshot::decode_verified(&cp.refs_key, &bytes).unwrap();
         assert_eq!(snap.seq, after.head_seq);
         assert_eq!(snap.head_target, "refs/heads/main");
@@ -1622,7 +1976,7 @@ mod resume_tests {
         for old in &after.packs {
             assert!(replaced.serves_pack(&old.checksum));
             assert!(
-                scoped
+                folder
                     .get_bytes(&keys::pack_key(&old.checksum))
                     .await
                     .unwrap()

@@ -87,7 +87,7 @@ Read the [design](docs/PACKFILE_URI_DESIGN.md) and
 ## How it works, briefly
 
 **The repository is a WAL in the bucket.** Under `repos/<owner>/<repo>/`: `manifest.pb` (tiny, CAS-rewritten:
-head sequence, the live pack set, checkpoint pointer, settings — *the linearization point*), `log/<seq>.pb`
+head sequence, the live pack set, checkpoint pointer, settings — *the linearization point*), and below `storage/<id>/`: `log/<seq>.pb`
 (immutable entries: PUSH, COMPACT, CHECKPOINT, SETTINGS), `wal/<checksum>.pack|.idx|.rev|.bitmap|.commit-graph`
 (immutable, content-addressed packs with their side-files), `checkpoints/<seq>/` (folded ref snapshot + pack
 inventory so a cold start is snapshot + tail), `leases/` (CAS with TTL — the only cross-instance

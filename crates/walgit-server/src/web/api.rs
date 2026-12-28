@@ -242,7 +242,6 @@ fn internal<E: std::fmt::Display>(e: E) -> ApiError {
 
 /// One synced view of a repository for the duration of a request.
 pub struct Repo {
-    id: String,
     local: walgit_git::LocalRepo,
     pub(crate) index: RefIndex,
     handle: Arc<RepoHandle>,
@@ -304,7 +303,7 @@ async fn open(
     let id = walgit_git::RepoId::new(owner, name).map_err(|_| not_found("repository"))?;
     st.registry.open(&id).await.map_err(|e| match e {
         walgit_wal::WalError::NotFound => not_found("repository"),
-        _ => internal(e),
+        _ => crate::smart::wal_err(e),
     })
 }
 
@@ -329,13 +328,11 @@ async fn view(
     // has the refs of this manifest version. The local repository itself is
     // thread-safe and subsequent git commands read its synced state.
     let local = handle.local().clone();
-    let id = handle.id().to_string();
     let refs = handle.read_refs(walgit_git::LocalRepo::refs_arc).await;
     let index = RefIndex::new(refs.map_err(internal)?);
     drop(guard);
     let shared = shared_cache(st, &handle, &access);
     Ok(Repo {
-        id,
         local,
         index,
         handle,
@@ -344,6 +341,15 @@ async fn view(
         reporter,
         shared,
     })
+}
+
+/// The key of an immutable answer. The next repository with a name has another storage ID,
+/// so it never gets an answer of the deleted one.
+fn cache_key(handle: &RepoHandle, answer: &str) -> String {
+    match handle.storage_id() {
+        "" => format!("{}\0{answer}", handle.id()),
+        storage => format!("{}@{storage}\0{answer}", handle.id()),
+    }
 }
 
 fn shared_key(cache_key: &str) -> String {
@@ -361,7 +367,7 @@ pub(crate) async fn run<F, Fut>(
     owner: &str,
     name: &str,
     need: Need,
-    immutable_key: Option<String>,
+    immutable_answer: Option<String>,
     work: F,
 ) -> Result<Response, ApiError>
 where
@@ -369,8 +375,12 @@ where
     Fut: Future<Output = Result<Rendered, ApiError>> + Send + 'static,
 {
     let handle = open(st, headers, owner, name).await?;
+    if immutable_answer.is_some() {
+        // A hit needs no other sync, and an open handle can belong to a deleted repository.
+        drop(handle.sync_refs().await.map_err(crate::smart::wal_err)?);
+    }
     let slow = need == Need::Objects && !handle.packs_ready();
-    if let Some(key) = &immutable_key {
+    if let Some(key) = &immutable_answer.map(|answer| cache_key(&handle, &answer)) {
         if let Some(hit) = st.caches.api_immutable.get(key) {
             metrics::counter!("walgit_api_immutable_hit", "tier" => "memory").increment(1);
             return Ok(Rendered::json(hit, IMMUTABLE, None).into_response(headers));
@@ -889,8 +899,8 @@ fn log_format() -> String {
 
 /// Not the word `tree`: a stored answer with that key can contain a README above
 /// `MAX_BLOB`.
-fn tree_key(repo: &str, sha: &str, path: &str) -> String {
-    format!("{repo}\0tree2\0{sha}\0{path}")
+fn tree_key(sha: &str, path: &str) -> String {
+    format!("tree2\0{sha}\0{path}")
 }
 
 async fn tree(
@@ -898,8 +908,7 @@ async fn tree(
     headers: HeaderMap,
     Path((owner, repo_name, rest)): Path<(String, String, String)>,
 ) -> Result<Response, ApiError> {
-    let key = split_addr(&rest)
-        .map(|(res, _)| tree_key(&format!("{owner}/{repo_name}"), &res.sha, &res.path));
+    let key = split_addr(&rest).map(|(res, _)| tree_key(&res.sha, &res.path));
     let st2 = st.clone();
     run(
         &st,
@@ -910,7 +919,7 @@ async fn tree(
         key,
         move |r| async move {
             let (res, immutable) = resolve_addr(&r, &rest).await?;
-            let key = tree_key(&r.id, &res.sha, &res.path);
+            let key = cache_key(&r.handle, &tree_key(&res.sha, &res.path));
             if immutable && let Some(hit) = st2.caches.api_immutable.get(&key) {
                 return Ok(Rendered::json(hit, IMMUTABLE, None));
             }
@@ -1166,8 +1175,8 @@ async fn newest_commit(
 
 // ---- blob ----------------------------------------------------------------------
 
-fn blob_key(repo: &str, sha: &str, path: &str) -> String {
-    format!("{repo}\0blob\0{sha}\0{path}")
+fn blob_key(sha: &str, path: &str) -> String {
+    format!("blob\0{sha}\0{path}")
 }
 
 async fn blob(
@@ -1185,8 +1194,7 @@ async fn blob(
     let key = if raw {
         None
     } else {
-        split_addr(&rest)
-            .map(|(res, _)| blob_key(&format!("{owner}/{repo_name}"), &res.sha, &res.path))
+        split_addr(&rest).map(|(res, _)| blob_key(&res.sha, &res.path))
     };
     let st2 = st.clone();
     run(
@@ -1283,7 +1291,7 @@ async fn blob(
                     too_large: None,
                 }
             };
-            let key = blob_key(&r.id, &res.sha, &res.path);
+            let key = cache_key(&r.handle, &blob_key(&res.sha, &res.path));
             Ok(finish(&st2, &r, immutable, &key, &res.sha, json_bytes(&b)))
         },
     )
@@ -1292,8 +1300,8 @@ async fn blob(
 
 // ---- commits -------------------------------------------------------------------
 
-fn commits_key(repo: &str, sha: &str, path: &str, skip: usize, n: usize) -> String {
-    format!("{repo}\0commits\0{sha}\0{path}\0{skip}\0{n}")
+fn commits_key(sha: &str, path: &str, skip: usize, n: usize) -> String {
+    format!("commits\0{sha}\0{path}\0{skip}\0{n}")
 }
 
 async fn commits(
@@ -1306,8 +1314,7 @@ async fn commits(
     let skip = q.skip.unwrap_or(0);
     let n = q.n.unwrap_or(35).clamp(1, 200);
     let path = q.path.clone().unwrap_or_default();
-    let key = is_full_sha(&reference)
-        .then(|| commits_key(&format!("{owner}/{repo_name}"), &reference, &path, skip, n));
+    let key = is_full_sha(&reference).then(|| commits_key(&reference, &path, skip, n));
     let st2 = st.clone();
     run(
         &st,
@@ -1330,7 +1337,7 @@ async fn commits(
             } else {
                 (resolve_name(&r, &reference).await?, false)
             };
-            let key = commits_key(&r.id, &res.sha, &path, skip, n);
+            let key = cache_key(&r.handle, &commits_key(&res.sha, &path, skip, n));
             if immutable && let Some(hit) = st2.caches.api_immutable.get(&key) {
                 return Ok(Rendered::json(hit, IMMUTABLE, None));
             }
@@ -1387,8 +1394,8 @@ async fn commits(
 
 // ---- commit detail -------------------------------------------------------------
 
-fn commit_key(repo: &str, sha: &str) -> String {
-    format!("{repo}\0commit\0{sha}")
+fn commit_key(sha: &str) -> String {
+    format!("commit\0{sha}")
 }
 
 async fn commit_detail(
@@ -1396,7 +1403,7 @@ async fn commit_detail(
     headers: HeaderMap,
     Path((owner, repo_name, rev)): Path<(String, String, String)>,
 ) -> Result<Response, ApiError> {
-    let key = is_full_sha(&rev).then(|| commit_key(&format!("{owner}/{repo_name}"), &rev));
+    let key = is_full_sha(&rev).then(|| commit_key(&rev));
     let st2 = st.clone();
     run(
         &st,
@@ -1412,7 +1419,7 @@ async fn commit_detail(
             } else {
                 resolve_name(&r, &rev).await?.sha
             };
-            let key = commit_key(&r.id, &sha);
+            let key = cache_key(&r.handle, &commit_key(&sha));
             if immutable && let Some(hit) = st2.caches.api_immutable.get(&key) {
                 return Ok(Rendered::json(hit, IMMUTABLE, None));
             }

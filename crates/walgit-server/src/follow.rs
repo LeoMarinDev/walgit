@@ -157,7 +157,7 @@ pub async fn run_pass(state: &Arc<AppState>) -> anyhow::Result<FollowReport> {
                 &handle.local().path().join("objects"),
                 &have,
                 &cfg.upstream.follow,
-                &scratch_dir(state, &id),
+                &scratch_dir(state, &handle),
             )
             .await?;
             drop(guard);
@@ -311,7 +311,7 @@ pub(crate) async fn op(
     }
     let local = handle.local().clone();
     let have = current(handle, &refs).await.map_err(|e| format!("{e:#}"))?;
-    let scratch = scratch_dir(state, id);
+    let scratch = scratch_dir(state, handle);
     let delta = if prefetched {
         walgit_git::follow::read_scratch(&scratch)
             .await
@@ -513,15 +513,9 @@ async fn token_for(
     }
 }
 
-/// `cache.dir/follow/<owner>/<name>.git` — the persistent scratch over the serving copy.
-fn scratch_dir(state: &AppState, id: &RepoId) -> PathBuf {
-    state
-        .cfg
-        .cache
-        .dir
-        .join("follow")
-        .join(id.owner())
-        .join(format!("{}.git", id.name()))
+/// The persistent scratch over the serving copy of `handle`.
+fn scratch_dir(state: &AppState, handle: &walgit_wal::RepoHandle) -> PathBuf {
+    walgit_wal::follow_scratch_dir(&state.cfg.cache.dir, handle.id(), handle.storage_id())
 }
 
 fn short(oid: &str) -> &str {

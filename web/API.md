@@ -339,6 +339,10 @@ Ref-level summary: head (`null` when unborn), ref counts from binary searches
 over the sorted refs, URLs. `404` for an unknown repo. Cache: SWR + `ETag: "<head sha>"`.
 `PUT` creates the repository (write permission; `201`/`200`), `DELETE`
 removes it (admin permission) — the same handlers as `PUT|DELETE /{owner}/{repo}`.
+The `201` and `GET …/settings` have the header `Walgit-Storage-Id`: the storage ID of the repository, or `none` for a
+repository without one. `DELETE …?storage_id=<value>` removes only the repository with this value: `412` if the name
+has another repository, `404` if it has none, `400` for an empty, malformed or repeated value. Without the parameter,
+`DELETE` removes the repository that has the name at that time.
 `GET|PUT|DELETE …/policy` is the repository's own push policy document (`docs/POLICY.md`; `GET` of none = the
 empty document). `GET …/policy/effective` → `{layers: [{source, policy}]}`, every document a push is judged
 against in evaluation order: `{"source": "baseline", …}` only when the host has a `[policy] baseline`, then
@@ -690,7 +694,7 @@ redelivers). Never cached, never served to the SPA.
 - Writes on the JSON surface need a token with the matching permission:
   write for `PUT /{o}/{r}/api` (create), `POST …/ops/{op}`,
   `POST …/content-fetch` and `POST /api/v1/remote-refs`, admin for
-  `DELETE /{o}/{r}/api`, `PUT|DELETE …/policy` and `PUT|DELETE …/settings`
+  `DELETE /{o}/{r}/api` (also with `?storage_id=`), `PUT|DELETE …/policy` and `PUT|DELETE …/settings`
   (D24: write is push, not admin). Content moves over git
   (`git-receive-pack`) and LFS, never through JSON.
 

@@ -102,7 +102,7 @@ fn origin_allowed(cfg: &walgit_config::Config, origin: &str) -> bool {
 
 const CORS_HEADERS: &str = "Authorization, Content-Type, Accept, If-None-Match, X-Requested-With";
 const CORS_METHODS: &str = "GET, HEAD, POST, PUT, DELETE, OPTIONS";
-const CORS_EXPOSE: &str = "ETag, Cache-Control, Content-Type, Location";
+const CORS_EXPOSE: &str = "ETag, Cache-Control, Content-Type, Location, Walgit-Storage-Id";
 
 /// CORS for `/api*`: only origins in `server.cors_origins` get credentials;
 /// preflights are answered here (unauthenticated — a preflight carries no

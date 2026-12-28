@@ -1,30 +1,32 @@
 //! Registry: process-wide map of `RepoId` -> Arc<RepoHandle>.
 #![allow(clippy::unnecessary_wraps)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use dashmap::DashMap;
 use futures::StreamExt;
 use prost::Message;
 use tokio::sync::mpsc;
-use tracing::Instrument;
 use walgit_git::stop::task_failed;
 use walgit_git::{LocalRepo, ObjectFormat, RepoId};
-use walgit_proto::WAL_FORMAT_VERSION;
+use walgit_proto::WAL_FORMAT_VERSION_STORAGE;
 use walgit_proto::keys;
 use walgit_proto::v1::Manifest;
-use walgit_store::{DynStore, ObjectStore, Prefixed, PutBody, PutMode, StoreError};
+use walgit_store::{DynStore, ObjectStoreExt, Prefixed, PutMode, StoreError};
 
 use crate::error::WalError;
 use crate::handle::{Eviction, RepoHandle};
 use crate::state::{RepoState, load_state, save_state};
 use crate::store_proto::get_message;
 
+mod delete;
 #[cfg(test)]
 mod evict_tests;
+
+pub use delete::{follow_scratch_dir, remove_deleted_objects};
 
 /// Failed reads that wait for the task of the server. A full channel drops a read,
 /// because a later read of the same pack comes again.
@@ -48,6 +50,10 @@ pub struct Registry {
     /// Per-repo single-flight guard for open/create so two concurrent first
     /// requests never both `git init` / materialize the same repo.
     opening: DashMap<RepoId, Arc<tokio::sync::Mutex<()>>>,
+    /// One removal of old objects for each name. Nobody holds it together with `opening`.
+    removals: DashMap<RepoId, Arc<tokio::sync::Mutex<()>>>,
+    /// Directories of deleted repositories that wait for their last reader.
+    retired: Arc<parking_lot::Mutex<HashSet<std::path::PathBuf>>>,
     /// Background task log + (repo, kind) locks for this instance.
     tasks: Arc<crate::tasks::Tasks>,
     /// Pack-data block cache shared by every remote reader.
@@ -110,6 +116,8 @@ impl Registry {
             cache_root,
             repos: DashMap::new(),
             opening: DashMap::new(),
+            removals: DashMap::new(),
+            retired: Arc::default(),
             tasks: crate::tasks::Tasks::new(),
             blocks,
             listing: tokio::sync::Mutex::new(None),
@@ -168,14 +176,14 @@ impl Registry {
         // Every request that touches a repo goes through here: tag the
         // enclosing `http.request` span (no-op outside one).
         tracing::Span::current().record("repo", tracing::field::display(id));
-        if let Some(h) = self.repos.get(id) {
-            return Ok(h.clone());
+        if let Some(h) = self.current(id) {
+            return Ok(h);
         }
         let gate = self.opening.entry(id.clone()).or_default().clone();
         // A write of the refs owns a copy: no second `open` starts before its end.
         let guard: crate::handle::WriteGuard = Arc::new(gate.lock_owned().await);
-        if let Some(h) = self.repos.get(id) {
-            return Ok(h.clone());
+        if let Some(h) = self.current(id) {
+            return Ok(h);
         }
 
         let prefixed = self.repo_store(id);
@@ -187,13 +195,19 @@ impl Registry {
         };
 
         crate::validate_manifest(&manifest)?;
+        let storage_id = manifest.storage_id.as_str();
+        let prefixed = prefixed.with_storage(storage_id);
+        let dir = id.storage_dir(&self.cache_root, storage_id);
+        if self.retired.lock().contains(&dir) {
+            return Err(WalError::Replaced);
+        }
 
-        // Open or init local repo (LocalRepo joins owner/name.git onto the root).
-        let local = if let Some(l) = LocalRepo::open(&self.cache_root, id)? {
+        // Open or init the local repo in the directory of the storage ID.
+        let local = if let Some(l) = LocalRepo::open_storage(&self.cache_root, id, storage_id)? {
             l
         } else {
             let format = parse_object_format(&manifest.object_format);
-            LocalRepo::init(&self.cache_root, id, format)?
+            LocalRepo::init_storage(&self.cache_root, id, storage_id, format)?
         };
 
         // Load state
@@ -244,122 +258,115 @@ impl Registry {
         Ok(handle)
     }
 
-    /// Delete a repository: every object under its store prefix, the cached
-    /// handle and the local copy. Err(NotFound) if the manifest does not exist.
-    /// Other instances notice on their next freshness check (manifest GET -> 404).
-    /// A lost answer does not end it while the manifest is gone, because nothing
-    /// finds the objects that stay. For the same reason it runs to its end when
-    /// the caller drops this future. A stop of the process ends it.
-    pub async fn delete(&self, id: &RepoId) -> Result<(), WalError> {
-        // Until the local directory is gone. A `create` of the same name would
-        // otherwise lose its new directory to this removal.
-        let gate = self.opening.entry(id.clone()).or_default().clone();
-        let gate = gate.lock_owned().await;
-        let prefixed = Prefixed::new(self.store.clone(), id.store_prefix());
-        if get_message::<Manifest>(&prefixed, keys::MANIFEST)
-            .await?
-            .is_none()
-        {
-            return Err(WalError::NotFound);
-        }
-        // Drop the handle first so no request on this instance publishes into a
-        // prefix that is being removed; in-flight requests hold their own Arc.
-        self.repos.remove(id);
-        self.invalidate_listing();
-        // The task owns the gate and the work: when the client goes away, this future is
-        // dropped, but nothing would find the objects that a stopped delete leaves.
-        let work = delete_repository(prefixed, id.local_dir(&self.cache_root), gate);
-        let span = tracing::info_span!("wal.delete_repo", repo = %id);
-        let task = async move {
-            let deleted = work.await;
-            if let Err(error) = &deleted {
-                tracing::error!(%error, "the delete of a repository did not finish");
-            }
-            deleted
+    /// The open handle after a freshness check, or `None` if its repository is gone.
+    async fn current_synced(&self, id: &RepoId) -> Result<Option<Arc<RepoHandle>>, WalError> {
+        let Some(handle) = self.current(id) else {
+            return Ok(None);
         };
-        tokio::spawn(task.instrument(span))
-            .await
-            .map_err(task_failed)?
+        let synced = handle.sync_refs().await.map(|_| ());
+        match synced {
+            Ok(()) => Ok(Some(handle)),
+            Err(WalError::NotFound | WalError::Replaced) => {
+                self.retire(&handle);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
-    /// CAS-create manifest.pb (`PutMode::Create`). Err(AlreadyExists) on 412.
+    /// Create a repository with a new storage ID. `AlreadyExists` if the store has a live one
+    /// that is not open here. Over a deleted entry, the old objects go first: an entry becomes
+    /// live only while its list is empty.
     pub async fn create(
         &self,
         id: &RepoId,
         format: ObjectFormat,
     ) -> Result<Arc<RepoHandle>, WalError> {
-        if let Some(h) = self.repos.get(id) {
-            return Ok(h.clone());
+        if let Some(h) = self.current_synced(id).await? {
+            return Ok(h);
         }
-        let gate = self.opening.entry(id.clone()).or_default().clone();
-        let _g = gate.lock().await;
-        if let Some(h) = self.repos.get(id) {
-            return Ok(h.clone());
+        let opening = self.opening.entry(id.clone()).or_default().clone();
+        let mut gate = opening.lock().await;
+        if let Some(h) = self.current_synced(id).await? {
+            return Ok(h);
         }
-
-        let prefixed = self.repo_store(id);
-
-        // Create manifest with PutMode::Create
-        let manifest = Manifest {
-            format_version: WAL_FORMAT_VERSION,
-            repo: id.to_string(),
-            object_format: format.as_str().to_string(),
-            head_seq: 0,
-            min_seq: 0,
-            checkpoint: None,
-            log_segments: vec![],
-            packs: vec![],
-            updated_at: Some(walgit_proto::time::now()),
-            writer: crate::handle::instance_id(),
-            revision: 1,
-            settings: None,
-            retired_packs: Vec::new(),
-            absent_blobs: None,
-            base_rebuild: None,
-        };
-
-        let buf = manifest.encode_to_vec();
-        match prefixed
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(buf)),
-                PutMode::Create.into(),
-            )
-            .await
-        {
-            Ok(meta) => {
-                // Init local repo
-                let local = LocalRepo::init(&self.cache_root, id, format)?;
-
-                let state = RepoState {
-                    manifest_version: Some(meta.version.as_str().to_string()),
-                    revision: manifest.revision,
-                    packs_revision: manifest.revision,
-                    ..Default::default()
-                };
-                save_state(local.path(), &state)?;
-
-                let handle = RepoHandle::new(
-                    id.clone(),
-                    local,
-                    prefixed,
-                    self.cfg.clone(),
-                    manifest,
-                    Some(meta.version),
-                    state,
-                    self.tasks.clone(),
-                    self.blocks.clone(),
-                );
-                let handle = Arc::new(handle);
-                handle.set_self_arc(handle.clone());
-
-                self.repos.insert(id.clone(), handle.clone());
-                self.invalidate_listing();
-                Ok(handle)
+        let store = self.repo_store(id);
+        let attempts = self.cfg.wal.cas_max_retries;
+        let mut write = Some((PutMode::Create, 1));
+        let mut sent = String::new();
+        for _ in 0..attempts {
+            if let Some((mode, revision)) = write.take() {
+                // Each write has a new ID: the store can report a landed write as refused, and
+                // a delete can have listed its ID since then.
+                let manifest = new_manifest(id, format, revision);
+                sent.clone_from(&manifest.storage_id);
+                match delete::put_manifest(&store, &manifest, mode).await {
+                    Ok(meta) => {
+                        return self.insert_created(id, format, &store, manifest, meta.version);
+                    }
+                    Err(StoreError::PreconditionFailed { .. }) => {}
+                    Err(e) => return Err(WalError::Store(e)),
+                }
             }
-            Err(StoreError::PreconditionFailed { .. }) => Err(WalError::AlreadyExists),
-            Err(e) => Err(WalError::Store(e)),
+            let Some((meta, found)) = get_message::<Manifest>(&store, keys::MANIFEST).await? else {
+                write = Some((PutMode::Create, 1));
+                continue;
+            };
+            if found.storage_id == sent {
+                // The write landed, and another server can have pushed since then.
+                drop(gate);
+                self.invalidate_listing();
+                return self.open(id).await;
+            }
+            if !matches!(delete::is_deleted(&found), Ok(true)) {
+                return Err(WalError::AlreadyExists);
+            }
+            if found.removed_storage.is_empty() {
+                write = Some((PutMode::Update(meta.version), found.revision + 1));
+                continue;
+            }
+            drop(gate);
+            self.remove_old(id).await?;
+            gate = opening.lock().await;
+            if let Some(h) = self.current_synced(id).await? {
+                return Ok(h);
+            }
         }
+        Err(WalError::Retry { attempts })
+    }
+
+    fn insert_created(
+        &self,
+        id: &RepoId,
+        format: ObjectFormat,
+        store: &Prefixed,
+        manifest: Manifest,
+        version: walgit_store::Version,
+    ) -> Result<Arc<RepoHandle>, WalError> {
+        let storage_id = manifest.storage_id.as_str();
+        let local = LocalRepo::init_storage(&self.cache_root, id, storage_id, format)?;
+        let state = RepoState {
+            manifest_version: Some(version.as_str().to_string()),
+            revision: manifest.revision,
+            packs_revision: manifest.revision,
+            ..Default::default()
+        };
+        save_state(local.path(), &state)?;
+        let handle = Arc::new(RepoHandle::new(
+            id.clone(),
+            local,
+            store.with_storage(storage_id),
+            self.cfg.clone(),
+            manifest,
+            Some(version),
+            state,
+            self.tasks.clone(),
+            self.blocks.clone(),
+        ));
+        handle.set_self_arc(handle.clone());
+        self.repos.insert(id.clone(), handle.clone());
+        self.invalidate_listing();
+        Ok(handle)
     }
 
     /// Open or create.
@@ -369,16 +376,20 @@ impl Registry {
         format: ObjectFormat,
     ) -> Result<Arc<RepoHandle>, WalError> {
         match self.open(id).await {
-            Ok(h) => Ok(h),
-            Err(WalError::NotFound) => self.create(id, format).await,
-            Err(e) => Err(e),
+            Err(WalError::NotFound) => {}
+            opened => return opened,
+        }
+        match self.create(id, format).await {
+            // Another server created it since the first `open`.
+            Err(WalError::AlreadyExists) => self.open(id).await,
+            created => created,
         }
     }
 
     /// Every repository (sorted owner, name), from memory for `LIST_TTL`, else recomputed with
     /// **delimited** listings — `repos/` → owners, `repos/<o>/` → names (one round, all owners
-    /// in parallel) — and one HEAD of `manifest.pb` per candidate (parallel, one round) so a
-    /// prefix whose manifest is gone (deleted repository) is not a repository. Never a walk over
+    /// in parallel) — and one GET of `manifest.pb` per candidate (parallel, one round) so a
+    /// prefix without a manifest or with a deleted entry is not a repository. Never a walk over
     /// the objects under `repos/`: that was 122 k keys and 8–9 s per owners page (2026-08-22).
     pub async fn list(&self) -> Result<Vec<RepoId>, WalError> {
         let mut slot = self.listing.lock().await;
@@ -427,7 +438,12 @@ impl Registry {
                 let store = self.store.clone();
                 async move {
                     let key = format!("{}{}", id.store_prefix(), keys::MANIFEST);
-                    store.head(&key).await.map(|m| m.map(|_| id))
+                    let found = store.get_bytes(&key).await?;
+                    // A manifest that does not decode stays visible.
+                    let live = |bytes: &[u8]| {
+                        !Manifest::decode(bytes).is_ok_and(|m| !m.deleted.is_empty())
+                    };
+                    Ok::<_, StoreError>(found.filter(|(_, bytes)| live(bytes)).map(|_| id))
                 }
             })
             .buffer_unordered(32)
@@ -473,6 +489,10 @@ impl Registry {
         let mut in_use = 0usize;
         let mut idle = Vec::new();
         for (id, handle) in open {
+            if handle.is_gone() {
+                self.retire(&handle);
+                continue;
+            }
             let files = match handle.pack_files() {
                 Ok(files) => files,
                 Err(error) => {
@@ -546,7 +566,7 @@ impl Registry {
 
     /// Size of each repository directory below the cache root, also of those that
     /// no request opened since the start.
-    fn cached_repositories(&self) -> std::io::Result<HashMap<RepoId, u64>> {
+    fn cached_repositories(&self) -> std::io::Result<HashMap<Cached, u64>> {
         let mut sizes = HashMap::new();
         for owner in std::fs::read_dir(&self.cache_root)? {
             let owner = owner?;
@@ -563,7 +583,7 @@ impl Registry {
                 let Some(id) = name
                     .to_str()
                     .and_then(|n| n.strip_suffix(".git"))
-                    .and_then(|n| RepoId::new(owner_name, n).ok())
+                    .and_then(|n| cached(owner_name, n))
                 else {
                     continue;
                 };
@@ -578,16 +598,16 @@ impl Registry {
 
     /// Remove directories without a handle, the oldest first. The packs of such a
     /// directory are of no use to a request before an `open`, which makes it again.
-    fn remove_unopened(&self, sizes: &HashMap<RepoId, u64>, target: u64, report: &mut EvictReport) {
+    fn remove_unopened(&self, sizes: &HashMap<Cached, u64>, target: u64, report: &mut EvictReport) {
         let idle_after = self.cfg.cache.evict_idle_after;
         if self.started.elapsed() <= idle_after {
             return;
         }
         let mut old: Vec<_> = sizes
             .iter()
-            .filter(|(id, _)| !self.repos.contains_key(*id))
+            .filter(|(id, _)| !self.is_used(id))
             .filter_map(|(id, bytes)| {
-                let changed = unchanged_since(&id.local_dir(&self.cache_root), idle_after)?;
+                let changed = unchanged_since(&self.cached_dir(id), idle_after)?;
                 Some((changed, id, *bytes))
             })
             .collect();
@@ -604,20 +624,32 @@ impl Registry {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    tracing::warn!(repo = %id, %error, "cache cleanup did not remove an unused directory");
+                    tracing::warn!(repo = %id.0, %error, "cache cleanup did not remove an unused directory");
                 }
             }
         }
     }
 
+    fn cached_dir(&self, (id, storage_id): &Cached) -> std::path::PathBuf {
+        id.storage_dir(&self.cache_root, storage_id)
+    }
+
+    /// An open handle or the last reader of a deleted repository uses the directory.
+    fn is_used(&self, cached: &Cached) -> bool {
+        let open = |h: dashmap::mapref::one::Ref<'_, _, Arc<RepoHandle>>| h.storage_id == cached.1;
+        // `retire` moves a directory from the map to the set, so the map comes first.
+        self.repos.get(&cached.0).is_some_and(open)
+            || self.retired.lock().contains(&self.cached_dir(cached))
+    }
+
     /// Returns the bytes that a failed delete left, or `None` if a request opened
     /// the repository or opens it now.
-    fn remove_unopened_directory(&self, id: &RepoId) -> std::io::Result<Option<u64>> {
-        let gate = self.opening.entry(id.clone()).or_default().clone();
+    fn remove_unopened_directory(&self, id: &Cached) -> std::io::Result<Option<u64>> {
+        let gate = self.opening.entry(id.0.clone()).or_default().clone();
         let Ok(guard) = gate.try_lock() else {
             return Ok(None);
         };
-        if self.repos.contains_key(id) {
+        if self.is_used(id) {
             return Ok(None);
         }
         #[cfg(test)]
@@ -625,7 +657,7 @@ impl Registry {
         // The rename is short, so an `open` does not wait for the delete.
         let evicted = evicted_path(&self.cache_root);
         std::fs::create_dir_all(evicted_dir(&self.cache_root))?;
-        std::fs::rename(id.local_dir(&self.cache_root), &evicted)?;
+        std::fs::rename(self.cached_dir(id), &evicted)?;
         drop(guard);
         Ok(Some(delete_evicted_directory(&evicted)))
     }
@@ -635,7 +667,7 @@ impl Registry {
     fn evict_open(
         &self,
         mut idle: Vec<(Instant, RepoId, Arc<RepoHandle>)>,
-        sizes: &HashMap<RepoId, u64>,
+        sizes: &HashMap<Cached, u64>,
         target: u64,
         report: &mut EvictReport,
     ) -> usize {
@@ -672,7 +704,8 @@ impl Registry {
                 }
             }
             drop(guard);
-            let before = sizes.get(&id).copied().unwrap_or(0);
+            let key = (id, handle.storage_id.clone());
+            let before = sizes.get(&key).copied().unwrap_or(0);
             let after = dir_size(handle.local.path());
             report.remaining_bytes = report.remaining_bytes.saturating_sub(before) + after;
         }
@@ -680,81 +713,27 @@ impl Registry {
     }
 }
 
-/// The part of [`Registry::delete`] that must run to its end. `gate` stays closed until the
-/// local directory is gone: a `create` of the same name would otherwise lose its new directory.
-async fn delete_repository(
-    store: Prefixed,
-    local_dir: std::path::PathBuf,
-    gate: tokio::sync::OwnedMutexGuard<()>,
-) -> Result<(), WalError> {
-    // Manifest first: it is the linearization point, so the repo disappears
-    // atomically for readers; remaining objects are unreferenced garbage.
-    if let Err(error) = store.delete(keys::MANIFEST, None).await {
-        // Without an answer the manifest can be gone. A second delete would then find no
-        // repository, so only this one can remove the other objects.
-        let unknown = error.is_retryable();
-        if !unknown
-            || get_message::<Manifest>(&store, keys::MANIFEST)
-                .await?
-                .is_some()
-        {
-            return Err(error.into());
-        }
-    }
-    delete_objects(&store).await?;
-    // A shutdown can drop this future, but not the removal: the guard moves into it.
-    tokio::task::spawn_blocking(move || {
-        let _gate = gate;
-        match std::fs::remove_dir_all(&local_dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(WalError::Io(e)),
-            _ => Ok(()),
-        }
-    })
-    .await
-    .map_err(task_failed)?
+/// The name and the storage ID of a local directory.
+type Cached = (RepoId, String);
+
+/// Parse `<name>` or `<name>@<storage ID>`.
+fn cached(owner: &str, name: &str) -> Option<Cached> {
+    let (name, storage_id) = name.split_once('@').unwrap_or((name, ""));
+    let valid = storage_id.is_empty() || crate::is_storage_id(storage_id);
+    let id = RepoId::new(owner, name).ok()?;
+    valid.then(|| (id, storage_id.to_owned()))
 }
 
-/// Repeats after failures in a row while the objects of a deleted repository go.
-const SWEEP_REPEATS: u32 = 2;
-
-/// Delete every object of a repository whose manifest is gone. Nothing finds the objects that
-/// stay, so a lost answer must not end this. A new listing comes before each repeat: a delete
-/// that landed is not sent again, because it could remove an object of a new repository.
-async fn delete_objects(store: &Prefixed) -> Result<(), StoreError> {
-    let mut after: Option<String> = None;
-    let mut failures = 0;
-    loop {
-        let mut objects = store.list("", after.as_deref());
-        let mut found = false;
-        let mut failed = None;
-        while let Some(object) = objects.next().await {
-            let deleted = match object {
-                Ok(meta) => store.delete(&meta.key, None).await.map(|()| meta.key),
-                Err(error) => Err(error),
-            };
-            match deleted {
-                Ok(key) => {
-                    after = Some(key);
-                    found = true;
-                    failures = 0;
-                }
-                Err(error) => {
-                    failed = Some(error);
-                    break;
-                }
-            }
-        }
-        match failed {
-            Some(error) if !error.is_retryable() || failures == SWEEP_REPEATS => return Err(error),
-            Some(error) => {
-                tracing::warn!(%error, "repeating the delete of a repository's objects");
-                let (base, max) = (Duration::from_secs(1), Duration::from_secs(20));
-                tokio::time::sleep(walgit_store::util::backoff(failures, base, max)).await;
-                failures += 1;
-            }
-            None if found => {}
-            None => return Ok(()),
-        }
+fn new_manifest(id: &RepoId, format: ObjectFormat, revision: u64) -> Manifest {
+    Manifest {
+        format_version: WAL_FORMAT_VERSION_STORAGE,
+        repo: id.to_string(),
+        object_format: format.as_str().to_string(),
+        updated_at: Some(walgit_proto::time::now()),
+        writer: crate::handle::instance_id(),
+        revision,
+        storage_id: uuid::Uuid::new_v4().simple().to_string(),
+        ..Default::default()
     }
 }
 

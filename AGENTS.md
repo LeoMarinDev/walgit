@@ -132,6 +132,8 @@ machines whose "disk" is 20 GiB of tmpfs, next to a long tail of small repositor
 ## 2. The WAL — source of truth, and how we squeeze value out of it
 
 ### 2.1 Objects and the commit point (`repos/<owner>/<repo>/…`)
+`manifest.pb` is directly below the name. Each other object of a repository with a storage ID is in
+`repos/<owner>/<repo>/storage/<id>/` (D71). A repository from before D71 has all its objects below the name.
 | Object | Role |
 |---|---|
 | `manifest.pb` | Tiny, **CAS-rewritten**: `head_seq`, live pack set `PackRef[]` (checksum, sizes, tier, has_rev/bitmap), log segments, checkpoint pointer, settings inline, `revision`, `updated_at`. **The linearization point.** Nothing is visible before its CAS; everything after is idempotent and replayable. |
@@ -311,6 +313,7 @@ Unrelated constraints remain in force. The current design target and migration g
   `accel_target` gives an edge a URL (+ bearer on GCS, presigned on S3) to fetch an object itself.
 - **D4** protobuf on the wire and in the bucket; schema versioned, append-only.
 - **D5** Repo identity `<owner>/<repo>[.git]`, prefix `repos/<o>/<r>/`, creation = CAS create of the manifest.
+  The place of the objects and the delete: D71.
 - **D6** Manifest CAS is the only commit point. **D7** No node identity, no elections; leases for exclusivity.
 - **D8** `walgit.toml` only (+ `WALGIT__` env overrides). **D9** One binary, roles by config (`serve`,
   `maintain`, `events`; `maintain` includes compaction and bundles).
@@ -328,7 +331,7 @@ Unrelated constraints remain in force. The current design target and migration g
 - **D15** Repo-scoped API lives at `/{o}/{r}/api/…` (refs, resolve, tree, blob, commits, commit, overview, ops,
   tasks, policy, settings) so the repository prefix determines placement. The browser lane is
   `/{o}/{r}/api-browser/…`; `/api/v1` is non-repository discovery, identity and owner listing. No aliases.
-- **D16** Push authorization is a per-repo **rule language** at `repos/<o>/<r>/policy.json` (`docs/POLICY.md`).
+- **D16** Push authorization is a per-repo **rule language** in `policy.json` with its objects (`docs/POLICY.md`).
   Envelope `version` + `groups` + `rules`; `protect` = AND. Empty/missing = anyone with write may move any ref
   (unless the host has a baseline: *host baseline push policy*, below).
 - **D17 (historical; superseded by D42)** `bundles.require` refuses only **unbounded** zero-have fetches (no `deepen*`, no `filter`): that is a
@@ -626,8 +629,8 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Readiness.** `packs_evicted` is in the state file before the first delete, and `packs_ready()` is false
     while it is set. An object sync reads it again under its read guard. A pass only tries its locks (D19).
     A pack without its index is not installed, and an object sync downloads it again.
-  - **Waits.** The stop of the server waits for a running pass. An `open` waits for a running `delete` of the same
-    name.
+  - **Waits.** The stop of the server waits for a running pass. A `create` waits for a running
+    removal of the same name, and an `open` does not (D71).
   - **A followed repository (D33) keeps its packs** while its rounds come more often than `evict_idle_after`,
     because each round does an object sync for the next fetch.
   - **Size.** A file counts with its length, not with its used blocks: a running download counts with its full
@@ -781,12 +784,29 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   part copy and the end of a multipart upload. Three attempts of 30 s let the heartbeat after a failed one end before
   `packs.lease_ttl`. The result of such a write is unknown: the manifest CAS and the leases read back what is stored.
   A delete repeats only after an answer, because a late first DELETE could remove a newer object.
-  The delete of a repository must not stop there: nothing finds its objects after the manifest is gone. It reads the
-  manifest after a lost answer, and it lists the objects again before it repeats a delete. One task owns it, so it
-  also continues when its client goes away. A stop of the process still leaves the objects.
+  The delete of a repository continues after a lost answer: it reads the manifest again, and it lists the objects
+  again before it repeats a delete. One task owns the removal, so it also continues when its client goes away. D71
+  covers a stop of the process.
   - **Rejected.** A repeat of each delete without a version: the manifest and the policy have none. A limit for the
     total time of an attempt: it ends a slow upload that makes progress. Only the check of the SDK: see above.
     Configuration keys: the 30 s depend on the time of a lease.
+- **D71 (2026-12-28): Each repository has its own storage folder.** The name was also the place of the objects. A late
+  delete could thus remove objects of the next repository with the same name, and a stop during a delete left objects
+  that nothing could find. A create now makes a random storage ID, and all objects except `manifest.pb` are in
+  `storage/<id>/`. The local directory is `<repo>@<id>.git`, and the caches use the ID in their keys.
+  - **Delete.** One CAS replaces the manifest with a deleted entry that lists the IDs to remove. Then the server
+    removes these objects and empties the list. The entry stays. A repeated delete finishes a stopped removal, and a
+    create or a direct import finishes it before its own CAS. A live manifest thus never exists beside old objects of
+    a listed ID. A write without a CAS that ends after the last listing can leave an object in the old folder.
+  - **Other servers.** The next freshness check of an open handle gives 404 after a delete, and one 503 if the name
+    has a new repository. A clone in progress keeps its local files until it ends.
+  - **Check.** `Walgit-Storage-Id` is in the answer of a create and of `GET …/api/settings`. A DELETE with
+    `?storage_id=<id>` gives 412 if the name has another repository. `none` names a repository without an ID.
+  - **Versions.** A new repository and a deleted entry have `format_version` 1002. An older binary refuses to open
+    them. Do not run an older server or import together with this version: its delete does not know the folders.
+    Existing repositories stay at their place and keep their format.
+  - **Rejected.** A DELETE of the entry after the removal: S3 has no conditional DELETE, so a late one could remove
+    the manifest of a new repository. A migration of existing repositories: they work without one.
 
 ## 5. Working rules
 

@@ -2132,7 +2132,8 @@ async fn a_fetch_gets_the_history_and_only_the_selected_contents() {
     assert_eq!(saved.paths, Vec::<String>::new());
     assert_eq!(objects(&handle), reachable(&src, &[&src.c3], &absent));
     assert_eq!(ref_at(&handle, MAIN).as_ref(), Some(&src.c3));
-    assert_eq!(handle.manifest().format_version, 1001);
+    assert_eq!(handle.manifest().format_version, 1002);
+    assert!(handle.manifest().absent_blobs.is_some());
     let log = step("read log", server.read_log("o", "r")).await.unwrap();
     assert_eq!(log.len(), 1);
     assert_eq!(value["seq"], log[0].seq);
@@ -2163,7 +2164,7 @@ async fn a_fetch_gets_the_history_and_only_the_selected_contents() {
     let push = ["push", "-q", &server.repo_url("o", "plain"), &spec];
     git(src.dir.path(), &push, "");
     let plain = open(&server, "plain").await;
-    assert_eq!(plain.manifest().format_version, 1);
+    assert_eq!(plain.manifest().format_version, 1002);
     assert_eq!(plain.manifest().absent_blobs, None);
     assert_eq!(objects(&plain), reachable(&src, &[&src.c3], &[]));
 }
@@ -5114,7 +5115,7 @@ async fn a_push_without_a_record_stores_the_received_bytes() {
     assert!(report.contains(&format!("ok {WS}")), "{report}");
     drop(step("sync", handle.sync()).await.unwrap());
     let manifest = handle.manifest();
-    assert_eq!((manifest.format_version, manifest.packs.len()), (1, 1));
+    assert_eq!((manifest.format_version, manifest.packs.len()), (1002, 1));
     assert!(manifest.absent_blobs.is_none());
     let checksum = ObjectId::from_bytes_or_panic(&pack[pack.len() - 20..]);
     assert_eq!(manifest.packs[0].checksum, checksum.to_string());

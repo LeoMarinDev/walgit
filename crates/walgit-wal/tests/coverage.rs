@@ -43,6 +43,13 @@ async fn seed(store: &Arc<MemoryStore>, manifest: &Manifest) {
         .await
         .unwrap();
 }
+/// The folder of the objects of the committed repository.
+async fn folder(store: &Arc<MemoryStore>) -> String {
+    let key = format!("{}manifest.pb", id().store_prefix());
+    let (_, bytes) = store.get_bytes(&key).await.unwrap().unwrap();
+    let manifest = Manifest::decode(bytes.as_ref()).unwrap();
+    format!("{}storage/{}/", id().store_prefix(), manifest.storage_id)
+}
 async fn fresh(store: &Arc<MemoryStore>, cfg: Config) -> Arc<RepoHandle> {
     Registry::new(store.clone(), Arc::new(cfg))
         .open(&id())
@@ -129,7 +136,7 @@ async fn real_pack(store: &Arc<MemoryStore>, blobs: &[&str]) -> PackRef {
     for (ext, bytes) in [("pack", pack), ("idx", index)] {
         store
             .put_bytes(
-                &format!("{}wal/{checksum}.{ext}", id().store_prefix()),
+                &format!("{}wal/{checksum}.{ext}", folder(store).await),
                 bytes,
                 PutMode::Overwrite,
             )
@@ -157,7 +164,7 @@ async fn seed_refs(store: &Arc<MemoryStore>, mut manifest: Manifest, refs: Vec<R
     let refs_key = format!("checkpoints/{seq}/refs.pb");
     store
         .put_bytes(
-            &format!("{}{refs_key}", id().store_prefix()),
+            &format!("{}{refs_key}", folder(store).await),
             snapshot.encode_to_vec(),
             PutMode::Create,
         )
@@ -376,7 +383,7 @@ async fn committed_manifest(store: &Arc<MemoryStore>) -> Manifest {
     for segment in &committed.log_segments {
         assert!(
             store
-                .get_bytes(&format!("{}{}", id().store_prefix(), segment.key))
+                .get_bytes(&format!("{}{}", folder(store).await, segment.key))
                 .await
                 .unwrap()
                 .is_some(),
@@ -657,7 +664,7 @@ async fn land(
     let segment = walgit_proto::keys::log_segment_key(manifest.head_seq + 1);
     store
         .put_bytes(
-            &format!("{}{segment}", id().store_prefix()),
+            &format!("{}{segment}", folder(store).await),
             b"foreign".to_vec(),
             PutMode::Create,
         )
@@ -1019,7 +1026,7 @@ async fn exact_snapshot_is_not_authority_until_cas_and_corruption_is_rejected() 
     assert_eq!(second.manifest().packs[0].group_coverages.len(), 1);
     store
         .put_bytes(
-            &format!("{}{}", id().store_prefix(), snapshot.key()),
+            &format!("{}{}", folder(&store).await, snapshot.key()),
             b"corrupt".to_vec(),
             PutMode::Overwrite,
         )
@@ -1146,7 +1153,7 @@ async fn old_checkpoint_uses_its_committed_custom_key_including_sha256_placehold
     ] {
         store
             .put_bytes(
-                &format!("{}{key}", id().store_prefix()),
+                &format!("{}{key}", folder(&store).await),
                 bytes,
                 PutMode::Create,
             )

@@ -207,7 +207,18 @@ impl RepoId {
 
     /// `<root>/<owner>/<name>.git` — the on-disk bare repo path.
     pub fn local_dir(&self, root: &Path) -> PathBuf {
-        root.join(&self.owner).join(format!("{}.git", self.name))
+        self.storage_dir(root, "")
+    }
+
+    /// The bare repo path for one storage ID: `<root>/<owner>/<name>@<id>.git`, or
+    /// [`Self::local_dir`] for an empty ID. A name cannot contain `@`.
+    pub fn storage_dir(&self, root: &Path, storage_id: &str) -> PathBuf {
+        let name = if storage_id.is_empty() {
+            format!("{}.git", self.name)
+        } else {
+            format!("{}@{storage_id}.git", self.name)
+        };
+        root.join(&self.owner).join(name)
     }
 }
 
@@ -646,7 +657,17 @@ fn remove_if_present(path: &Path) -> Result<(), GitError> {
 impl LocalRepo {
     /// Create a bare repo at `<root>/<owner>/<name>.git`.
     pub fn init(root: &Path, id: &RepoId, format: ObjectFormat) -> Result<Self, GitError> {
-        let path = id.local_dir(root);
+        Self::init_storage(root, id, "", format)
+    }
+
+    /// Like [`Self::init`], at the path of a storage ID.
+    pub fn init_storage(
+        root: &Path,
+        id: &RepoId,
+        storage_id: &str,
+        format: ObjectFormat,
+    ) -> Result<Self, GitError> {
+        let path = id.storage_dir(root, storage_id);
         std::fs::create_dir_all(path.parent().unwrap_or(root)).map_err(GitError::Io)?;
         // `git init` reads a `config` that is there already.
         check_configuration(&path)?;
@@ -700,7 +721,16 @@ impl LocalRepo {
 
     /// Open an existing bare repo. Returns `Ok(None)` if it does not exist.
     pub fn open(root: &Path, id: &RepoId) -> Result<Option<Self>, GitError> {
-        let path = id.local_dir(root);
+        Self::open_storage(root, id, "")
+    }
+
+    /// Like [`Self::open`], at the path of a storage ID.
+    pub fn open_storage(
+        root: &Path,
+        id: &RepoId,
+        storage_id: &str,
+    ) -> Result<Option<Self>, GitError> {
+        let path = id.storage_dir(root, storage_id);
         if !path.is_dir() || !path.join("HEAD").exists() {
             return Ok(None);
         }

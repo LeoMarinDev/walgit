@@ -364,6 +364,8 @@ fn watch_body(
 pub struct Prefixed {
     inner: DynStore,
     prefix: Arc<str>,
+    /// The place of `manifest.pb`, if it is not `prefix`.
+    root: Option<Arc<str>>,
     watch: Option<ReadWatch>,
 }
 
@@ -374,6 +376,7 @@ impl Prefixed {
         Prefixed {
             inner,
             prefix,
+            root: None,
             watch: None,
         }
     }
@@ -391,6 +394,22 @@ impl Prefixed {
             ..self.clone()
         }
     }
+    /// The same repository with its objects in the folder of `id`. `manifest.pb`
+    /// stays at the name. An empty `id` changes nothing.
+    #[must_use]
+    pub fn with_storage(&self, id: &str) -> Self {
+        debug_assert!(self.root.is_none());
+        if id.is_empty() {
+            return self.clone();
+        }
+        let folder = format!("{}{}{id}/", self.prefix, walgit_proto::keys::STORAGE_DIR);
+        Prefixed {
+            prefix: folder.into(),
+            root: Some(self.prefix.clone()),
+            ..self.clone()
+        }
+    }
+    /// The place of the objects.
     pub fn prefix(&self) -> &str {
         &self.prefix
     }
@@ -398,13 +417,19 @@ impl Prefixed {
         &self.inner
     }
     fn full(&self, key: &str) -> String {
-        let mut s = String::with_capacity(self.prefix.len() + key.len());
-        s.push_str(&self.prefix);
+        let prefix = match &self.root {
+            Some(root) if key == walgit_proto::keys::MANIFEST => root,
+            _ => &self.prefix,
+        };
+        let mut s = String::with_capacity(prefix.len() + key.len());
+        s.push_str(prefix);
         s.push_str(key);
         s
     }
     fn strip(&self, mut meta: ObjectMeta) -> ObjectMeta {
-        if let Some(rest) = meta.key.strip_prefix(&*self.prefix) {
+        let in_folder = meta.key.strip_prefix(&*self.prefix);
+        let at_name = || meta.key.strip_prefix(&**self.root.as_ref()?);
+        if let Some(rest) = in_folder.or_else(at_name) {
             meta.key = rest.to_owned();
         }
         meta
@@ -742,5 +767,46 @@ pub async fn open_store(cfg: &walgit_config::Config) -> anyhow::Result<DynStore>
         Ok(inner)
     } else {
         Ok(Arc::new(Prefixed::new(inner, prefix)))
+    }
+}
+
+#[cfg(test)]
+mod prefixed_tests {
+    use super::*;
+    use futures::TryStreamExt as _;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    async fn keys(store: &dyn ObjectStore, prefix: &str) -> Vec<String> {
+        let all: Vec<_> = store.list(prefix, None).try_collect().await.unwrap();
+        all.into_iter().map(|meta| meta.key).collect()
+    }
+
+    /// Each operation sends `manifest.pb` to the name, and each other key to the folder.
+    #[tokio::test]
+    async fn a_storage_id_moves_each_key_but_the_manifest() {
+        for (id, folder) in [("", String::new()), (ID, format!("storage/{ID}/"))] {
+            let truth = memory::MemoryStore::shared();
+            let store = Prefixed::new(truth.clone(), "repos/o/r/").with_storage(id);
+            assert_eq!(store.prefix(), format!("repos/o/r/{folder}"));
+            for (key, place) in [("manifest.pb", ""), ("log/1", folder.as_str())] {
+                let full = format!("repos/o/r/{place}{key}");
+                let put = store.put_bytes(key, b"x".to_vec(), PutMode::Create).await;
+                assert_eq!(put.unwrap().key, key);
+                assert!(truth.head(&full).await.unwrap().is_some(), "{full}");
+                assert_eq!(store.head(key).await.unwrap().unwrap().key, key);
+                let (meta, bytes) = store.get_bytes(key).await.unwrap().unwrap();
+                assert_eq!((meta.key.as_str(), bytes.as_ref()), (key, &b"x"[..]));
+            }
+            let listed = keys(&store, "").await;
+            let manifest = id.is_empty().then_some("manifest.pb");
+            let expected: Vec<_> = std::iter::once("log/1").chain(manifest).collect();
+            assert_eq!(listed, expected);
+            assert_eq!(store.list_prefixes("").await.unwrap(), ["log/"]);
+            for key in ["manifest.pb", "log/1"] {
+                store.delete(key, None).await.unwrap();
+            }
+            assert!(keys(truth.as_ref(), "").await.is_empty(), "{folder}");
+        }
     }
 }

@@ -61,11 +61,20 @@ message Manifest {
   // Exact committed download history; no time or count expiry.
   repeated RetiredPack retired_packs = 13;
   // D50: the blobs that this repository permits to be absent. Present if and
-  // only if format_version is 1001.
+  // only if format_version is 1001. Format 1002 permits both.
   AbsentBlobsRef absent_blobs = 1001;
   // The requests for a base rebuild and their results. Absent before the first
   // request. An older writer drops this field.
   BaseRebuild base_rebuild = 1002;
+  // The folder of the objects: `storage/<storage_id>/` below the name. Empty for
+  // a repository without a folder: its objects are directly below the name.
+  string storage_id = 1003;
+  // Storage IDs of deleted repositories with this name that can still have
+  // objects. An empty string is the place directly below the name.
+  repeated string removed_storage = 1004;
+  // Not empty: the repository is deleted. A random UUID, because a store can
+  // make the version of an object from its content.
+  string deleted = 1005;
 }
 
 // Each number is a `Manifest.revision` and only increases, so a client finds

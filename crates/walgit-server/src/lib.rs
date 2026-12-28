@@ -465,7 +465,7 @@ pub(crate) async fn dispatch_route(
                 lfs::verify(st, route, &headers, bytes).await
             }
             (&Method::PUT, "") => admin::create(st, route, &headers, &query).await,
-            (&Method::DELETE, "") => admin::delete(st, route, &headers).await,
+            (&Method::DELETE, "") => admin::delete(st, route, &headers, &query).await,
             // Admin routes reach here only through `/{o}/{r}/api[-browser]/…` (web::v1).
             (&Method::GET, "policy") => policy::http_get(st, route, &headers).await,
             (&Method::GET, "policy/effective") => {

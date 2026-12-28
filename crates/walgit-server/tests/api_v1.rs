@@ -681,3 +681,65 @@ async fn lfs_upload_batch_requires_write_and_rejects_unknown_operations() -> Tes
     assert!(wrong.is_empty(), "{wrong:?}");
     Ok(())
 }
+
+/// The answers for a full commit ID come from a cache that no push changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_warm_cache_shows_no_content_of_a_deleted_repository() -> TestResult {
+    let (first, second) = Server::start_pair().await?;
+    first.put_repo("o", "r").await?;
+    let head = fixture(&first)?;
+    let paths = [
+        format!("/o/r/api/commit/{head}"),
+        format!("/o/r/api/commits?ref={head}"),
+        format!("/o/r/api/tree/{head}"),
+        format!("/o/r/api/blob/{head}/README.md"),
+    ];
+    for path in &paths {
+        // The second answer comes from the cache.
+        for _ in 0..2 {
+            json(&second, path).await?;
+        }
+    }
+    let url = format!("{}/o/r/api", first.base_url);
+    let deleted = reqwest::Client::new().delete(url).send().await?;
+    assert_eq!(deleted.status(), 204);
+    for path in &paths {
+        let (status, text, _) = req(&second, reqwest::Method::GET, path, &[]).await?;
+        assert_eq!(status, 404, "{path}: {text}");
+    }
+
+    first.put_repo("o", "r").await?;
+    for server in [&first, &second] {
+        for path in &paths {
+            let (mut status, mut text, _) = req(server, reqwest::Method::GET, path, &[]).await?;
+            if status == 503 {
+                (status, text, _) = req(server, reqwest::Method::GET, path, &[]).await?;
+            }
+            assert_eq!(status, 404, "{path}: {text}");
+        }
+    }
+    Ok(())
+}
+
+/// The second server never saw the delete: its first request after the create has the
+/// handle of the deleted repository and a warm cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_warm_cache_shows_no_old_content_below_a_new_repository() -> TestResult {
+    let (first, second) = Server::start_pair().await?;
+    first.put_repo("o", "r").await?;
+    let head = fixture(&first)?;
+    let path = format!("/o/r/api/blob/{head}/README.md");
+    json(&second, &path).await?;
+    let url = format!("{}/o/r/api", first.base_url);
+    let deleted = reqwest::Client::new().delete(url).send().await?;
+    assert_eq!(deleted.status(), 204);
+    first.put_repo("o", "r").await?;
+    let mut last = reqwest::StatusCode::OK;
+    for _ in 0..3 {
+        let (status, text, _) = req(&second, reqwest::Method::GET, &path, &[]).await?;
+        assert!(status == 404 || status == 503, "{status}: {text}");
+        last = status;
+    }
+    assert_eq!(last, 404);
+    Ok(())
+}

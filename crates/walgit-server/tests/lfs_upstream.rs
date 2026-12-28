@@ -117,6 +117,8 @@ async fn upstream_objects_are_present_for_upload_and_streamed_then_persisted_for
     let upstream = format!("{mock_base}/lfs");
     let server = Server::start_with_tweak(move |c| c.upstream.lfs = Some(upstream)).await?;
     server.put_repo("o", "r").await?;
+    let id = walgit_git::RepoId::new("o", "r")?;
+    let handle = server.state.registry.open(&id).await?;
     let client = reqwest::Client::new();
     let batch_url = format!("{}/o/r.git/info/lfs/objects/batch", server.base_url);
     let unknown = "0".repeat(64);
@@ -188,7 +190,7 @@ async fn upstream_objects_are_present_for_upload_and_streamed_then_persisted_for
     assert_eq!(mock.downloads.load(Ordering::SeqCst), 1);
 
     // … and persists into the store (bounded wait: the put runs after the stream ends).
-    let key = format!("repos/o/r/{}", keys::lfs_key(&mock.oid));
+    let key = format!("{}{}", handle.store().prefix(), keys::lfs_key(&mock.oid));
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while !server.store.exists(&key).await.unwrap_or(false) {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

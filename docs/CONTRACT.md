@@ -16,7 +16,7 @@ Read `AGENTS.md` first (design §1–§2, decisions §3; the original layout/pha
 ## Existing (do not rewrite; extend only)
 - `walgit-proto`: prost types from `proto/walgit/v1/wal.proto` (Manifest, LogSegmentRef, LogEntry, PackRef,
   RefTransaction/RefUpdate, Checkpoint(+Ref), RefSnapshot/Ref, Lease, BundleList/BundleEntry); `keys::*`;
-  `frame::{encode_entries,decode_entries}` (uvarint-framed log encoding); `time::*`; `keys::POLICY` / `policy_key` (`policy.json` rule language, `docs/POLICY.md`).
+  `frame::{encode_entries,decode_entries}` (uvarint-framed log encoding); `time::*`; `keys::POLICY` (`policy.json` rule language, `docs/POLICY.md`); `keys::STORAGE_DIR`.
 - `walgit-store`: `ObjectStore` trait (`Version` opaque CAS token, `GetOptions{if_none_match,if_match,range}`,
   `GetResult::{NotModified,Object}`, `PutMode::{Overwrite,Create,Update(Version)}`, `PutBody::{Bytes,Stream,File}`,
   `PutOptions`, `StoreError::{NotFound,PreconditionFailed{current},Conflict,Retryable,InvalidArgument,Other}`,
@@ -33,7 +33,8 @@ Read `AGENTS.md` first (design §1–§2, decisions §3; the original layout/pha
 pub struct RepoId { owner: String, name: String }
 // FromStr("owner/name" | "owner/name.git"), Display "owner/name". Validation: each part ASCII [A-Za-z0-9._-],
 // no leading '.', not "..", 1..=100 chars. fn owner(), name(), store_prefix() (walgit_proto::keys::repo_prefix),
-// local_dir(root:&Path)->PathBuf (= root/owner/name.git).
+// local_dir(root:&Path)->PathBuf (= root/owner/name.git), storage_dir(root, storage_id) (= root/owner/name@<id>.git;
+// an empty ID gives local_dir).
 pub enum ObjectFormat { Sha1, Sha256 } // From<walgit_config::ObjectFormat>, <-> gix_hash::Kind, as_str()
 
 /// Bare git repo on local disk in standard layout (objects/pack/*.{pack,idx}, loose refs + packed-refs, HEAD,
@@ -292,18 +293,26 @@ for gcs when `WALGIT_TEST_GCS_BUCKET` set.
 pub struct Registry;   // one per process: DynStore + Arc<Config> + cache_root; DashMap<RepoId, Arc<RepoHandle>>
 impl Registry {
   pub fn new(store: DynStore, cfg: Arc<walgit_config::Config>) -> Arc<Self>;
-  /// Open existing (materialize local copy lazily). Err(WalError::NotFound) if manifest.pb absent.
+  /// Open existing (materialize local copy lazily). Err(WalError::NotFound) if manifest.pb is absent or
+  /// a deleted entry. Does not wait for the removal of a deleted repository.
   pub async fn open(&self, id: &RepoId) -> Result<Arc<RepoHandle>, WalError>;
-  /// CAS-create manifest.pb (PutMode::Create). Err(WalError::AlreadyExists).
+  /// CAS-create manifest.pb with a new storage ID. Err(WalError::AlreadyExists). Over a deleted entry, it first removes
+  /// the objects that the entry lists. An open handle is the answer only after a freshness check.
   pub async fn create(&self, id: &RepoId, format: ObjectFormat) -> Result<Arc<RepoHandle>, WalError>;
   pub async fn open_or_create(&self, id: &RepoId, format: ObjectFormat) -> Result<Arc<RepoHandle>, WalError>;
-  pub async fn list(&self) -> Result<Vec<RepoId>, WalError>;   // list "repos/" prefix (delimiter-less scan is ok v1)
+  pub async fn list(&self) -> Result<Vec<RepoId>, WalError>;   // delimited listings, then a GET of each manifest.pb; no deleted entries
+  /// Replace manifest.pb with a deleted entry (CAS), then remove the objects that it lists. A repeat continues a stopped
+  /// removal. Err(NotFound) if nothing is left to remove.
+  pub async fn delete(&self, id: &RepoId) -> Result<(), WalError>;
+  /// The same, only for the repository with this storage ID ("" = without one). Err(StorageMismatch) for another live
+  /// repository; nothing changes then.
+  pub async fn delete_if(&self, id: &RepoId, storage_id: Option<&str>) -> Result<(), WalError>;
   pub fn store(&self) -> &DynStore; pub fn config(&self) -> &Arc<Config>;
   /// One pass of the cache cleanup. Above the target (cache.max_bytes, or the watermark in disk mode) it deletes
   /// directories that no request opened, then the packs of repositories without an object access for
   /// evict_idle_after, the oldest first. Refs, state and handle stay. The limit is soft: a repository in use
   /// keeps its packs. Here max_bytes = 0 is the target 0; the loop of the server does not start with it.
-  /// The stop of the server waits for a running pass. An open waits for a running delete of the same name.
+  /// The stop of the server waits for a running pass. A create waits for a running removal of the same name.
   pub async fn evict_idle(&self) -> Result<EvictReport, WalError>;
 }
 pub struct EvictReport {
@@ -318,7 +327,7 @@ pub struct RepoHandle;
 impl RepoHandle {
   pub fn id(&self) -> &RepoId;
   pub fn local(&self) -> &LocalRepo;
-  pub fn store(&self) -> &Prefixed;                       // repo-scoped
+  pub fn store(&self) -> &Prefixed;                       // manifest.pb at the name, all other keys in the storage folder
   pub fn manifest(&self) -> Arc<walgit_proto::v1::Manifest>;   // last known
   pub fn manifest_version(&self) -> Option<Version>;
   /// Freshness check (conditional GET on manifest.pb; honors wal.freshness_ttl) + catch-up (download new
@@ -369,7 +378,7 @@ pub struct AbsentRecord { pub object_format: String, pub blobs: Arc<AbsentSet>, 
 /// `base` is the manifest from which the caller calculated `record`.
 pub struct AbsentUpdate; impl AbsentUpdate { pub fn new(base: &Manifest, record: AbsentRecord) -> Self; }
 /// AbsentConflict: the record changed since that manifest. Nothing landed: sync, load, calculate again, retry.
-pub enum WalError { NotFound, AlreadyExists, RefConflict{name, expected, actual}, AbsentConflict, Store(StoreError),
+pub enum WalError { NotFound, AlreadyExists, Replaced /* the name has a new repository */, StorageMismatch, RefConflict{name, expected, actual}, AbsentConflict, Store(StoreError),
                     Coord(CoordError), Git(GitError), Corrupt(String), Invalid(String), Retry{attempts},
                     CommitUnknown(String), Io(std::io::Error), TooLarge{bytes, max} }
 pub enum RefError { NonFastForward, Conflict{expected,actual}, Rejected(String), Missing }
@@ -390,7 +399,8 @@ pub async fn serve(state: Arc<AppState>, shutdown: impl Future<Output=()> + Send
 //     arguments. A larger request gets a pkt-line ERR with status 200.
 //   GET  /HEAD  GET /objects/info/packs (404 unless dumb enabled)
 //   POST /info/lfs/objects/batch  PUT/GET /info/lfs/objects/{oid}  POST /info/lfs/verify
-//   PUT  /  (create repo, write permission)   DELETE / (write permission)
+//   PUT  /  (create repo, write permission; 201 has Walgit-Storage-Id)
+//   DELETE /[?storage_id=<id>|none]  (admin permission; 412 for another repository, 400 for a malformed value)
 // Non-repo: GET /healthz /readyz /metrics ; GET / (list repos, text/plain)
 // Auth: verified Google identity; writes require write permission. Sync level depends on the endpoint
 // (Refs, Serve, Full, or Objects; AGENTS.md §2.3).

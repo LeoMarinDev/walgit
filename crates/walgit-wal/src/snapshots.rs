@@ -45,11 +45,13 @@ impl CoverageSnapshot {
 
 /// Reject unsupported durable formats instead of guessing their meaning. This
 /// cannot fence an older binary that never enforced `format_version`.
+/// A deleted entry with a correct format gives [`WalError::NotFound`].
 pub fn validate_manifest(manifest: &Manifest) -> Result<(), WalError> {
     let format = manifest.format_version;
     let expects_absent = match format {
         walgit_proto::WAL_FORMAT_VERSION => false,
         walgit_proto::WAL_FORMAT_VERSION_ABSENT => true,
+        walgit_proto::WAL_FORMAT_VERSION_STORAGE => manifest.absent_blobs.is_some(),
         _ => {
             return Err(WalError::Corrupt(format!(
                 "unsupported manifest format {format}"
@@ -61,6 +63,7 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), WalError> {
             "manifest format {format} disagrees with its absent-blob descriptor"
         )));
     }
+    validate_storage(manifest)?;
     if !matches!(manifest.object_format.as_str(), "sha1" | "sha256") {
         return Err(WalError::Corrupt(
             "unsupported manifest object format".into(),
@@ -73,7 +76,46 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), WalError> {
             "invalid committed checkpoint descriptor".into(),
         ));
     }
-    Ok(())
+    if manifest.deleted.is_empty() {
+        Ok(())
+    } else {
+        Err(WalError::NotFound)
+    }
+}
+
+/// An ID is a part of a store key and of a local path, so its form is a safety check.
+pub fn is_storage_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_storage(manifest: &Manifest) -> Result<(), WalError> {
+    let (id, removed) = (&manifest.storage_id, &manifest.removed_storage);
+    let valid = if manifest.format_version != walgit_proto::WAL_FORMAT_VERSION_STORAGE {
+        id.is_empty() && removed.is_empty() && manifest.deleted.is_empty()
+    } else if manifest.deleted.is_empty() {
+        is_storage_id(id)
+    } else {
+        id.is_empty()
+            && manifest.absent_blobs.is_none()
+            && uuid::Uuid::parse_str(&manifest.deleted).is_ok()
+    };
+    if valid && removed.iter().all(|r| r.is_empty() || is_storage_id(r)) {
+        return Ok(());
+    }
+    Err(WalError::Corrupt(
+        "the storage fields of the manifest are not valid".into(),
+    ))
+}
+
+/// [`validate_manifest`] for a reader that belongs to one storage ID. The manifest of
+/// another repository with the same name gives [`WalError::Replaced`].
+pub(crate) fn check_manifest(manifest: &Manifest, storage_id: &str) -> Result<(), WalError> {
+    validate_manifest(manifest)?;
+    if manifest.storage_id == storage_id {
+        Ok(())
+    } else {
+        Err(WalError::Replaced)
+    }
 }
 
 pub(crate) async fn put_snapshot(
@@ -324,5 +366,86 @@ impl RepoHandle {
             return checkpoint_snapshot(&self.store, cp, &manifest.object_format).await;
         }
         crate::log_reader::refs_at_seq(self, seq).await
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+    use walgit_proto::{WAL_FORMAT_VERSION_ABSENT, WAL_FORMAT_VERSION_STORAGE};
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    fn manifest(
+        format_version: u32,
+        storage_id: &str,
+        removed: &[&str],
+        deleted: &str,
+    ) -> Manifest {
+        Manifest {
+            format_version,
+            object_format: "sha1".into(),
+            storage_id: storage_id.into(),
+            removed_storage: removed.iter().map(ToString::to_string).collect(),
+            deleted: deleted.into(),
+            ..Default::default()
+        }
+    }
+
+    fn with_absent(mut manifest: Manifest) -> Manifest {
+        manifest.absent_blobs = Some(walgit_proto::v1::AbsentBlobsRef::default());
+        manifest
+    }
+
+    #[test]
+    fn each_kind_of_manifest_has_its_fields() {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let new = WAL_FORMAT_VERSION_STORAGE;
+        let live = [
+            manifest(1, "", &[], ""),
+            with_absent(manifest(WAL_FORMAT_VERSION_ABSENT, "", &[], "")),
+            manifest(new, ID, &[], ""),
+            manifest(new, ID, &["", ID], ""),
+            with_absent(manifest(new, ID, &[], "")),
+        ];
+        for m in live {
+            assert!(validate_manifest(&m).is_ok(), "{m:?}");
+            assert!(check_manifest(&m, &m.storage_id).is_ok());
+            let other = check_manifest(&m, &"f".repeat(32));
+            assert!(matches!(other, Err(WalError::Replaced)), "{other:?}");
+        }
+        for removed in [&[][..], &["", ID]] {
+            let entry = validate_manifest(&manifest(new, "", removed, &uuid));
+            assert!(matches!(entry, Err(WalError::NotFound)), "{entry:?}");
+        }
+        let mut corrupt = vec![
+            manifest(new, "", &[], ""),
+            manifest(new, ID, &[], &uuid),
+            manifest(new, "", &[], "no-uuid"),
+            with_absent(manifest(new, "", &[], &uuid)),
+        ];
+        let upper = ID.to_uppercase();
+        let long = format!("{ID}0");
+        let slash = format!("{}/{}", "a".repeat(15), "a".repeat(16));
+        let parent = format!("../{}", "a".repeat(29));
+        let short = "a".repeat(31);
+        for id in [&upper, &long, &slash, &parent, &short] {
+            corrupt.push(manifest(new, id, &[], ""));
+            corrupt.push(manifest(new, ID, &[id], ""));
+            corrupt.push(manifest(new, "", &[id], &uuid));
+        }
+        for old in [1, WAL_FORMAT_VERSION_ABSENT] {
+            for m in [
+                manifest(old, ID, &[], ""),
+                manifest(old, "", &[""], ""),
+                manifest(old, "", &[], &uuid),
+            ] {
+                corrupt.push(if old == 1 { m } else { with_absent(m) });
+            }
+        }
+        for m in corrupt {
+            let checked = validate_manifest(&m);
+            assert!(matches!(checked, Err(WalError::Corrupt(_))), "{m:?}");
+        }
     }
 }

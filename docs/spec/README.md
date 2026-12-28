@@ -103,8 +103,10 @@ change. Per-submission independence remains covered by BatchPublication and its 
 Small downloads now reject clean early EOF and oversized bodies, with a deterministic failed-download/retry
 test. This does not close the full cold truncated-read readiness boundary. That boundary and
 seal-evidence cooldown remain open. Green model reruns do
-not close either gap. Producer quarantine/import, namespace recreation, resource limits, a distributable
-protected URI client, live backend/edge tests and representative performance measurements are separate gates.
+not close either gap. Producer quarantine/import, resource limits, a distributable protected URI client, live
+backend/edge tests and representative performance measurements are separate gates. Namespace recreation is outside
+the models: each repository has its own storage ID (D71), and Rust tests examine the delete, the create and the stops
+between them (`crates/walgit-wal/tests/wal.rs`). These tests are not a proof.
 No model proves authentication, pack encoding, index hashes or Git wire correctness; real regression tests
 must cover those boundaries. There is no bucket collector in this port: PackCoverage assumes retention,
 MCTrim models a reader-safe collector, and neither proves an unimplemented collector.

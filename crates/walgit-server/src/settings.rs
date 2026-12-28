@@ -29,13 +29,8 @@ fn auth_err(e: crate::auth::AuthError) -> ApiError {
 }
 
 async fn open(st: &AppState, route: &RepoRoute) -> Result<Arc<walgit_wal::RepoHandle>, ApiError> {
-    st.registry.open(&route.id).await.map_err(|e| {
-        if matches!(e, walgit_wal::WalError::NotFound) {
-            ApiError::NotFound(format!("{}", route.id))
-        } else {
-            ApiError::Internal(format!("wal: {e}"))
-        }
-    })
+    let opened = st.registry.open(&route.id).await;
+    opened.map_err(crate::smart::wal_err)
 }
 
 fn ts(t: Option<&prost_types::Timestamp>) -> Option<String> {
@@ -50,9 +45,7 @@ pub async fn http_get(
 ) -> Result<Response, ApiError> {
     let _ = st.auth.require_read(headers).await.map_err(auth_err)?;
     let h = open(st, route).await?;
-    h.sync_refs()
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    h.sync_refs().await.map_err(crate::smart::wal_err)?;
     let body = match h.settings() {
         None => json!({"revision": 0, "toml": "", "author": "", "updated_at": null, "message": ""}),
         Some(s) => {
@@ -62,6 +55,7 @@ pub async fn http_get(
     Ok((
         StatusCode::OK,
         [(axum::http::header::CACHE_CONTROL, "no-store")],
+        crate::admin::storage_header(&h),
         axum::Json(body),
     )
         .into_response())
@@ -74,9 +68,7 @@ pub async fn http_effective(
 ) -> Result<Response, ApiError> {
     let _ = st.auth.require_read(headers).await.map_err(auth_err)?;
     let h = open(st, route).await?;
-    h.sync_refs()
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    h.sync_refs().await.map_err(crate::smart::wal_err)?;
     let text = h
         .validated_effective_config()
         .map_err(|e| ApiError::Internal(e.to_string()))?
@@ -103,9 +95,7 @@ pub async fn http_history(
 ) -> Result<Response, ApiError> {
     let _ = st.auth.require_read(headers).await.map_err(auth_err)?;
     let h = open(st, route).await?;
-    h.sync_refs()
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    h.sync_refs().await.map_err(crate::smart::wal_err)?;
     let m = h.manifest();
     let entries = h
         .read_log(m.min_seq.max(1), None)
@@ -229,9 +219,7 @@ pub async fn http_describe(
 ) -> Result<Response, ApiError> {
     let _ = st.auth.require_read(headers).await.map_err(auth_err)?;
     let h = open(st, route).await?;
-    h.sync_refs()
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    h.sync_refs().await.map_err(crate::smart::wal_err)?;
     let settings = h.settings();
     let effective = h
         .validated_effective_config()
@@ -383,9 +371,7 @@ pub async fn http_policy_dry_run(
 ) -> Result<Response, ApiError> {
     let _ = st.auth.require_read(headers).await.map_err(auth_err)?;
     let h = open(st, route).await?;
-    h.sync_refs()
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    h.sync_refs().await.map_err(crate::smart::wal_err)?;
     let last: usize = query
         .split('&')
         .filter_map(|kv| kv.split_once('='))
@@ -395,7 +381,7 @@ pub async fn http_policy_dry_run(
         .clamp(1, 200);
     let bytes = crate::collect_body(body).await?;
     let policy = if bytes.iter().all(u8::is_ascii_whitespace) {
-        crate::policy::load(&st.store, &route.id)
+        crate::policy::load(h.store())
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?
     } else {

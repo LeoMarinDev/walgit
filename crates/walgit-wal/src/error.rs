@@ -14,6 +14,12 @@ pub enum WalError {
     NotFound,
     #[error("repository already exists")]
     AlreadyExists,
+    /// The name has another repository now. The next `Registry::open` gives it.
+    #[error("the repository was deleted and created again; retry")]
+    Replaced,
+    /// A delete named a storage ID that is not the one of the live repository.
+    #[error("the repository has another storage ID")]
+    StorageMismatch,
     #[error("ref conflict on {name}: expected {expected}, got {actual}")]
     RefConflict {
         name: String,
@@ -82,6 +88,8 @@ pub(crate) fn copy_error(e: &WalError) -> WalError {
     match e {
         WalError::NotFound => WalError::NotFound,
         WalError::AlreadyExists => WalError::AlreadyExists,
+        WalError::Replaced => WalError::Replaced,
+        WalError::StorageMismatch => WalError::StorageMismatch,
         WalError::RefConflict {
             name,
             expected,
@@ -258,6 +266,8 @@ mod tests {
         let mut errors = vec![
             WalError::NotFound,
             WalError::AlreadyExists,
+            WalError::Replaced,
+            WalError::StorageMismatch,
             WalError::RefConflict {
                 name,
                 expected,

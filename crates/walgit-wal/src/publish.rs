@@ -212,6 +212,8 @@ pub(crate) struct LogSlot {
     /// Orphan segments (key, version as observed) whose seqs were burned to
     /// get here; CAS-deleted after our commit.
     pub(crate) burned: Vec<(String, walgit_store::Version)>,
+    /// The storage ID of the repository of this writer.
+    pub(crate) storage_id: String,
 }
 
 pub(crate) enum ClaimOutcome {
@@ -231,13 +233,16 @@ const ORPHAN_GRACE_STEP: std::time::Duration = std::time::Duration::from_millis(
 const MAX_BURN: usize = 8;
 
 /// Unconditional fresh read of the manifest (not the handle's cached view).
-pub(crate) async fn read_manifest_fresh(store: &Prefixed) -> Result<Option<Manifest>, WalError> {
+pub(crate) async fn read_manifest_fresh(
+    store: &Prefixed,
+    storage_id: &str,
+) -> Result<Option<Manifest>, WalError> {
     use walgit_store::ObjectStoreExt;
     match store.get_bytes(keys::MANIFEST).await? {
         Some((_, b)) => {
             let manifest = Manifest::decode(b.as_ref())
                 .map_err(|e| WalError::Corrupt(format!("manifest decode: {e}")))?;
-            crate::validate_manifest(&manifest)?;
+            crate::snapshots::check_manifest(&manifest, storage_id)?;
             Ok(Some(manifest))
         }
         None => Ok(None),
@@ -248,6 +253,7 @@ pub(crate) async fn read_manifest_fresh(store: &Prefixed) -> Result<Option<Manif
 /// starting at `head_seq + 1` (the head this writer synced to).
 pub(crate) async fn claim_log_slot(
     store: &Prefixed,
+    storage_id: &str,
     head_seq: u64,
     mut encode: impl FnMut(u64) -> bytes::Bytes,
 ) -> Result<ClaimOutcome, WalError> {
@@ -281,6 +287,7 @@ pub(crate) async fn claim_log_slot(
                     first_seq: seq,
                     bytes,
                     burned,
+                    storage_id: storage_id.to_owned(),
                 }));
             }
             Err(StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. }) => {}
@@ -289,7 +296,7 @@ pub(crate) async fn claim_log_slot(
         // Somebody wrote log/<seq>.pb. Committed (head moved) or orphan?
         let mut probes = 0u32;
         let orphan_version = loop {
-            let fresh = read_manifest_fresh(store).await?;
+            let fresh = read_manifest_fresh(store, storage_id).await?;
             let fresh_head = fresh.as_ref().map_or(0, |m| m.head_seq);
             if fresh_head >= seq {
                 return Ok(ClaimOutcome::Contended);
@@ -372,7 +379,7 @@ pub(crate) async fn slot_evidence(
     else {
         return Ok(SlotEvidence::Unknown);
     };
-    crate::validate_manifest(&manifest)?;
+    crate::snapshots::check_manifest(&manifest, &slot.storage_id)?;
     if let Some(listed) = manifest.log_segments.iter().find(|s| s.key == slot.key) {
         // The key is referenced: whatever it holds, it is never ours to delete.
         let descriptor =
@@ -807,7 +814,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         }
         .instrument(span.clone());
 
-        let claim = claim_log_slot(&handle.store, head_seq, |first_seq| {
+        let claim = claim_log_slot(&handle.store, &handle.storage_id, head_seq, |first_seq| {
             let (entries, _) = build(first_seq);
             frame::encode_entries(entries.iter())
         })
@@ -864,7 +871,9 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         let new_record = absent.changed().zip(record_seq.map(|(_, seq)| seq));
         if let Some((record, seq)) = new_record {
             updated.absent_blobs = Some(record.descriptor(seq));
-            updated.format_version = walgit_proto::WAL_FORMAT_VERSION_ABSENT;
+            if updated.format_version == walgit_proto::WAL_FORMAT_VERSION {
+                updated.format_version = walgit_proto::WAL_FORMAT_VERSION_ABSENT;
+            }
         }
         let seg_ref = LogSegmentRef {
             key: slot.key.clone(),
@@ -1274,9 +1283,12 @@ pub(crate) async fn publish_compact_classified(
             settings: None,
         };
 
-        let slot = match claim_log_slot(&handle.store, manifest.head_seq, |seq| {
-            frame::encode_entries(std::iter::once(&make_entry(seq)))
-        })
+        let slot = match claim_log_slot(
+            &handle.store,
+            &handle.storage_id,
+            manifest.head_seq,
+            |seq| frame::encode_entries(std::iter::once(&make_entry(seq))),
+        )
         .await?
         {
             ClaimOutcome::Claimed(slot) => slot,
@@ -1621,9 +1633,12 @@ pub(crate) async fn publish_settings_impl(
             settings: Some(settings.clone()),
         };
 
-        let slot = match claim_log_slot(&handle.store, manifest.head_seq, |seq| {
-            frame::encode_entries(std::iter::once(&make_entry(seq)))
-        })
+        let slot = match claim_log_slot(
+            &handle.store,
+            &handle.storage_id,
+            manifest.head_seq,
+            |seq| frame::encode_entries(std::iter::once(&make_entry(seq))),
+        )
         .await?
         {
             ClaimOutcome::Claimed(slot) => slot,
@@ -1727,11 +1742,11 @@ mod claim_tests {
                 ..Default::default()
             }])
         };
-        let ClaimOutcome::Claimed(first) = claim_log_slot(&store, 0, encode).await? else {
+        let ClaimOutcome::Claimed(first) = claim_log_slot(&store, "", 0, encode).await? else {
             anyhow::bail!("uncontended claim expected");
         };
         drop_own_slot(&store, &first).await;
-        let ClaimOutcome::Claimed(second) = claim_log_slot(&store, 0, encode).await? else {
+        let ClaimOutcome::Claimed(second) = claim_log_slot(&store, "", 0, encode).await? else {
             anyhow::bail!("uncontended recreated claim expected");
         };
         assert_ne!(
@@ -1763,6 +1778,46 @@ mod claim_tests {
         Ok(())
     }
 
+    /// The next repository with the name can list the same segment key, sequence and size,
+    /// and the old folder still has the bytes. This is no evidence for the old writer.
+    #[tokio::test]
+    async fn the_manifest_of_the_next_repository_is_no_evidence() -> anyhow::Result<()> {
+        let truth = walgit_store::memory::MemoryStore::shared();
+        let (old, next) = ("a".repeat(32), "b".repeat(32));
+        let store = Prefixed::new(truth, "repos/o/next/").with_storage(&old);
+        let encode = |seq| {
+            frame::encode_entries([&LogEntry {
+                seq,
+                kind: EntryKind::Push as i32,
+                ..Default::default()
+            }])
+        };
+        let ClaimOutcome::Claimed(slot) = claim_log_slot(&store, &old, 0, encode).await? else {
+            anyhow::bail!("uncontended claim expected");
+        };
+        let manifest = Manifest {
+            format_version: walgit_proto::WAL_FORMAT_VERSION_STORAGE,
+            object_format: "sha1".into(),
+            head_seq: 1,
+            min_seq: 1,
+            storage_id: next,
+            log_segments: vec![LogSegmentRef {
+                key: slot.key.clone(),
+                first_seq: 1,
+                last_seq: 1,
+                size: slot.bytes.len() as u64,
+                sealed: true,
+            }],
+            ..Default::default()
+        };
+        store
+            .put_bytes(keys::MANIFEST, manifest.encode_to_vec(), PutMode::Create)
+            .await?;
+        let evidence = slot_evidence(&store, &slot).await;
+        assert!(matches!(evidence, Err(WalError::Replaced)));
+        Ok(())
+    }
+
     /// After a 412 the segment may be dropped only when the fresh manifest proves no committed
     /// manifest ever listed it. A checkpoint folding the log at or past its seq drops segment
     /// descriptors, so an unlisted segment there may still be committed.
@@ -1778,7 +1833,7 @@ mod claim_tests {
             }])
         };
         // Our segment at seq 3, written on a basis of head 2.
-        let ClaimOutcome::Claimed(slot) = claim_log_slot(&store, 2, encode).await? else {
+        let ClaimOutcome::Claimed(slot) = claim_log_slot(&store, "", 2, encode).await? else {
             anyhow::bail!("uncontended claim expected");
         };
         let ours = LogSegmentRef {

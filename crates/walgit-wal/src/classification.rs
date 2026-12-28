@@ -522,22 +522,23 @@ impl RepoHandle {
                 .verify(self, &current, &updated, &view.refs)
                 .await?;
             let at = time::now();
-            let slot = match claim_log_slot(&self.store, current.head_seq, |seq| {
-                let entry = LogEntry {
-                    seq,
-                    kind: EntryKind::Compact as i32,
-                    supersedes: retire.clone(),
-                    created_at: Some(at),
-                    writer: crate::handle::instance_id(),
-                    ..Default::default()
+            let slot =
+                match claim_log_slot(&self.store, &self.storage_id, current.head_seq, |seq| {
+                    let entry = LogEntry {
+                        seq,
+                        kind: EntryKind::Compact as i32,
+                        supersedes: retire.clone(),
+                        created_at: Some(at),
+                        writer: crate::handle::instance_id(),
+                        ..Default::default()
+                    };
+                    frame::encode_entries(std::iter::once(&entry))
+                })
+                .await?
+                {
+                    ClaimOutcome::Claimed(slot) => slot,
+                    ClaimOutcome::Contended => continue,
                 };
-                frame::encode_entries(std::iter::once(&entry))
-            })
-            .await?
-            {
-                ClaimOutcome::Claimed(slot) => slot,
-                ClaimOutcome::Contended => continue,
-            };
             let seq = slot.first_seq;
             for retired in &mut updated.retired_packs {
                 if retire.contains(&retired.checksum)

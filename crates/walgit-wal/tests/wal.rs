@@ -22,7 +22,7 @@ use walgit_git::{IngestOptions, ObjectFormat, RepoId};
 use walgit_proto::v1::{EntryKind, RefTransaction, RefUpdate};
 use walgit_store::ObjectStore;
 use walgit_store::memory::MemoryStore;
-use walgit_wal::Registry;
+use walgit_wal::{Registry, WalError};
 
 use std::io::Write;
 
@@ -668,7 +668,7 @@ async fn test_compact_replays_on_other_registry() {
             store
                 .head(&format!(
                     "{}{}",
-                    id.store_prefix(),
+                    handle2.store().prefix(),
                     walgit_proto::keys::pack_key(&checksum)
                 ))
                 .await
@@ -1048,7 +1048,7 @@ async fn test_serve_level_links_base_from_store_mount() {
     let mounted_pack = mount
         .path()
         .join(handle.config().store_prefix())
-        .join(id.store_prefix())
+        .join(handle.store().prefix())
         .join(walgit_proto::keys::pack_key(&base_hex));
     std::fs::create_dir_all(mounted_pack.parent().unwrap()).unwrap();
     std::fs::copy(handle.local().pack_path(&base.checksum), &mounted_pack).unwrap();
@@ -1629,7 +1629,7 @@ async fn test_annotate_pack_retrofits_commit_graph() {
         store
             .head(&format!(
                 "{}{}",
-                id.store_prefix(),
+                handle.store().prefix(),
                 walgit_proto::keys::commit_graph_key(&pushed.checksum)
             ))
             .await
@@ -2318,7 +2318,7 @@ async fn test_repo_settings_bundle_removal_replays_without_losing_overrides() {
     let mut manifest = walgit_proto::v1::Manifest::decode(bytes.as_ref()).unwrap();
     manifest.settings.as_mut().unwrap().toml = saved.clone();
     let segment = &mut manifest.log_segments[0];
-    let lkey = format!("{}{}", id.store_prefix(), segment.key);
+    let lkey = format!("{}{}", handle.store().prefix(), segment.key);
     let (_, bytes) = store.get_bytes(&lkey).await.unwrap().unwrap();
     let (mut entries, _) = walgit_proto::frame::decode_entries(&bytes).unwrap();
     entries[0].settings.as_mut().unwrap().toml = saved.clone();
@@ -2525,7 +2525,7 @@ async fn test_first_state_time_uses_the_checkpoint_when_early_entries_are_untime
         .iter_mut()
         .find(|s| s.first_seq == 2)
         .unwrap();
-    let lkey = format!("{}{}", id.store_prefix(), seg.key);
+    let lkey = format!("{}{}", handle.store().prefix(), seg.key);
     let (_, bytes) = store.get_bytes(&lkey).await.unwrap().unwrap();
     let (mut entries, _) = walgit_proto::frame::decode_entries(&bytes).unwrap();
     for e in &mut entries {
@@ -2629,7 +2629,7 @@ async fn test_checkpoint_times_come_from_the_object_when_the_ref_has_none() {
         cp.created_at = None;
         cp.first_state_at = None;
         cp.as_of = None;
-        format!("{}{}", id.store_prefix(), cp.key)
+        format!("{}{}", handle.store().prefix(), cp.key)
     };
     store
         .put_bytes(&mkey, m.encode_to_vec(), walgit_store::PutMode::Overwrite)
@@ -3080,8 +3080,9 @@ async fn a_landed_cas_answered_412_keeps_the_commit() {
 /// Every segment the manifest lists exists, and a fresh instance syncs `main` to `tip`.
 async fn assert_intact(truth: &Arc<MemoryStore>, id: &RepoId, what: &str, tip: &str) {
     use walgit_store::ObjectStoreExt;
-    for segment in &truth_manifest(truth, id).await.log_segments {
-        let key = format!("{}{}", id.store_prefix(), segment.key);
+    let manifest = truth_manifest(truth, id).await;
+    for segment in &manifest.log_segments {
+        let key = format!("{}{}", folder(id, &manifest.storage_id), segment.key);
         assert!(
             truth.get_bytes(&key).await.unwrap().is_some(),
             "{what}: manifest lists {} but it is gone",
@@ -3314,6 +3315,11 @@ async fn a_failed_claim_is_not_an_unknown_result() {
     assert_eq!(handle.manifest().head_seq, 0);
 }
 
+/// The folder of the objects of a repository with a storage ID.
+fn folder(id: &RepoId, storage_id: &str) -> String {
+    format!("{}storage/{storage_id}/", id.store_prefix())
+}
+
 /// The manifest as the bucket holds it, read past every link.
 async fn truth_manifest(truth: &MemoryStore, id: &RepoId) -> walgit_proto::v1::Manifest {
     use walgit_store::ObjectStoreExt;
@@ -3363,7 +3369,8 @@ async fn a_landed_cas_folded_before_the_412_is_resolved_stays_unknown() {
     link.heal();
     let landed = truth_manifest(&truth, &id).await;
     assert_eq!(landed.head_seq, 1, "the writer's CAS landed");
-    let segment = format!("{}{}", id.store_prefix(), landed.log_segments[0].key);
+    let segment = &landed.log_segments[0].key;
+    let segment = format!("{}{segment}", folder(&id, &landed.storage_id));
 
     // Meanwhile another instance commits on top and folds the log past seq 1.
     let other_cache = tempfile::tempdir().unwrap();
@@ -3620,28 +3627,44 @@ const STEP: Duration = Duration::from_secs(20);
 async fn repo_behind_a_link(
     cache: &Path,
 ) -> (
-    walgit_store::DynStore,
+    Arc<MemoryStore>,
     Arc<walgit_store::fault::FaultStore>,
     Arc<Registry>,
 ) {
     use walgit_store::{ObjectStoreExt, PutMode};
-    let truth: walgit_store::DynStore = MemoryStore::shared();
+    let truth = MemoryStore::shared();
     let link = walgit_store::fault::FaultStore::new(truth.clone(), "delete", 1);
     let registry = Registry::new(link.clone(), Arc::new(make_config(cache, 0)));
     let id = repo_id("o", "gone");
-    registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+    let handle = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
     for name in ["x/1", "x/2", "x/3"] {
-        let key = format!("{}{name}", id.store_prefix());
+        let key = format!("{}{name}", handle.store().prefix());
         let put = truth.put_bytes(&key, b"x".to_vec(), PutMode::Create);
         put.await.unwrap();
     }
     (truth, link, registry)
 }
 
-async fn objects_left(truth: &walgit_store::DynStore) -> usize {
+/// The keys below the name, with `manifest.pb`.
+async fn keys_left(truth: &Arc<MemoryStore>) -> Vec<String> {
+    let truth: walgit_store::DynStore = truth.clone();
     let prefix = repo_id("o", "gone").store_prefix();
-    let keys = walgit_store::fault::snapshot_keys(truth, &prefix).await;
-    keys.unwrap().len()
+    let keys = walgit_store::fault::snapshot_keys(&truth, &prefix).await;
+    keys.unwrap().into_keys().collect()
+}
+
+async fn objects_left(truth: &Arc<MemoryStore>) -> usize {
+    keys_left(truth).await.len()
+}
+
+/// Wait for work that nobody can await.
+async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let wait = async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    assert!(tokio::time::timeout(STEP, wait).await.is_ok(), "{what}");
 }
 
 #[tokio::test]
@@ -3665,7 +3688,7 @@ async fn a_repo_delete_repeats_an_object_that_is_still_there() {
     second.release();
     let deleted = tokio::time::timeout(STEP, delete).await.unwrap();
     deleted.unwrap().unwrap();
-    assert_eq!(objects_left(&truth).await, 0);
+    assert_eq!(objects_left(&truth).await, 1);
 }
 
 #[tokio::test]
@@ -3681,10 +3704,10 @@ async fn a_repo_delete_continues_after_a_delete_that_landed() {
     let id = repo_id("o", "gone");
     let deleted = tokio::time::timeout(STEP, registry.delete(&id)).await;
     deleted.unwrap().unwrap();
-    assert_eq!(objects_left(&truth).await, 0);
-    // One for each key: a delete that landed is not sent again.
+    assert_eq!(objects_left(&truth).await, 1);
+    // The two writes of the entry and one object: a request that landed is not sent again.
     let lost = &link.stats().err_after;
-    assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 3);
 }
 
 #[tokio::test]
@@ -3692,8 +3715,9 @@ async fn a_repo_delete_that_did_not_start_keeps_the_repo() {
     use walgit_store::fault::FaultPlan;
     let cache = tempfile::tempdir().unwrap();
     let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
-    let first = link.gate_next("delete", "manifest.pb");
-    let delete = tokio::spawn(async move { registry.delete(&repo_id("o", "gone")).await });
+    let first = link.gate_next("put", "manifest.pb");
+    let server = registry.clone();
+    let delete = tokio::spawn(async move { server.delete(&repo_id("o", "gone")).await });
     tokio::time::timeout(STEP, first.entered()).await.unwrap();
     let plan = FaultPlan {
         p_err_before: 1.0,
@@ -3704,11 +3728,13 @@ async fn a_repo_delete_that_did_not_start_keeps_the_repo() {
     first.release();
     let checked = tokio::time::timeout(STEP, read.entered()).await;
     checked.expect("the delete does not read the manifest again");
-    link.heal();
     read.release();
     let deleted = tokio::time::timeout(STEP, delete).await.unwrap();
     assert!(deleted.unwrap().is_err());
+    link.heal();
     assert_eq!(objects_left(&truth).await, 4);
+    let handle = registry.open(&repo_id("o", "gone")).await.unwrap();
+    drop(handle.sync_refs().await.unwrap());
 }
 
 #[tokio::test]
@@ -3716,6 +3742,8 @@ async fn a_repo_delete_continues_without_its_caller() {
     let cache = tempfile::tempdir().unwrap();
     let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
     let id = repo_id("o", "gone");
+    let handle = registry.open(&id).await.unwrap();
+    let dir = handle.local().path().to_path_buf();
     let gate = link.gate_next("delete", "x/2");
     let (first, name) = (registry.clone(), id.clone());
     let caller = tokio::spawn(async move { first.delete(&name).await });
@@ -3723,14 +3751,70 @@ async fn a_repo_delete_continues_without_its_caller() {
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     gate.release();
-    // The second delete waits until the first one ends.
+    // The second delete waits for the removal lock, or it finds an empty list.
     let second = tokio::time::timeout(STEP, registry.delete(&id)).await;
     assert!(matches!(
         second.unwrap(),
-        Err(walgit_wal::WalError::NotFound)
+        Ok(()) | Err(walgit_wal::WalError::NotFound)
     ));
-    assert_eq!(objects_left(&truth).await, 0, "the delete stopped");
-    assert!(!id.local_dir(cache.path()).exists());
+    assert_eq!(objects_left(&truth).await, 1, "the delete stopped");
+    eventually("the local directory stays", async || !dir.exists()).await;
+}
+
+/// Start a delete on a runtime of its own, and stop that runtime at the DELETE of `x/2`.
+fn stop_a_delete(link: &Arc<walgit_store::fault::FaultStore>, registry: &Arc<Registry>) {
+    let process = tokio::runtime::Runtime::new().unwrap();
+    let gate = link.gate_next("delete", "x/2");
+    let registry = registry.clone();
+    process.spawn(async move { registry.delete(&repo_id("o", "gone")).await });
+    let entered = async { tokio::time::timeout(STEP, gate.entered()).await };
+    process.block_on(entered).unwrap();
+    process.shutdown_background();
+}
+
+#[tokio::test]
+async fn a_repeated_delete_finishes_after_a_stop() {
+    let (cache, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
+    let stop = tokio::task::spawn_blocking(move || stop_a_delete(&link, &registry));
+    stop.await.unwrap();
+    assert!(objects_left(&truth).await > 1, "the stop came too late");
+    let next = Registry::new(truth.clone(), Arc::new(make_config(second.path(), 0)));
+    let deleted = tokio::time::timeout(STEP, next.delete(&repo_id("o", "gone"))).await;
+    deleted.unwrap().expect("the repeated delete");
+    assert!(objects_left(&truth).await <= 1, "old objects stay");
+}
+
+#[tokio::test]
+async fn another_server_finds_a_delete() {
+    let (cache, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (truth, _link, registry) = repo_behind_a_link(cache.path()).await;
+    let other = Registry::new(truth, Arc::new(make_config(second.path(), 0)));
+    let id = repo_id("o", "gone");
+    let handle = other.open(&id).await.unwrap();
+    registry.delete(&id).await.unwrap();
+    let synced = handle.sync_refs().await.map(|_| ());
+    assert!(
+        matches!(synced, Err(walgit_wal::WalError::NotFound)),
+        "{synced:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_create_removes_the_objects_of_a_stopped_delete() {
+    let (cache, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
+    let stop = tokio::task::spawn_blocking(move || stop_a_delete(&link, &registry));
+    stop.await.unwrap();
+    assert!(objects_left(&truth).await > 1, "the stop came too late");
+    let next = Registry::new(truth.clone(), Arc::new(make_config(second.path(), 0)));
+    let id = repo_id("o", "gone");
+    let created = next.create(&id, ObjectFormat::Sha1);
+    let created = tokio::time::timeout(STEP, created).await.unwrap().unwrap();
+    assert_eq!(objects_left(&truth).await, 1, "old objects stay");
+    let entry = truth_manifest(&truth, &id).await;
+    assert_eq!(entry.storage_id, created.storage_id());
+    assert!(entry.deleted.is_empty() && entry.removed_storage.is_empty());
 }
 
 #[tokio::test]
@@ -3740,8 +3824,9 @@ async fn a_repo_delete_counts_only_failures_in_a_row() {
     let cache = tempfile::tempdir().unwrap();
     let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
     let id = repo_id("o", "gone");
+    let handle = registry.open(&id).await.unwrap();
     for name in ["x/4", "x/5"] {
-        let key = format!("{}{name}", id.store_prefix());
+        let key = format!("{}{name}", handle.store().prefix());
         let put = truth.put_bytes(&key, b"x".to_vec(), PutMode::Create);
         put.await.unwrap();
     }
@@ -3753,23 +3838,50 @@ async fn a_repo_delete_counts_only_failures_in_a_row() {
     link.set(plan.with_only(&["x/1", "x/3", "x/5"]));
     let deleted = tokio::time::timeout(STEP, registry.delete(&id)).await;
     deleted.unwrap().unwrap();
-    assert_eq!(objects_left(&truth).await, 0);
+    assert_eq!(objects_left(&truth).await, 1);
     let lost = &link.stats().err_after;
     assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 3);
 }
 
 type Answer<'a, T> = futures::future::BoxFuture<'a, walgit_store::Result<T>>;
 
-/// Refuses each delete of `x/2` and counts them. This crate has no `async-trait`, so the
-/// methods have their expanded form.
-struct Refusing {
+/// Runs before (`true`) and after (`false`) each request, with its operation and its key.
+/// An error replaces the answer. A hook that never ends is a stopped process.
+type Hook = Box<dyn Fn(bool, &'static str, &str) -> Answer<'static, ()> + Send + Sync>;
+
+/// A store with a hook. This crate has no `async-trait`, so the methods have their expanded form.
+struct Hooked {
     inner: Arc<MemoryStore>,
-    refused: std::sync::atomic::AtomicUsize,
+    hook: Arc<Hook>,
 }
 
-impl ObjectStore for Refusing {
+impl Hooked {
+    fn new(
+        inner: &Arc<MemoryStore>,
+        hook: impl Fn(bool, &'static str, &str) -> Answer<'static, ()> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let (inner, hook) = (inner.clone(), Arc::new(Box::new(hook) as Hook));
+        Arc::new(Self { inner, hook })
+    }
+
+    fn around<'f, T: Send + 'f>(
+        &'f self,
+        op: &'static str,
+        key: &'f str,
+        request: Answer<'f, T>,
+    ) -> Answer<'f, T> {
+        Box::pin(async move {
+            (self.hook)(true, op, key).await?;
+            let answer = request.await?;
+            (self.hook)(false, op, key).await?;
+            Ok(answer)
+        })
+    }
+}
+
+impl ObjectStore for Hooked {
     fn backend(&self) -> &'static str {
-        "refusing"
+        "hooked"
     }
     fn get<'s, 'k, 'f>(
         &'s self,
@@ -3780,14 +3892,14 @@ impl ObjectStore for Refusing {
         's: 'f,
         'k: 'f,
     {
-        self.inner.get(key, opts)
+        self.around("get", key, self.inner.get(key, opts))
     }
     fn head<'s, 'k, 'f>(&'s self, key: &'k str) -> Answer<'f, Option<walgit_store::ObjectMeta>>
     where
         's: 'f,
         'k: 'f,
     {
-        self.inner.head(key)
+        self.around("head", key, self.inner.head(key))
     }
     fn put<'s, 'k, 'f>(
         &'s self,
@@ -3799,7 +3911,7 @@ impl ObjectStore for Refusing {
         's: 'f,
         'k: 'f,
     {
-        self.inner.put(key, body, opts)
+        self.around("put", key, self.inner.put(key, body, opts))
     }
     fn delete<'s, 'k, 'f>(
         &'s self,
@@ -3810,46 +3922,599 @@ impl ObjectStore for Refusing {
         's: 'f,
         'k: 'f,
     {
-        if key.ends_with("x/2") {
-            let count = &self.refused;
-            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let error = walgit_store::StoreError::other(std::io::Error::other("denied"));
-            return Box::pin(async { Err(error) });
-        }
-        self.inner.delete(key, if_version)
+        self.around("delete", key, self.inner.delete(key, if_version))
     }
     fn list(
         &self,
         prefix: &str,
         start_after: Option<&str>,
     ) -> walgit_store::BoxStream<'static, walgit_store::Result<walgit_store::ObjectMeta>> {
-        self.inner.list(prefix, start_after)
+        use futures::{StreamExt, TryStreamExt};
+        let before = (self.hook)(true, "list", prefix);
+        let (inner, prefix) = (self.inner.clone(), prefix.to_owned());
+        let after = start_after.map(str::to_owned);
+        let list = async move { before.await.map(|()| inner.list(&prefix, after.as_deref())) };
+        futures::stream::once(list).try_flatten().boxed()
     }
     fn list_prefixes<'s, 'k, 'f>(&'s self, prefix: &'k str) -> Answer<'f, Vec<String>>
     where
         's: 'f,
         'k: 'f,
     {
-        self.inner.list_prefixes(prefix)
+        self.around("list_prefixes", prefix, self.inner.list_prefixes(prefix))
     }
+}
+
+/// Run `work` on a server that stops before its request `limit` + 1. `false`: it ended first.
+async fn stops_after<F>(
+    truth: &Arc<MemoryStore>,
+    limit: usize,
+    work: impl FnOnce(Arc<Registry>) -> F + Send + 'static,
+) -> bool
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (sent, stopped) = (AtomicUsize::new(0), Arc::new(tokio::sync::Notify::new()));
+    let stop = stopped.clone();
+    let store = Hooked::new(truth, move |before, _, _| {
+        if before && sent.fetch_add(1, Ordering::SeqCst) >= limit {
+            stop.notify_one();
+            return Box::pin(futures::future::pending());
+        }
+        Box::pin(async { Ok(()) })
+    });
+    let run = move || {
+        let cache = tempfile::tempdir().unwrap();
+        let process = tokio::runtime::Runtime::new().unwrap();
+        let ended = process.block_on(async {
+            let registry = Registry::new(store, Arc::new(make_config(cache.path(), 0)));
+            let work = tokio::spawn(work(registry));
+            let first = async {
+                tokio::select! {
+                    () = stopped.notified() => true,
+                    ended = work => { ended.unwrap(); false }
+                }
+            };
+            tokio::time::timeout(STEP, first).await
+        });
+        process.shutdown_background();
+        ended.unwrap()
+    };
+    tokio::task::spawn_blocking(run).await.unwrap()
 }
 
 #[tokio::test]
 async fn a_repo_delete_ends_at_a_permanent_error() {
     use walgit_store::{ObjectStoreExt, PutMode};
     let cache = tempfile::tempdir().unwrap();
-    let store = Arc::new(Refusing {
-        inner: MemoryStore::shared(),
-        refused: std::sync::atomic::AtomicUsize::new(0),
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = refused.clone();
+    let store = Hooked::new(&MemoryStore::shared(), move |before, op, key| {
+        if before && op == "delete" && key.ends_with("x/2") {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let error = walgit_store::StoreError::other(std::io::Error::other("denied"));
+            return Box::pin(async { Err(error) });
+        }
+        Box::pin(async { Ok(()) })
     });
     let registry = Registry::new(store.clone(), Arc::new(make_config(cache.path(), 0)));
     let id = repo_id("o", "gone");
-    registry.create(&id, ObjectFormat::Sha1).await.unwrap();
-    let key = format!("{}x/2", id.store_prefix());
+    let handle = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+    let key = format!("{}x/2", handle.store().prefix());
     let put = store.put_bytes(&key, b"x".to_vec(), PutMode::Create);
     put.await.unwrap();
     let deleted = tokio::time::timeout(STEP, registry.delete(&id)).await;
     assert!(deleted.unwrap().is_err());
-    let refused = store.refused.load(std::sync::atomic::Ordering::Relaxed);
+    let refused = refused.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(refused, 1, "a permanent error repeats");
+}
+
+/// A server stops after each request of a delete, and another server repeats the delete.
+#[tokio::test]
+async fn a_repeated_delete_finishes_after_each_stop() {
+    let id = repo_id("o", "gone");
+    for limit in 0.. {
+        let cache = tempfile::tempdir().unwrap();
+        let (truth, _, _registry) = repo_behind_a_link(cache.path()).await;
+        let stopped = stops_after(&truth, limit, async |server: Arc<Registry>| {
+            server.delete(&repo_id("o", "gone")).await.unwrap();
+        });
+        if !stopped.await {
+            // GET, CAS, then GET, LIST, three DELETE, LIST and CAS of the removal.
+            assert_eq!(limit, 9, "the number of requests changed");
+            return;
+        }
+        let entry = truth_manifest(&truth, &id).await;
+        let cache = tempfile::tempdir().unwrap();
+        let next = Registry::new(truth.clone(), Arc::new(make_config(cache.path(), 0)));
+        let deleted = tokio::time::timeout(STEP, next.delete(&id)).await.unwrap();
+        assert!(entry.deleted.is_empty() == (limit < 2), "stop {limit}");
+        deleted.unwrap_or_else(|e| panic!("stop {limit}: {e}"));
+        assert_eq!(objects_left(&truth).await, 1, "stop {limit}");
+        let third = next.delete(&id).await;
+        assert!(matches!(third, Err(WalError::NotFound)), "{third:?}");
+    }
+}
+
+/// A server stops after each request of a create that removes old objects. The name has no
+/// live repository while an old object exists, and the next create finishes the work.
+#[tokio::test]
+async fn a_repeated_create_finishes_after_each_stop() {
+    let id = repo_id("o", "gone");
+    for limit in 0.. {
+        let cache = tempfile::tempdir().unwrap();
+        let (truth, _, _registry) = repo_behind_a_link(cache.path()).await;
+        let old = truth_manifest(&truth, &id).await.storage_id;
+        let marked = stops_after(&truth, 2, async |server: Arc<Registry>| {
+            _ = server.delete(&repo_id("o", "gone")).await;
+        });
+        assert!(marked.await, "setup: the delete ended");
+        assert_eq!(objects_left(&truth).await, 4, "setup: an object is gone");
+        let stopped = stops_after(&truth, limit, async |server: Arc<Registry>| {
+            let id = repo_id("o", "gone");
+            server.create(&id, ObjectFormat::Sha1).await.unwrap();
+        });
+        let stopped = stopped.await;
+        let entry = truth_manifest(&truth, &id).await;
+        let live = entry.deleted.is_empty();
+        assert!(!live || objects_left(&truth).await == 1, "stop {limit}");
+        if !stopped {
+            // Refused PUT, GET, then GET, LIST, three DELETE, LIST and CAS of the removal,
+            // then GET and CAS.
+            assert_eq!(limit, 11, "the number of requests changed");
+            assert!(live && entry.storage_id != old && entry.removed_storage.is_empty());
+            return;
+        }
+        let cache = tempfile::tempdir().unwrap();
+        let next = Registry::new(truth.clone(), Arc::new(make_config(cache.path(), 0)));
+        let created = tokio::time::timeout(STEP, next.create(&id, ObjectFormat::Sha1)).await;
+        let created = created.unwrap().map(drop);
+        let expected = matches!(created, Err(walgit_wal::WalError::AlreadyExists)) == live;
+        assert!(
+            expected && (live || created.is_ok()),
+            "stop {limit}: {created:?}"
+        );
+        assert_eq!(objects_left(&truth).await, 1, "stop {limit}");
+        let entry = truth_manifest(&truth, &id).await;
+        assert!(entry.deleted.is_empty() && entry.storage_id != old);
+    }
+}
+
+/// A server of its own on `store`. Its cache lives as long as the first value.
+fn server(store: walgit_store::DynStore) -> (tempfile::TempDir, Arc<Registry>) {
+    let cache = tempfile::tempdir().unwrap();
+    let registry = Registry::new(store, Arc::new(make_config(cache.path(), 0)));
+    (cache, registry)
+}
+
+/// `o/gone` after a delete that stopped behind its first CAS: all old objects stay.
+async fn stopped_behind_the_mark() -> Arc<MemoryStore> {
+    let cache = tempfile::tempdir().unwrap();
+    let (truth, _, _registry) = repo_behind_a_link(cache.path()).await;
+    let marked = stops_after(&truth, 2, async |server: Arc<Registry>| {
+        _ = server.delete(&repo_id("o", "gone")).await;
+    });
+    assert!(marked.await, "setup: the delete ended");
+    let entry = truth_manifest(&truth, &repo_id("o", "gone")).await;
+    assert!(!entry.deleted.is_empty() && entry.removed_storage.len() == 1);
+    assert_eq!(objects_left(&truth).await, 4, "setup: an object is gone");
+    truth
+}
+
+/// Push one commit to `branch`, and return its ID.
+async fn push_one(handle: &walgit_wal::RepoHandle, branch: &str) -> Result<String, WalError> {
+    let work = WorkRepo::new();
+    let tip = work.commit(branch, branch);
+    let pack = ingest_pack_data(handle, work.create_pack()).await;
+    let txn = make_txn(vec![(&format!("refs/heads/{branch}"), "", &tip)]);
+    let pushed = handle.publish_push(pack, txn, HashMap::new()).await?;
+    assert!(pushed.per_ref.iter().all(|(_, r)| r.is_ok()));
+    Ok(tip)
+}
+
+/// Each key below `o/gone` with its content.
+async fn content(truth: &Arc<MemoryStore>) -> Vec<(String, Vec<u8>)> {
+    use walgit_store::ObjectStoreExt;
+    let mut all = Vec::new();
+    for key in keys_left(truth).await {
+        let (_, bytes) = truth.get_bytes(&key).await.unwrap().unwrap();
+        all.push((key, bytes.to_vec()));
+    }
+    all
+}
+
+#[tokio::test]
+async fn a_new_repository_keeps_all_objects_in_its_folder() {
+    use walgit_store::{ObjectStoreExt, PutMode};
+    let truth = MemoryStore::shared();
+    let (_cache, registry) = server(truth.clone());
+    let id = repo_id("o", "gone");
+    let handle = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+    push_one(&handle, "main").await.unwrap();
+    handle.write_checkpoint().await.unwrap();
+    let policy = walgit_proto::keys::POLICY;
+    let put = handle
+        .store()
+        .put_bytes(policy, b"{}".to_vec(), PutMode::Create);
+    put.await.unwrap();
+    let folder = folder(&id, handle.storage_id());
+    let (inside, outside): (Vec<_>, Vec<_>) = keys_left(&truth)
+        .await
+        .into_iter()
+        .partition(|key| key.starts_with(&folder));
+    assert_eq!(outside, [format!("{}manifest.pb", id.store_prefix())]);
+    assert!(inside.len() > 3, "{inside:?}");
+}
+
+/// The delete of one server waits before a DELETE. Another server finishes the removal,
+/// creates the name again and gets a push. The late requests must not reach it.
+#[tokio::test]
+async fn a_late_delete_does_not_touch_the_next_repository() {
+    let cache = tempfile::tempdir().unwrap();
+    let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
+    let gate = link.gate_next("delete", "x/2");
+    let delete = tokio::spawn(async move { registry.delete(&repo_id("o", "gone")).await });
+    tokio::time::timeout(STEP, gate.entered()).await.unwrap();
+    let (_other_cache, other) = server(truth.clone());
+    let id = repo_id("o", "gone");
+    let created = other.create(&id, ObjectFormat::Sha1);
+    let handle = tokio::time::timeout(STEP, created).await.unwrap().unwrap();
+    push_one(&handle, "main").await.unwrap();
+    let before = content(&truth).await;
+    assert!(before.len() > 2, "setup: the push wrote no objects");
+    gate.release();
+    let deleted = tokio::time::timeout(STEP, delete).await.unwrap();
+    deleted.unwrap().unwrap();
+    assert!(before == content(&truth).await, "the late delete wrote");
+}
+
+#[tokio::test]
+async fn a_delete_reads_again_after_a_push() {
+    let cache = tempfile::tempdir().unwrap();
+    let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
+    let gate = link.gate_next("put", "manifest.pb");
+    let delete = tokio::spawn(async move { registry.delete(&repo_id("o", "gone")).await });
+    tokio::time::timeout(STEP, gate.entered()).await.unwrap();
+    let (_other_cache, other) = server(truth.clone());
+    let handle = other.open(&repo_id("o", "gone")).await.unwrap();
+    push_one(&handle, "main").await.unwrap();
+    gate.release();
+    let deleted = tokio::time::timeout(STEP, delete).await.unwrap();
+    deleted.unwrap().unwrap();
+    assert_eq!(objects_left(&truth).await, 1);
+}
+
+#[tokio::test]
+async fn another_server_finds_the_next_repository() {
+    let truth = MemoryStore::shared();
+    let id = repo_id("o", "gone");
+    let ((_a, first), (_b, other)) = (server(truth.clone()), server(truth.clone()));
+    let handle = first.create(&id, ObjectFormat::Sha1).await.unwrap();
+    push_one(&handle, "old").await.unwrap();
+    let old = other.open(&id).await.unwrap();
+    drop(old.sync().await.unwrap());
+    first.delete(&id).await.unwrap();
+    first.create(&id, ObjectFormat::Sha1).await.unwrap();
+
+    let log = old.read_log(1, None).await.map(|entries| entries.len());
+    assert!(matches!(log, Err(WalError::Replaced)), "{log:?}");
+    let synced = old.sync_refs().await.map(|_| ());
+    assert!(matches!(synced, Err(WalError::Replaced)), "{synced:?}");
+    let next = other.open(&id).await.unwrap();
+    drop(next.sync().await.unwrap());
+    assert_ne!(next.storage_id(), old.storage_id());
+    assert!(next.local().refs().unwrap().refs.is_empty(), "an old ref");
+}
+
+/// `waits`: the push is between its log segment and its CAS when the name changes.
+#[tokio::test]
+async fn a_push_to_an_old_handle_never_reaches_the_next_repository() {
+    for waits in [false, true] {
+        let cache = tempfile::tempdir().unwrap();
+        let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
+        let id = repo_id("o", "gone");
+        let old = registry.open(&id).await.unwrap();
+        let (_other_cache, other) = server(truth.clone());
+        let replace = async || {
+            other.delete(&id).await.unwrap();
+            other.create(&id, ObjectFormat::Sha1).await.unwrap();
+            truth_manifest(&truth, &id).await
+        };
+        let (pushed, next) = if waits {
+            let gate = link.gate_next("put", "manifest.pb");
+            let push = tokio::spawn(async move { push_one(&old, "main").await });
+            tokio::time::timeout(STEP, gate.entered()).await.unwrap();
+            let next = replace().await;
+            gate.release();
+            let pushed = tokio::time::timeout(STEP, push).await.unwrap();
+            (pushed.unwrap(), next)
+        } else {
+            let next = replace().await;
+            (push_one(&old, "main").await, next)
+        };
+        let expected = match &pushed {
+            Err(WalError::CommitUnknown(_)) => waits,
+            Err(WalError::Replaced) => !waits,
+            _ => false,
+        };
+        assert!(expected, "waits {waits}: {pushed:?}");
+        assert_eq!(truth_manifest(&truth, &id).await, next, "waits {waits}");
+    }
+}
+
+#[tokio::test]
+async fn a_create_ignores_an_open_handle_of_a_deleted_repository() {
+    let truth = MemoryStore::shared();
+    let id = repo_id("o", "gone");
+    let ((_a, first), (_b, other)) = (server(truth.clone()), server(truth.clone()));
+    first.create(&id, ObjectFormat::Sha1).await.unwrap();
+    let old = other.open(&id).await.unwrap();
+    first.delete(&id).await.unwrap();
+    let created = other.create(&id, ObjectFormat::Sha1).await.unwrap();
+    assert_ne!(created.storage_id(), old.storage_id());
+    let entry = truth_manifest(&truth, &id).await;
+    assert_eq!(entry.storage_id, created.storage_id());
+}
+
+/// A repository of an older version: its objects are directly below the name.
+async fn put_legacy(truth: &Arc<MemoryStore>, id: &RepoId) {
+    use walgit_store::{ObjectStoreExt, PutMode};
+    let manifest = walgit_proto::v1::Manifest {
+        format_version: walgit_proto::WAL_FORMAT_VERSION,
+        repo: id.to_string(),
+        object_format: "sha1".into(),
+        revision: 1,
+        ..Default::default()
+    };
+    let bytes = prost::Message::encode_to_vec(&manifest);
+    let key = format!("{}manifest.pb", id.store_prefix());
+    let put = truth.put_bytes(&key, bytes, PutMode::Create);
+    put.await.unwrap();
+}
+
+/// Its delete must keep the folders of other storage IDs, and must end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_of_an_older_repository_keeps_the_folders() {
+    use walgit_store::{ObjectStoreExt, PutMode};
+    let truth = MemoryStore::shared();
+    let id = repo_id("o", "gone");
+    put_legacy(&truth, &id).await;
+    let (_cache, registry) = server(truth.clone());
+    let handle = registry.open(&id).await.unwrap();
+    push_one(&handle, "main").await.unwrap();
+    let entry = truth_manifest(&truth, &id).await;
+    assert!(entry.format_version == 1 && entry.storage_id.is_empty());
+    let at_name = format!("{}log/", id.store_prefix());
+    assert!(
+        keys_left(&truth)
+            .await
+            .iter()
+            .any(|k| k.starts_with(&at_name))
+    );
+    // An import in progress has its uploads in such a folder.
+    let upload = format!("{}wal/pack", folder(&id, &"a".repeat(32)));
+    let put = truth.put_bytes(&upload, b"x".to_vec(), PutMode::Create);
+    put.await.unwrap();
+
+    let deleted = tokio::time::timeout(STEP, registry.delete(&id)).await;
+    deleted.expect("the delete does not end").unwrap();
+    let manifest = format!("{}manifest.pb", id.store_prefix());
+    assert_eq!(keys_left(&truth).await, [manifest, upload]);
+    let created = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+    assert!(!created.storage_id().is_empty());
+
+    // Without a push, each listing has only keys that the delete keeps.
+    let id = repo_id("o", "empty");
+    put_legacy(&truth, &id).await;
+    let upload = format!("{}wal/pack", folder(&id, &"a".repeat(32)));
+    let put = truth.put_bytes(&upload, b"x".to_vec(), PutMode::Create);
+    put.await.unwrap();
+    let link = walgit_store::fault::FaultStore::new(truth.clone(), "empty", 1);
+    let (_cache, registry) = server(link.clone());
+    let deleted = tokio::time::timeout(STEP, registry.delete(&id)).await;
+    // A delete that lists without an end must not keep the runtime of the test alive.
+    link.set(walgit_store::fault::FaultPlan::black_hole());
+    deleted.expect("the delete does not end").unwrap();
+    let store: walgit_store::DynStore = truth;
+    let left = walgit_store::fault::snapshot_keys(&store, &id.store_prefix()).await;
+    let manifest = format!("{}manifest.pb", id.store_prefix());
+    assert!(left.unwrap().into_keys().eq([manifest, upload]));
+}
+
+/// Two servers remove the same old objects. One gets the name, and the other must not
+/// remove an object of the winner.
+#[tokio::test]
+async fn one_of_two_creates_gets_a_deleted_name() {
+    let truth = stopped_behind_the_mark().await;
+    let id = repo_id("o", "gone");
+    let link = walgit_store::fault::FaultStore::new(truth.clone(), "create", 1);
+    let ((_a, slow), (_b, fast)) = (server(link.clone()), server(truth.clone()));
+    let gate = link.gate_next("delete", "x/2");
+    let name = id.clone();
+    let late = tokio::spawn(async move { slow.create(&name, ObjectFormat::Sha1).await.map(drop) });
+    tokio::time::timeout(STEP, gate.entered()).await.unwrap();
+    let winner = fast.create(&id, ObjectFormat::Sha1).await.unwrap();
+    push_one(&winner, "main").await.unwrap();
+    let before = content(&truth).await;
+    gate.release();
+    let late = tokio::time::timeout(STEP, late).await.unwrap().unwrap();
+    assert!(matches!(late, Err(WalError::AlreadyExists)), "{late:?}");
+    assert!(before == content(&truth).await, "the late create wrote");
+
+    // The same without an order.
+    let truth = stopped_behind_the_mark().await;
+    let ((_a, first), (_b, second)) = (server(truth.clone()), server(truth.clone()));
+    let (first, second) = tokio::join!(
+        first.create(&id, ObjectFormat::Sha1),
+        second.create(&id, ObjectFormat::Sha1),
+    );
+    let (winner, loser) = match (first, second) {
+        (Ok(winner), loser) | (loser, Ok(winner)) => (winner, loser.map(drop)),
+        _ => panic!("no create got the name"),
+    };
+    assert!(matches!(loser, Err(WalError::AlreadyExists)), "{loser:?}");
+    let entry = truth_manifest(&truth, &id).await;
+    assert_eq!(entry.storage_id, winner.storage_id());
+}
+
+#[tokio::test]
+async fn the_listing_omits_a_deleted_repository() {
+    let truth = stopped_behind_the_mark().await;
+    let (_a, first) = server(truth.clone());
+    let kept = repo_id("o", "kept");
+    first.create(&kept, ObjectFormat::Sha1).await.unwrap();
+    assert_eq!(first.list().await.unwrap(), std::slice::from_ref(&kept));
+    first.delete(&repo_id("o", "gone")).await.unwrap();
+    let (_b, second) = server(truth);
+    assert_eq!(second.list().await.unwrap(), [kept]);
+}
+
+/// The removal belongs to the server, and the new repository belongs to the request.
+#[tokio::test]
+async fn a_create_without_its_caller_only_finishes_the_removal() {
+    let truth = stopped_behind_the_mark().await;
+    let id = repo_id("o", "gone");
+    let link = walgit_store::fault::FaultStore::new(truth.clone(), "create", 1);
+    let (_cache, registry) = server(link.clone());
+    let gate = link.gate_next("delete", "x/2");
+    let (creator, name) = (registry.clone(), id.clone());
+    let caller =
+        tokio::spawn(async move { creator.create(&name, ObjectFormat::Sha1).await.map(drop) });
+    tokio::time::timeout(STEP, gate.entered()).await.unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    gate.release();
+    eventually("the removal stopped with its caller", async || {
+        truth_manifest(&truth, &id).await.removed_storage.is_empty()
+    })
+    .await;
+    assert_eq!(objects_left(&truth).await, 1);
+    // Time for a wrong create in a task.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let entry = truth_manifest(&truth, &id).await;
+    assert!(!entry.deleted.is_empty(), "a repository without a caller");
+}
+
+#[tokio::test]
+async fn a_create_keeps_the_list_when_the_store_refuses_a_delete() {
+    let truth = stopped_behind_the_mark().await;
+    let id = repo_id("o", "gone");
+    let before = truth_manifest(&truth, &id).await;
+    let store = Hooked::new(&truth, |before, op, key| {
+        if before && op == "delete" && key.ends_with("x/2") {
+            let error = walgit_store::StoreError::other(std::io::Error::other("denied"));
+            return Box::pin(async { Err(error) });
+        }
+        Box::pin(async { Ok(()) })
+    });
+    let (_cache, registry) = server(store);
+    let created = tokio::time::timeout(STEP, registry.create(&id, ObjectFormat::Sha1)).await;
+    let created = created.unwrap().map(drop);
+    assert!(matches!(created, Err(WalError::Store(_))), "{created:?}");
+    assert_eq!(truth_manifest(&truth, &id).await, before);
+}
+
+#[tokio::test]
+async fn a_delete_can_name_the_storage_id() {
+    let id = repo_id("o", "gone");
+    let other = "b".repeat(32);
+    let cache = tempfile::tempdir().unwrap();
+    let (truth, _link, registry) = repo_behind_a_link(cache.path()).await;
+    let storage_id = truth_manifest(&truth, &id).await.storage_id;
+    let before = content(&truth).await;
+    for wrong in [other.as_str(), ""] {
+        let deleted = registry.delete_if(&id, Some(wrong)).await;
+        assert!(
+            matches!(deleted, Err(WalError::StorageMismatch)),
+            "{wrong}: {deleted:?}"
+        );
+        assert!(before == content(&truth).await, "{wrong}: a write");
+    }
+    registry.delete_if(&id, Some(&storage_id)).await.unwrap();
+    assert_eq!(objects_left(&truth).await, 1);
+
+    // A deleted entry with an ID in its list.
+    let truth = stopped_behind_the_mark().await;
+    let listed = truth_manifest(&truth, &id).await.removed_storage.remove(0);
+    let (_cache, registry) = server(truth.clone());
+    let before = content(&truth).await;
+    let deleted = registry.delete_if(&id, Some(&other)).await;
+    assert!(matches!(deleted, Err(WalError::NotFound)), "{deleted:?}");
+    assert!(before == content(&truth).await, "a write");
+    registry.delete_if(&id, Some(&listed)).await.unwrap();
+    assert_eq!(objects_left(&truth).await, 1);
+
+    // The empty ID names a repository without a folder.
+    let truth = MemoryStore::shared();
+    put_legacy(&truth, &id).await;
+    let (_cache, registry) = server(truth.clone());
+    let deleted = registry.delete_if(&id, Some(&other)).await;
+    assert!(matches!(deleted, Err(WalError::StorageMismatch)));
+    registry.delete_if(&id, Some("")).await.unwrap();
+    assert!(!truth_manifest(&truth, &id).await.deleted.is_empty());
+}
+
+/// A delete waits before its CAS while another server replaces the repository.
+#[tokio::test]
+async fn a_waiting_delete_does_not_delete_the_next_repository() {
+    for check in [false, true] {
+        let cache = tempfile::tempdir().unwrap();
+        let (truth, link, registry) = repo_behind_a_link(cache.path()).await;
+        let id = repo_id("o", "gone");
+        let target = truth_manifest(&truth, &id).await.storage_id;
+        let gate = link.gate_next("put", "manifest.pb");
+        let name = id.clone();
+        let delete = tokio::spawn(async move {
+            let expected = check.then_some(target.as_str());
+            registry.delete_if(&name, expected).await
+        });
+        tokio::time::timeout(STEP, gate.entered()).await.unwrap();
+        let (_other_cache, other) = server(truth.clone());
+        other.delete(&id).await.unwrap();
+        let next = other.create(&id, ObjectFormat::Sha1).await.unwrap();
+        push_one(&next, "main").await.unwrap();
+        let before = content(&truth).await;
+        gate.release();
+        let deleted = tokio::time::timeout(STEP, delete).await.unwrap();
+        deleted.unwrap().unwrap();
+        assert!(before == content(&truth).await, "check {check}: a write");
+    }
+}
+
+/// The store lands the first write of a create and then reports it as refused. A delete
+/// between the two lists the ID of that write, so it must never become live again.
+#[tokio::test]
+async fn a_create_never_uses_a_deleted_storage_id_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let truth = MemoryStore::shared();
+    let id = repo_id("o", "gone");
+    let landed = Arc::new(tokio::sync::Notify::new());
+    let answer = Arc::new(tokio::sync::Notify::new());
+    let (first, seen, wait) = (AtomicBool::new(true), landed.clone(), answer.clone());
+    let store = Hooked::new(&truth, move |before, op, key| {
+        if before || op != "put" || !first.swap(false, Ordering::SeqCst) {
+            return Box::pin(async { Ok(()) });
+        }
+        let (seen, wait, key) = (seen.clone(), wait.clone(), key.to_owned());
+        Box::pin(async move {
+            seen.notify_one();
+            wait.notified().await;
+            Err(walgit_store::StoreError::PreconditionFailed { key, current: None })
+        })
+    });
+    let (_cache, registry) = server(store);
+    let name = id.clone();
+    let create = tokio::spawn(async move { registry.create(&name, ObjectFormat::Sha1).await });
+    tokio::time::timeout(STEP, landed.notified()).await.unwrap();
+    let lost = truth_manifest(&truth, &id).await.storage_id;
+    assert!(!lost.is_empty(), "setup: the write did not land");
+    let (_other_cache, other) = server(truth.clone());
+    other.delete(&id).await.unwrap();
+    answer.notify_one();
+    let created = tokio::time::timeout(STEP, create).await.unwrap();
+    let created = created.unwrap().unwrap();
+    assert_ne!(created.storage_id(), lost);
+    let entry = truth_manifest(&truth, &id).await;
+    assert_eq!(entry.storage_id, created.storage_id());
 }

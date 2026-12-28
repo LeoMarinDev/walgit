@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use crate::error::WalError;
+use crate::error::{CoordError, WalError};
 use crate::store_proto::{get_message, get_message_if_changed};
 use tracing::Instrument;
 use walgit_git::LocalRepo;
 use walgit_git::stop::task_failed;
 use walgit_proto::keys;
 use walgit_proto::v1::{EntryKind, LogEntry, Manifest, PackRef};
-use walgit_store::{GetOptions, GetResult, ObjectStore, Prefixed, Version};
+use walgit_store::{GetOptions, GetResult, ObjectStore, Prefixed, StoreError, Version};
 
 /// A read guard held for the lifetime of a request. While any guard is alive
 /// no pack is removed locally (the inner `RwLock` read guard prevents it).
@@ -91,11 +91,14 @@ pub(crate) enum SyncOutcome {
 pub(crate) async fn freshness_check(
     store: &Prefixed,
     known: Option<&Version>,
+    storage_id: &str,
 ) -> Result<SyncOutcome, WalError> {
     let outcome = match known {
-        Some(v) => match get_message_if_changed::<Manifest>(store, keys::MANIFEST, v).await? {
-            None => Ok(SyncOutcome::Unchanged),
-            Some((meta, manifest)) => Ok(SyncOutcome::Changed {
+        Some(v) => match get_message_if_changed::<Manifest>(store, keys::MANIFEST, v).await {
+            Err(CoordError::Store(StoreError::NotFound { .. })) => Err(WalError::NotFound),
+            Err(e) => Err(e.into()),
+            Ok(None) => Ok(SyncOutcome::Unchanged),
+            Ok(Some((meta, manifest))) => Ok(SyncOutcome::Changed {
                 meta_version: meta.version,
                 manifest: std::sync::Arc::new(manifest),
             }),
@@ -109,7 +112,7 @@ pub(crate) async fn freshness_check(
         },
     }?;
     if let SyncOutcome::Changed { manifest, .. } = &outcome {
-        crate::validate_manifest(manifest)?;
+        crate::snapshots::check_manifest(manifest, storage_id)?;
     }
     Ok(outcome)
 }

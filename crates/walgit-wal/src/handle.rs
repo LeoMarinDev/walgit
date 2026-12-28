@@ -82,6 +82,10 @@ pub struct RepoHandle {
     pub(crate) id: RepoId,
     pub(crate) local: LocalRepo,
     pub(crate) store: Prefixed,
+    /// The storage ID of this repository. It never changes.
+    pub(crate) storage_id: String,
+    /// The name has no repository or another one now. Each later sync fails.
+    pub(crate) gone: std::sync::atomic::AtomicBool,
     pub(crate) cfg: Arc<walgit_config::Config>,
 
     // Prevents pack removal during reads. Uses tokio::sync::RwLock because
@@ -225,6 +229,8 @@ impl RepoHandle {
             id,
             local,
             store,
+            storage_id: manifest.storage_id.clone(),
+            gone: std::sync::atomic::AtomicBool::new(false),
             cfg,
             rw: Arc::new(TokioRwLock::new(())),
             sync_mutex: Arc::new(TokioMutex::new(())),
@@ -320,12 +326,12 @@ impl RepoHandle {
     }
 
     /// Repository root inside the mounted bucket (`cache.store_mount`), if
-    /// configured and present: `<mount>/<store.prefix>repos/<o>/<r>/`.
+    /// configured and present: `<mount>/<store.prefix>repos/<o>/<r>/`, or its storage folder.
     pub fn mount_dir(&self) -> Option<std::path::PathBuf> {
         let mount = self.cfg.cache.store_mount.as_ref()?;
         let dir = mount
             .join(self.cfg.store_prefix())
-            .join(self.id.store_prefix());
+            .join(self.store.prefix());
         dir.is_dir().then_some(dir)
     }
 
@@ -448,6 +454,23 @@ impl RepoHandle {
 
     pub fn id(&self) -> &RepoId {
         &self.id
+    }
+
+    /// The folder of the objects, or an empty string for a repository without a folder.
+    pub fn storage_id(&self) -> &str {
+        &self.storage_id
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+
+    /// Keep the evidence that this handle has no repository any more.
+    fn note_gone<T>(&self, result: Result<T, WalError>) -> Result<T, WalError> {
+        if matches!(result, Err(WalError::NotFound | WalError::Replaced)) {
+            self.gone.store(true, Ordering::Release);
+        }
+        result
     }
 
     pub fn local(&self) -> &LocalRepo {
@@ -905,6 +928,9 @@ impl RepoHandle {
     /// Manifest freshness check + ref state apply (never packs, never
     /// `rw.write()`: ref files and the gix handle are replaced atomically).
     async fn sync_refs_phase(&self, span: &tracing::Span) -> Result<(), WalError> {
+        if self.is_gone() {
+            return Err(WalError::Replaced);
+        }
         if self.freshness_ttl_active() {
             return Ok(());
         }
@@ -1108,8 +1134,12 @@ impl RepoHandle {
         guard: &WriteGuard,
         span: &tracing::Span,
     ) -> Result<(), WalError> {
+        if self.is_gone() {
+            return Err(WalError::Replaced);
+        }
         let known = self.manifest_version.lock().clone();
-        let outcome = crate::sync::freshness_check(&self.store, known.as_ref()).await?;
+        let read = crate::sync::freshness_check(&self.store, known.as_ref(), &self.storage_id);
+        let outcome = self.note_gone(read.await)?;
         match outcome {
             crate::sync::SyncOutcome::Unchanged => self.update_freshness(),
             crate::sync::SyncOutcome::Changed {
@@ -1214,10 +1244,13 @@ impl RepoHandle {
             crate::store_proto::get_message::<Manifest>(&self.store, walgit_proto::keys::MANIFEST)
                 .await?
         else {
-            return Err(WalError::NotFound);
+            return self.note_gone(Err(WalError::NotFound));
         };
 
-        crate::validate_manifest(&manifest)?;
+        self.note_gone(crate::snapshots::check_manifest(
+            &manifest,
+            &self.storage_id,
+        ))?;
 
         // Reset state and re-materialize
         let manifest = Arc::new(manifest);

@@ -565,3 +565,49 @@ async fn invalid_baseline_stops_startup() -> TestResult {
     }
     Ok(())
 }
+
+/// The keys below `t/r` that end with `policy.json`.
+async fn policy_keys(server: &Server) -> anyhow::Result<Vec<String>> {
+    let store: walgit_store::DynStore = server.store.clone();
+    let keys = walgit_store::fault::snapshot_keys(&store, "repos/t/r/").await?;
+    let policies = keys.into_keys().filter(|k| k.ends_with("policy.json"));
+    Ok(policies.collect())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_policy_goes_with_its_repository() -> TestResult {
+    let (first, second) = Server::start_pair().await?;
+    first.put_repo("t", "r").await?;
+    let client = reqwest::Client::new();
+    let put = |server: &Server| {
+        let url = format!("{}/t/r/policy", server.base_url);
+        client.put(url).body(PROTECT_MAIN).send()
+    };
+    assert_eq!(put(&first).await?.status(), 204);
+    let id = walgit_git::RepoId::new("t", "r")?;
+    let old = second.state.registry.open(&id).await?;
+    let rules = second.get_text("/t/r/policy", &[]).await?;
+    assert!(rules.contains("lock-main"), "{rules}");
+
+    let deleted = client.delete(first.repo_url("t", "r")).send().await?;
+    assert_eq!(deleted.status(), 204);
+    first.put_repo("t", "r").await?;
+    let rules = first.get_text("/t/r/policy", &[]).await?;
+    assert!(!rules.contains("lock-main"), "{rules}");
+    assert!(policy_keys(&first).await?.is_empty());
+
+    // The second server has the handle of the deleted repository. It can refuse one request.
+    let mut answer = put(&second).await?.status();
+    if answer == 503 {
+        assert!(policy_keys(&second).await?.is_empty());
+        answer = put(&second).await?.status();
+    }
+    assert_eq!(answer, 204);
+    let new = second.state.registry.open(&id).await?;
+    assert_ne!(new.store().prefix(), old.store().prefix());
+    let key = format!("{}policy.json", new.store().prefix());
+    assert_eq!(policy_keys(&second).await?, [key]);
+    let rules = first.get_text("/t/r/policy", &[]).await?;
+    assert!(rules.contains("lock-main"), "{rules}");
+    Ok(())
+}

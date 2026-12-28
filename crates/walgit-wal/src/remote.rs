@@ -193,11 +193,10 @@ impl RemotePacks {
                 idx,
             });
         }
-        let repo = store
-            .prefix()
-            .trim_end_matches('/')
-            .trim_start_matches("repos/")
-            .to_string();
+        // The name only: a storage ID in a label makes a new time series for each repository.
+        let name = store.prefix().trim_start_matches("repos/");
+        let name: Vec<&str> = name.split('/').take(2).collect();
+        let repo = name.join("/");
         Ok(RemotePacks {
             repo,
             store,

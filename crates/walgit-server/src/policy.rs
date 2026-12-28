@@ -1,6 +1,6 @@
 //! Per-repo push policy. Language: `docs/POLICY.md`.
 //!
-//! Stored at `repos/<owner>/<repo>/policy.json` (not on the WAL). Missing file
+//! Stored at `policy.json` with the objects of the repository (not on the WAL). Missing file
 //! = empty rules = allow-all. A host may add a **baseline** (`[policy] baseline`,
 //! one more document of the same language, parsed at startup, held in memory):
 //! every push is judged against the baseline and then the repository's own
@@ -11,10 +11,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
-use walgit_git::RepoId;
 use walgit_proto::keys;
 use walgit_proto::v1::{RefTransaction, RefUpdate};
-use walgit_store::{DynStore, GetOptions, PutBody, PutMode, StoreError};
+use walgit_store::{GetOptions, ObjectStore, Prefixed, PutBody, PutMode, StoreError};
 
 // ---------------------------------------------------------------------------
 // Document
@@ -629,13 +628,9 @@ fn bypasses(p: &ProtectEffect, principal: &str, groups: &HashMap<&str, &Group>) 
 // Store / HTTP
 // ---------------------------------------------------------------------------
 
-pub fn store_key(id: &RepoId) -> String {
-    keys::policy_key(id.owner(), id.name())
-}
-
-pub async fn load(store: &DynStore, id: &RepoId) -> Result<RepoPolicy, StoreError> {
-    let key = store_key(id);
-    match store.get(&key, GetOptions::default()).await {
+/// `store` is the store of a repository handle, here and in [`save`] and [`clear`].
+pub async fn load(store: &Prefixed) -> Result<RepoPolicy, StoreError> {
+    match store.get(keys::POLICY, GetOptions::default()).await {
         Ok(got) => {
             let Some((_, bytes)) = got.bytes().await? else {
                 return Ok(RepoPolicy::empty());
@@ -678,20 +673,18 @@ pub fn load_baseline(cfg: &walgit_config::Config) -> anyhow::Result<Option<RepoP
     Ok(Some(policy))
 }
 
-pub async fn save(store: &DynStore, id: &RepoId, policy: &RepoPolicy) -> Result<(), StoreError> {
+pub async fn save(store: &Prefixed, policy: &RepoPolicy) -> Result<(), StoreError> {
     policy.validate().map_err(StoreError::InvalidArgument)?;
-    let key = store_key(id);
     let body = serde_json::to_vec_pretty(policy)
         .map_err(|e| StoreError::InvalidArgument(format!("encode policy: {e}")))?;
     store
-        .put(&key, PutBody::from(body), PutMode::Overwrite.into())
+        .put(keys::POLICY, PutBody::from(body), PutMode::Overwrite.into())
         .await?;
     Ok(())
 }
 
-pub async fn clear(store: &DynStore, id: &RepoId) -> Result<(), StoreError> {
-    let key = store_key(id);
-    match store.delete(&key, None).await {
+pub async fn clear(store: &Prefixed) -> Result<(), StoreError> {
+    match store.delete(keys::POLICY, None).await {
         Ok(()) | Err(StoreError::NotFound { .. }) => Ok(()),
         Err(e) => Err(e),
     }
@@ -710,8 +703,8 @@ pub async fn http_get(
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     let _ = st.auth.require_read(headers).await.map_err(auth_err)?;
-    ensure_repo(st, route).await?;
-    let policy = load(&st.store, &route.id).await.map_err(store_err)?;
+    let handle = ensure_repo(st, route).await?;
+    let policy = load(handle.store()).await.map_err(store_err)?;
     let body = serde_json::to_vec_pretty(&policy)
         .map_err(|e| ApiError::Internal(format!("encode policy: {e}")))?;
     Ok((
@@ -734,8 +727,8 @@ pub async fn http_get_effective(
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     let _ = st.auth.require_read(headers).await.map_err(auth_err)?;
-    ensure_repo(st, route).await?;
-    let repo = load(&st.store, &route.id).await.map_err(store_err)?;
+    let handle = ensure_repo(st, route).await?;
+    let repo = load(handle.store()).await.map_err(store_err)?;
     let mut layers = Vec::new();
     if let Some(b) = &st.policy_baseline {
         layers.push(serde_json::json!({"source": "baseline", "policy": b}));
@@ -756,12 +749,10 @@ pub async fn http_put(
     body: axum::body::Body,
 ) -> Result<Response, ApiError> {
     let _ = st.auth.require_admin(headers).await.map_err(auth_err)?;
-    ensure_repo(st, route).await?;
+    let handle = ensure_repo(st, route).await?;
     let bytes = crate::collect_body(body).await?;
     let policy = parse_bytes(&bytes).map_err(store_err)?;
-    save(&st.store, &route.id, &policy)
-        .await
-        .map_err(store_err)?;
+    save(handle.store(), &policy).await.map_err(store_err)?;
     Ok((StatusCode::NO_CONTENT, "").into_response())
 }
 
@@ -771,19 +762,20 @@ pub async fn http_delete(
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     let _ = st.auth.require_admin(headers).await.map_err(auth_err)?;
-    ensure_repo(st, route).await?;
-    clear(&st.store, &route.id).await.map_err(store_err)?;
+    let handle = ensure_repo(st, route).await?;
+    clear(handle.store()).await.map_err(store_err)?;
     Ok((StatusCode::NO_CONTENT, "").into_response())
 }
 
-async fn ensure_repo(st: &AppState, route: &RepoRoute) -> Result<(), ApiError> {
-    st.registry.open(&route.id).await.map(|_| ()).map_err(|e| {
-        if matches!(e, walgit_wal::WalError::NotFound) {
-            ApiError::NotFound(format!("{}", route.id))
-        } else {
-            ApiError::Internal(format!("wal: {e}"))
-        }
-    })
+/// The repository that has the name now: an open handle can belong to a deleted one.
+async fn ensure_repo(
+    st: &AppState,
+    route: &RepoRoute,
+) -> Result<std::sync::Arc<walgit_wal::RepoHandle>, ApiError> {
+    let wal_err = crate::smart::wal_err;
+    let handle = st.registry.open(&route.id).await.map_err(wal_err)?;
+    drop(handle.sync_refs().await.map_err(wal_err)?);
+    Ok(handle)
 }
 
 fn auth_err(e: crate::auth::AuthError) -> ApiError {

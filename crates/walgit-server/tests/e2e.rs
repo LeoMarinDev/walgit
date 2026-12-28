@@ -3242,3 +3242,99 @@ async fn local_ref_writes_do_not_block_a_worker() -> TestResult {
     assert_eq!([sync, publish], [true; 2], "sync, publish");
     Ok(())
 }
+
+/// A repository of an older version: no storage ID, and its objects directly below the name.
+async fn put_older_repo(server: &Server, name: &str) -> TestResult {
+    use walgit_store::ObjectStoreExt;
+    let manifest = walgit_proto::v1::Manifest {
+        format_version: walgit_proto::WAL_FORMAT_VERSION,
+        repo: format!("t/{name}"),
+        object_format: "sha1".into(),
+        revision: 1,
+        ..Default::default()
+    };
+    let bytes = prost::Message::encode_to_vec(&manifest);
+    let key = format!("repos/t/{name}/manifest.pb");
+    let mode = walgit_store::PutMode::Create;
+    server.store.put_bytes(&key, bytes, mode).await?;
+    Ok(())
+}
+
+/// The storage ID in the header of an answer.
+fn storage_id(answer: &reqwest::Response) -> anyhow::Result<String> {
+    let value = answer.headers().get("walgit-storage-id");
+    Ok(value.context("no storage ID")?.to_str()?.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_with_a_storage_id_takes_only_that_repository() -> TestResult {
+    const ORIGIN: &str = "https://app.example.com";
+    let server = Server::start_with_tweak(|c| {
+        c.server.cors_origins = vec![ORIGIN.into()];
+    })
+    .await?;
+    let client = reqwest::Client::new();
+    for (name, route) in [("plain", ""), ("lane", "/api")] {
+        let base = format!("{}/t/{name}", server.base_url);
+        let url = format!("{base}{route}");
+        let delete = async |query: &str| -> anyhow::Result<u16> {
+            let answer = client.delete(format!("{url}{query}")).send().await?;
+            Ok(answer.status().as_u16())
+        };
+        let settings = || {
+            let get = client.get(format!("{base}/api/settings"));
+            get.header("Origin", ORIGIN).send()
+        };
+
+        let created = client.put(&url).header("Origin", ORIGIN).send().await?;
+        assert_eq!(created.status(), 201);
+        let id = storage_id(&created)?;
+        assert!(walgit_wal::is_storage_id(&id), "{id}");
+        let shown = settings().await?;
+        assert_eq!(storage_id(&shown)?, id);
+        for answer in [Some(&shown), (route == "/api").then_some(&created)] {
+            let Some(answer) = answer else { continue };
+            let exposed = answer.headers().get("access-control-expose-headers");
+            let exposed = exposed.context("no exposed header")?.to_str()?;
+            assert!(exposed.contains("Walgit-Storage-Id"), "{exposed}");
+        }
+
+        for wrong in [
+            "?storage_id=".to_owned(),
+            "?storage_id".to_owned(),
+            "?storage_id=NONE".to_owned(),
+            "?storage_id=abc".to_owned(),
+            format!("?storage_id={}", "A".repeat(32)),
+            format!("?storage_id={id}&storage_id={id}"),
+            format!("?storage_id={id}&storage_id="),
+        ] {
+            assert_eq!(delete(&wrong).await?, 400, "{wrong}");
+        }
+        let other = format!("?storage_id={}", "0".repeat(32));
+        assert_eq!(delete(&other).await?, 412);
+        assert_eq!(delete("?storage_id=none").await?, 412);
+        assert_eq!(storage_id(&settings().await?)?, id, "a refused delete");
+        let ours = format!("?storage_id={id}");
+        assert_eq!(delete(&ours).await?, 204);
+        assert_eq!(delete(&ours).await?, 404);
+
+        // A late client with the old ID does not delete the next repository.
+        let next = client.put(&url).send().await?;
+        assert_eq!(next.status(), 201);
+        assert_ne!(storage_id(&next)?, id);
+        assert_eq!(delete(&ours).await?, 412);
+        assert_eq!(settings().await?.status(), 200);
+
+        let older = format!("{name}-older");
+        put_older_repo(&server, &older).await?;
+        let base = format!("{}/t/{older}", server.base_url);
+        let shown = client.get(format!("{base}/api/settings")).send().await?;
+        assert_eq!(storage_id(&shown)?, "none");
+        let url = format!("{base}{route}");
+        for (query, status) in [(ours.as_str(), 412), ("?storage_id=none", 204)] {
+            let answer = client.delete(format!("{url}{query}")).send().await?;
+            assert_eq!(answer.status(), status, "{query}");
+        }
+    }
+    Ok(())
+}

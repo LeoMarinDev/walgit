@@ -15,7 +15,7 @@ LFS pre-push. `AGENTS.md §1.4` lists LFS as part of the surface; this is the de
 
 ## 2. Read-through upstream `upstream.lfs` (✅)
 A repository imported from another host keeps its LFS history in that host's LFS server (the import copies packs
-and refs, never LFS — without this, `repos/<o>/<r>/` has no `lfs/` prefix and every push with an LFS-tracked file
+and refs, never LFS — without this, the repository has no `lfs/` prefix and every push with an LFS-tracked file
 fails in git-lfs's pre-push with `(missing) <path>`: our batch says 404 for objects that only upstream has).
 
 **Config** (per repository, D24 settings `[upstream]`; host-level in `walgit.toml` works too; `upstream.git` next
@@ -53,7 +53,8 @@ serves only history, and every object it serves once becomes ours.
 ## 3. One-time bulk backfill (runbook)
 When read-through is not enough (you want every historical object local before the upstream goes away), backfill
 from a machine with disk and bandwidth: bare clone/fetch of the upstream, `git lfs fetch --all origin`, then upload
-`lfs/objects` (git-lfs's on-disk layout is ours) into `repos/<o>/<r>/lfs/objects` with your store's sync tool
+`lfs/objects` (git-lfs's on-disk layout is ours) into `repos/<o>/<r>/storage/<id>/lfs/objects` with your store's sync tool
+(`<id>` is the header `Walgit-Storage-Id` of `GET /{o}/{r}/api/settings`; for `none`, omit `storage/<id>/`)
 (`aws s3 sync`, `gcloud storage rsync`, `rclone`) — create-only, so a second run copies only deltas. Reference: a
 118,391-object / 482 GiB history took ≈ 140 min of `lfs fetch --all` and 6 min of upload on a 44-core VM.
 

@@ -114,8 +114,10 @@ impl Fixture {
     }
 
     fn has_pack(&self) -> bool {
-        let dir = self.id.local_dir(self.cache.path()).join("objects/pack");
-        std::fs::read_dir(dir).is_ok_and(|entries| {
+        let Some(handle) = self.reader.repos.get(&self.id).map(|h| h.clone()) else {
+            return false;
+        };
+        std::fs::read_dir(handle.local.path().join("objects/pack")).is_ok_and(|entries| {
             entries
                 .flatten()
                 .any(|e| e.path().extension().is_some_and(|x| x == "pack"))
@@ -551,5 +553,59 @@ async fn an_open_without_its_caller_keeps_the_gate_until_the_refs_are_written() 
     drop(release);
     let handle = tokio::time::timeout(LIMIT, opener.open(&f.id)).await??;
     ensure!(has_ref(handle.local(), "refs/heads/main")?, "no refs");
+    Ok(())
+}
+
+/// The directory of a deleted repository has no handle in the map while a reader holds it.
+#[tokio::test]
+async fn a_pass_keeps_the_directory_of_a_deleted_repository_for_its_reader() -> Result<()> {
+    let f = Fixture::new(Duration::ZERO).await?;
+    let handle = f.reader.open(&f.id).await?;
+    let dir = handle.local.path().to_path_buf();
+    let guard = handle.sync().await?;
+    f.reader.delete(&f.id).await?;
+    let old = std::time::SystemTime::now() - Duration::from_hours(1);
+    for path in [dir.join("objects/pack"), crate::state::state_path(&dir)] {
+        std::fs::File::open(path)?.set_modified(old)?;
+    }
+    let report = tokio::time::timeout(LIMIT, f.reader.evict_idle())
+        .await
+        .context("the pass does not end")??;
+    ensure!(
+        report.removed_directories == 0 && dir.exists(),
+        "the pass took the directory under a reader: {report:?}"
+    );
+    drop(guard);
+    let removed = async {
+        while dir.exists() || !f.reader.retired.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, removed)
+        .await
+        .context("the directory stays after its reader")
+}
+
+/// A stop can leave the directory of a deleted repository.
+#[tokio::test]
+async fn a_pass_removes_the_directory_of_an_old_storage_id() -> Result<()> {
+    let f = Fixture::new(Duration::ZERO).await?;
+    let old = f.reader.open(&f.id).await?.local.path().to_path_buf();
+    let cache = tempfile::tempdir()?;
+    let other = registry(&f.store, cache.path(), Duration::ZERO);
+    other.delete(&f.id).await?;
+    other.create(&f.id, ObjectFormat::Sha1).await?;
+    let restarted = registry(&f.store, f.cache.path(), Duration::ZERO);
+    let next = restarted.open(&f.id).await?.local.path().to_path_buf();
+    ensure!(next != old && old.exists(), "setup: {}", next.display());
+    let time = std::time::SystemTime::now() - Duration::from_hours(1);
+    for path in [old.join("objects/pack"), crate::state::state_path(&old)] {
+        std::fs::File::open(path)?.set_modified(time)?;
+    }
+    let report = tokio::time::timeout(LIMIT, restarted.evict_idle())
+        .await
+        .context("the pass does not end")??;
+    ensure!(!old.exists(), "the old directory stays: {report:?}");
+    ensure!(next.exists(), "the pass took the open directory");
     Ok(())
 }

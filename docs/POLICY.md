@@ -1,11 +1,11 @@
 # Push policy
 
-Context: **normative spec** of the per-repo push policy language (`repos/<o>/<r>/policy.json`, D16), for anyone
+Context: **normative spec** of the per-repo push policy language (`policy.json`, D16), for anyone
 implementing, reviewing or writing a policy. Technical detail for one sub-module (`crates/walgit-server/src/policy.rs`);
 the operating decision is `AGENTS.md §3 D16`. Read when touching receive-pack authorization or the policy API.
 
 Normative. Implementation: `crates/walgit-server/src/policy.rs`.
-On-store object: `repos/<owner>/<repo>/policy.json` (not on the WAL, not in
+On-store object: `policy.json` with the objects of the repository (D71; not on the WAL, not in
 `walgit.toml`). `GET`/`PUT`/`DELETE /{owner}/{repo}/policy` and
 `walgit repo policy get|set|clear`. A host may add one **baseline** document
 (`[policy] baseline` in `walgit.toml`) that every repository is judged against
