@@ -84,15 +84,19 @@ async fn wait_for_reset(client: &TcpStream) -> Result<()> {
     anyhow::bail!("the connection stays open")
 }
 
-async fn head(client: &mut TcpStream) -> Result<String> {
-    client
-        .write_all(b"HEAD /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .await?;
+/// Send an HTTP/1.1 request, and give the complete head of its answer.
+async fn head(client: &mut (impl AsyncRead + AsyncWrite + Unpin), request: &str) -> Result<String> {
+    client.write_all(request.as_bytes()).await?;
+    client.flush().await?;
     let mut bytes = Vec::new();
-    while !bytes.ends_with(b"\r\n\r\n") {
+    loop {
+        // A part of the body can follow the head.
+        if let Some(end) = bytes.windows(4).position(|end| end == b"\r\n\r\n") {
+            bytes.truncate(end);
+            return Ok(String::from_utf8(bytes)?);
+        }
         anyhow::ensure!(client.read_buf(&mut bytes).await? > 0, "closed");
     }
-    Ok(String::from_utf8(bytes)?)
 }
 
 /// A TLS client that trusts the certificate of `front` and offers the protocols `alpn`.
@@ -706,7 +710,9 @@ async fn an_idle_connection_stays_open() -> Result<()> {
     let mut client = connect(front.addr).await?;
     for _ in 0..2 {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        assert!(head(&mut client).await?.starts_with("HTTP/1.1 200"));
+        let request = "HEAD /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let head = head(&mut client, request).await?;
+        assert!(head.starts_with("HTTP/1.1 200"));
     }
     Ok(())
 }
@@ -787,4 +793,62 @@ async fn an_http2_stream_over_tls_ends_alone() -> Result<()> {
     let front = front(&server, TlsMode::SelfSigned).await?;
     let mut client = tls_connect(&front, &[b"h2"]).await?;
     blocked_stream(&mut client, &front).await
+}
+
+/// One byte more than the window. The server must keep the stream until the client takes this
+/// byte, or nothing can reset the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http2_stream_whose_last_byte_waits_gets_a_reset() -> Result<()> {
+    let server = Server::start().await?;
+    let front = front(&server, TlsMode::Off).await?;
+    let body = vec![1_u8; 65_536];
+    let oid = hex::encode(Sha256::digest(&body));
+    let path = format!("/o/r.git/info/lfs/objects/{oid}");
+    let url = format!("{}{path}", server.base_url);
+    let put = reqwest::Client::new().put(url).body(body).send().await?;
+    assert!(put.status().is_success(), "put: {}", put.status());
+
+    let mut client = connect(front.addr).await?;
+    let mut bytes = http2_start();
+    bytes.extend(http2_get(1, &path)?);
+    client.write_all(&bytes).await?;
+    let answer = answered(&mut client, 1).await;
+    assert_eq!(answer.unwrap_err().to_string(), "reset of stream 1");
+    Ok(())
+}
+
+/// The head that `serve` gives to a loopback client that asks for `X-Accel-Redirect`.
+async fn accel_head(tls: TlsMode) -> Result<String> {
+    let server = Server::start_with_tweak(|c| c.server.accel_redirect = true).await?;
+    let fake_urls = &server.store.fake_object_urls;
+    fake_urls.store(true, std::sync::atomic::Ordering::Relaxed);
+    let front = front(&server, tls).await?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: localhost\r\nX-Walgit-Capabilities: accel-redirect\r\n\r\n",
+        front.path
+    );
+    let head = if tls == TlsMode::Off {
+        head(&mut connect(front.addr).await?, &request).await?
+    } else {
+        head(&mut tls_connect(&front, &[]).await?, &request).await?
+    };
+    Ok(head.to_lowercase())
+}
+
+/// The plain listener gives the address of the client, so a proxy on loopback has the trust.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_loopback_client_gets_an_accel_redirect() -> Result<()> {
+    let head = accel_head(TlsMode::Off).await?;
+    assert!(head.contains("\r\nx-accel-redirect: "), "{head}");
+    Ok(())
+}
+
+/// The TLS listener gives no address, so its client never gets the store credentials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tls_loopback_client_gets_no_accel_redirect() -> Result<()> {
+    let head = accel_head(TlsMode::SelfSigned).await?;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(!head.contains("\r\nx-accel-redirect:"), "{head}");
+    assert!(!head.contains("\r\nx-walgit-store-"), "{head}");
+    Ok(())
 }
