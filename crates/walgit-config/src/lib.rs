@@ -51,7 +51,8 @@ pub struct ServerConfig {
     pub max_concurrent_per_repo: usize,
     /// Longest time in which a request moves no frame of its request body or of its response
     /// body; 0 = no limit. It is not a limit for the total time, so a long clone continues.
-    /// Keep it above `content_fetch.timeout`: the checks of a push are silent for that long.
+    /// Keep it above `content_fetch.timeout`: the checks of a push without side-band are
+    /// silent for that long. With side-band, a push sends a heartbeat every 5 s after its upload.
     #[serde(with = "humantime_serde")]
     pub request_timeout: Duration,
     /// Graceful drain after SIGTERM: new object work (fetch/push/LFS) is

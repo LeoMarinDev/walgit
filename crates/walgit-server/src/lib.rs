@@ -44,6 +44,7 @@ pub mod forward;
 mod fsck_findings;
 pub mod guarded_push;
 pub mod health;
+mod heartbeat;
 pub mod instance;
 pub mod lfs;
 pub mod lfs_upstream;

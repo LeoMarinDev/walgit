@@ -734,6 +734,14 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Rejected.** A limit for the total time: it stops a long clone. A limit until the response starts: a fetch
     sends its head early. The timeout layers of `tower-http`: one clock for each body, and a timer that needs a poll.
 
+- **D66 (2026-12-28): A push sends a heartbeat after its upload.** The index, the checks and the publish had no
+  output, so `server.request_timeout` (D65) could end a correct push. With side-band, the server now sends the
+  empty packet `0005\x01` on band 1 every 5 s, as `git receive-pack` does (`receive.keepAlive`). The client shows
+  nothing. It starts at the end of the upload, so an upload that hangs still reaches the limit. It ends after
+  24 h, so a check that hangs also reaches the limit. Without side-band, there is no channel for it.
+  - **Rejected.** A text on band 2: a line for the user every 5 s, also with `--quiet`. A heartbeat during the
+    upload: it hides an upload that hangs. A reset of the clock without a byte: a proxy still sees silence.
+
 ## 5. Working rules
 
 - **No backwards compatibility (pre-1.0, banner at top):** change the shape and delete the old one in the same

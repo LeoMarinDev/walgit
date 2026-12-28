@@ -15,6 +15,7 @@ use walgit_git::stop::task_failed;
 
 use crate::AppState;
 use crate::error::ApiError;
+use crate::heartbeat::{PACE, UploadEnd, with_heartbeat};
 use crate::pktline;
 use crate::repo::RepoRoute;
 use crate::stream::{VecWriter, body_to_async_read, maybe_gunzip, write_body_pipe};
@@ -1060,18 +1061,18 @@ pub async fn receive_pack(
             updates: txn.updates.clone(),
             ..Default::default()
         };
-        let report = match receive_pack_process(
+        let (pack_reader, upload) = UploadEnd::new(pack_reader);
+        let work = receive_pack_process(
             &st_arc,
             &handle,
             guard,
             txn,
             caps.clone(),
-            pack_reader,
+            Box::new(pack_reader),
             &who,
             request_id,
-        )
-        .await
-        {
+        );
+        let report = match with_heartbeat(&mut writer, upload, PACE, work).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(repo = %repo, error = %e.message(), "receive-pack failed");
@@ -1118,6 +1119,8 @@ async fn receive_pack_process(
     // A delete needs no object. A pack beside it could bring excluded contents, and
     // `git receive-pack` does not read it either.
     let pack_reader = if guarded {
+        // Its drop is the end of the upload for the heartbeat.
+        drop(pack_reader);
         Box::new(tokio::io::empty())
     } else {
         pack_reader

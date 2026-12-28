@@ -13,8 +13,10 @@ max_concurrent_requests = 512     # all requests of this server, until the respo
 max_concurrent_per_repo = 64      # per-repo cap (upload-pack / receive-pack)
 request_timeout = "1h"            # longest time in which a request moves no byte in either direction; 0s = no limit.
                                   # Not a limit for the total time: a long clone or push continues. Above it: 504, or a
-                                  # broken response if it started. Keep it above content_fetch.timeout, because the
-                                  # checks of a push send nothing.
+                                  # broken response if it started.
+                                  # Keep it above content_fetch.timeout, because the checks of a push without
+                                  # side-band send nothing. With side-band: a heartbeat every 5 s after the upload,
+                                  # for at most 24 h.
 drain_timeout = "20s"             # after SIGTERM, phase 2: how long in-flight requests may finish once /readyz is 503
                                   # and new fetch/push/LFS are refused (503 + Retry-After). The running maintenance unit
                                   # is interrupted at once in phase 1 while serving continues.

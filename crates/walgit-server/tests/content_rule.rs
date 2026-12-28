@@ -4357,7 +4357,7 @@ fn pack_without(src: &Source, tip: &str, base: &str, omit: &[&str]) -> Vec<u8> {
 }
 
 /// Each command is a ref, its old ID and its new ID. An empty ID is the zero ID.
-fn push_body(commands: &[(&str, &str, &str)], pack: &[u8]) -> Vec<u8> {
+fn push_body_with(caps: &str, commands: &[(&str, &str, &str)], pack: &[u8]) -> Vec<u8> {
     let zero = "0".repeat(40);
     let id = |hex: &str| {
         if hex.is_empty() {
@@ -4368,17 +4368,38 @@ fn push_body(commands: &[(&str, &str, &str)], pack: &[u8]) -> Vec<u8> {
     };
     let mut body = Vec::new();
     for (n, (name, old, new)) in commands.iter().enumerate() {
-        let caps = if n == 0 {
-            "\0report-status agent=raw/1"
-        } else {
-            ""
-        };
-        let line = format!("{} {} {name}{caps}\n", id(old), id(new));
+        let first = if n == 0 { caps } else { "" };
+        let line = format!("{} {} {name}{first}\n", id(old), id(new));
         write!(body, "{:04x}{line}", line.len() + 4).unwrap();
     }
     body.extend_from_slice(b"0000");
     body.extend_from_slice(pack);
     body
+}
+
+fn push_body(commands: &[(&str, &str, &str)], pack: &[u8]) -> Vec<u8> {
+    push_body_with("\0report-status agent=raw/1", commands, pack)
+}
+
+const SIDE_BAND: &str = "\0report-status side-band-64k agent=raw/1";
+const HEARTBEAT: &[u8] = b"0005\x01";
+
+fn has_heartbeat(bytes: &[u8]) -> bool {
+    bytes.windows(HEARTBEAT.len()).any(|part| part == HEARTBEAT)
+}
+
+/// The data of band 1. It panics if a packet is not complete.
+fn band_1(mut bytes: &[u8]) -> String {
+    let mut data = Vec::new();
+    while !bytes.is_empty() {
+        let length = std::str::from_utf8(&bytes[..4]).unwrap();
+        let length = usize::from_str_radix(length, 16).unwrap().max(4);
+        if length > 4 && bytes[4] == 1 {
+            data.extend_from_slice(&bytes[5..length]);
+        }
+        bytes = &bytes[length..];
+    }
+    String::from_utf8(data).unwrap()
 }
 
 fn push_request(base: &str, name: &str, body: Vec<u8>) -> reqwest::RequestBuilder {
@@ -7535,4 +7556,93 @@ async fn a_short_fault_gives_no_finding() {
     assert!(!download(&second, repo, &format!("{last}.pack"), None).await);
     finding(&handle, last).await;
     assert_eq!(check_of(&handle, short).await, None);
+}
+
+/// The checks take longer than `server.request_timeout`, and the client is a normal Git.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_with_long_checks_gets_its_report() {
+    let src = source();
+    let (server, _handle) = empty_front(|_| {}).await;
+    let limit = |c: &mut Config| c.server.request_timeout = Duration::from_secs(8);
+    let (_state, link, base, _cache) = counted_with(&server, limit).await;
+    let (url, spec) = (format!("{base}/o/r.git"), format!("{}:{MAIN}", src.c3));
+
+    let gate = link.gate_next("get", "policy.json");
+    let client = tokio::task::spawn_blocking(move || push(&src, &url, &[&spec]));
+    step("checks", gate.entered()).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    gate.release();
+    let text = step("push", client).await.unwrap().unwrap();
+    assert!(text.contains("-> main"), "{text}");
+}
+
+/// With and without an absent-blob record, and for a delete, which does not read its upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_heartbeat_comes_during_the_checks_and_keeps_the_report() {
+    let src = source();
+    let server = front_with(|_| {}).await;
+    step("put repo", server.put_repo("o", "plain"))
+        .await
+        .unwrap();
+    repo_without_images(&server, &src, "guarded").await;
+    let (_state, link, base, _cache) = counted(&server).await;
+    let tip = commit_files(&src, &src.c3, &[("b.txt", Some("new\n"))]);
+    let all = pack_for(&src, &["--revs"], &format!("{}\n", src.c3));
+    let new = pack_without(&src, &tip, &src.c3, &[]);
+    let pushes = [
+        ("plain", "", src.c3.as_str(), all),
+        ("guarded", "", tip.as_str(), new),
+        ("guarded", tip.as_str(), "", Vec::new()),
+    ];
+    for (name, old, id, pack) in pushes {
+        let body = push_body_with(SIDE_BAND, &[(WS, old, id)], &pack);
+        let gate = link.gate_next("get", "policy.json");
+        let answer = step("push", push_request(&base, name, body).send()).await;
+        let mut answer = answer.unwrap();
+        step("checks", gate.entered()).await;
+        let mut bytes = Vec::new();
+        let read = async {
+            while !has_heartbeat(&bytes) {
+                let part = answer.chunk().await.unwrap();
+                bytes.extend_from_slice(&part.expect("the response is open"));
+            }
+        };
+        step("heartbeat", read).await;
+        gate.release();
+        let read = async {
+            while let Some(part) = answer.chunk().await.unwrap() {
+                bytes.extend_from_slice(&part);
+            }
+        };
+        step("report", read).await;
+        let report = band_1(&bytes);
+        assert!(report.contains("unpack ok"), "{name} {old}: {report}");
+        assert!(
+            report.contains(&format!("ok {WS}")),
+            "{name} {old}: {report}"
+        );
+    }
+}
+
+/// The upload stops in the middle of its pack. It gets no heartbeat, so the limit ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_hangs_gets_no_heartbeat() {
+    let src = source();
+    let (server, _handle) = empty_front(|_| {}).await;
+    let limit = |c: &mut Config| c.server.request_timeout = Duration::from_secs(8);
+    let (_state, _link, base, _cache) = counted_with(&server, limit).await;
+    let start = push_body_with(SIDE_BAND, &[(MAIN, "", &src.c3)], b"PACK");
+    let start = futures::stream::iter([Ok::<_, std::io::Error>(start)]);
+    let body = reqwest::Body::wrap_stream(start.chain(futures::stream::pending()));
+    let request = push_request(&base, "r", Vec::new()).body(body);
+    let mut answer = step("push", request.send()).await.unwrap();
+    let mut bytes = Vec::new();
+    let read = async {
+        while let Ok(Some(part)) = answer.chunk().await {
+            bytes.extend_from_slice(&part);
+        }
+    };
+    step("end of the response", read).await;
+    assert!(!has_heartbeat(&bytes));
+    assert!(!band_1(&bytes).contains("unpack"), "no report");
 }
