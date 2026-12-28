@@ -742,6 +742,15 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Rejected.** A text on band 2: a line for the user every 5 s, also with `--quiet`. A heartbeat during the
     upload: it hides an upload that hangs. A reset of the clock without a byte: a proxy still sees silence.
 
+- **D67 (2026-12-28): The server resets the connection of a client that does not read.** D65 ends the work of such a
+  request, but hyper then waited for the full socket without an end. `WriteLimit` is around each accepted
+  `TcpStream`, below TLS, so it covers HTTP/1.1, HTTP/2 and TLS. Its timer runs only while the socket accepts no
+  byte, for `server.request_timeout`. A slow client that reads and an idle connection thus continue. All streams
+  of an HTTP/2 connection end, because they share the blocked socket. It is a reset, so that the kernel does not
+  keep the unsent bytes. `walgit_http_write_timeout_total` counts it.
+  - **Rejected.** A wrapper above TLS: TLS accepts bytes while the socket is full. A close in the layer of D65: it
+    does not have the connection. A new key: a blocked write is also time without progress.
+
 ## 5. Working rules
 
 - **No backwards compatibility (pre-1.0, banner at top):** change the shape and delete the old one in the same

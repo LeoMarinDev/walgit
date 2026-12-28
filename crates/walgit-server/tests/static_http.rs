@@ -4,10 +4,96 @@
 
 mod harness;
 
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use harness::Server;
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream};
+use walgit_config::TlsMode;
+use walgit_server::AppState;
+
+const BLOCKED_OBJECT: usize = 16 * 1024 * 1024;
+
+/// An instance with the listeners of production and a `request_timeout` of 2 s.
+struct Front {
+    state: Arc<AppState>,
+    addr: SocketAddr,
+    /// The path of an object that is larger than the socket buffers.
+    path: String,
+    _cache: tempfile::TempDir,
+}
+
+async fn front(server: &Server, tls: TlsMode) -> Result<Front> {
+    server.put_repo("o", "r").await?;
+    let body = vec![0_u8; BLOCKED_OBJECT];
+    let path = format!(
+        "/o/r.git/info/lfs/objects/{}",
+        hex::encode(Sha256::digest(&body))
+    );
+    let url = format!("{}{path}", server.base_url);
+    let put = reqwest::Client::new().put(url).body(body).send().await?;
+    assert!(put.status().is_success(), "put: {}", put.status());
+
+    // `serve` does not report its address, so find a free port first.
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let cache = tempfile::tempdir()?;
+    let mut cfg = (*server.state.cfg).clone();
+    cfg.cache.dir = cache.path().to_path_buf();
+    cfg.server.listen = addr;
+    cfg.server.public_url = None;
+    cfg.server.request_timeout = Duration::from_secs(2);
+    cfg.server.tls.mode = tls;
+    let state = AppState::new(Arc::new(cfg), server.store.clone()).await?;
+    tokio::spawn(walgit_server::serve(state.clone(), std::future::pending()));
+    Ok(Front {
+        state,
+        addr,
+        path,
+        _cache: cache,
+    })
+}
+
+/// A client with a small receive buffer, so that the server soon has a full socket.
+async fn connect(addr: SocketAddr) -> Result<TcpStream> {
+    for _ in 0..200 {
+        let socket = TcpSocket::new_v4()?;
+        socket.set_recv_buffer_size(64 * 1024)?;
+        if let Ok(client) = socket.connect(addr).await {
+            return Ok(client);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("the server does not listen")
+}
+
+/// Wait for the reset of the server without a read.
+async fn wait_for_reset(client: &TcpStream) -> Result<()> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        if let Some(error) = client.take_error()? {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("the connection stays open")
+}
+
+async fn head(client: &mut TcpStream) -> Result<String> {
+    client
+        .write_all(b"HEAD /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await?;
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        anyhow::ensure!(client.read_buf(&mut bytes).await? > 0, "closed");
+    }
+    Ok(String::from_utf8(bytes)?)
+}
 
 fn hdr(r: &reqwest::Response, name: &str) -> String {
     r.headers()
@@ -455,5 +541,84 @@ async fn healthz_carries_the_build_version() -> Result<()> {
     assert_eq!(v["status"], "ok");
     assert!(v["version"].as_str().is_some_and(|s| !s.is_empty()));
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_does_not_read_loses_its_connection() -> Result<()> {
+    let server = Server::start().await?;
+    let front = front(&server, TlsMode::Off).await?;
+    let mut client = connect(front.addr).await?;
+    let request = format!("GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", front.path);
+    client.write_all(request.as_bytes()).await?;
+    wait_for_reset(&client).await?;
+
+    let start = Instant::now();
+    while front.state.inflight.get() > 0 {
+        anyhow::ensure!(start.elapsed() < Duration::from_secs(10), "still counted");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let metrics = server.get_text("/metrics", &[]).await?;
+    assert!(metrics.contains("walgit_http_write_timeout_total"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tls_client_that_does_not_read_loses_its_connection() -> Result<()> {
+    let server = Server::start().await?;
+    let front = front(&server, TlsMode::SelfSigned).await?;
+    let pem = front.state.tls.as_ref().unwrap().cert_pem.clone();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut pem.as_bytes()) {
+        roots.add(cert?)?;
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut client = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect("localhost".try_into()?, connect(front.addr).await?)
+        .await?;
+    let request = format!("GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", front.path);
+    client.write_all(request.as_bytes()).await?;
+    client.flush().await?;
+    wait_for_reset(client.get_ref().0).await
+}
+
+/// The windows of HTTP/2 are at their maximum, so only the socket blocks the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http2_client_that_does_not_read_loses_its_connection() -> Result<()> {
+    let server = Server::start().await?;
+    let front = front(&server, TlsMode::Off).await?;
+    let mut client = connect(front.addr).await?;
+
+    // HPACK: `:method: GET`, `:scheme: http`, then `:path` and `:authority` as literals.
+    let mut headers = vec![0x82, 0x86];
+    for (name, value) in [(0x04, front.path.as_str()), (0x01, "localhost")] {
+        headers.extend([name, u8::try_from(value.len())?]);
+        headers.extend(value.as_bytes());
+    }
+    let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    // SETTINGS with INITIAL_WINDOW_SIZE, then WINDOW_UPDATE for the connection.
+    bytes.extend([0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff]);
+    bytes.extend([0, 0, 4, 8, 0, 0, 0, 0, 0, 0x7f, 0xff, 0, 0]);
+    // HEADERS on stream 1 with END_STREAM and END_HEADERS.
+    bytes.extend([0, 0, u8::try_from(headers.len())?, 1, 5, 0, 0, 0, 1]);
+    bytes.extend(headers);
+    client.write_all(&bytes).await?;
+    wait_for_reset(&client).await
+}
+
+/// The connection is idle before its first request and between two requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_connection_stays_open() -> Result<()> {
+    let server = Server::start().await?;
+    let front = front(&server, TlsMode::Off).await?;
+    let mut client = connect(front.addr).await?;
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(head(&mut client).await?.starts_with("HTTP/1.1 200"));
+    }
     Ok(())
 }

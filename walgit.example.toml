@@ -17,6 +17,8 @@ request_timeout = "1h"            # longest time in which a request moves no byt
                                   # Keep it above content_fetch.timeout, because the checks of a push without
                                   # side-band send nothing. With side-band: a heartbeat every 5 s after the upload,
                                   # for at most 24 h.
+                                  # Also the limit for a client that does not read: if its socket accepts no byte
+                                  # for this time, the server resets the connection.
 drain_timeout = "20s"             # after SIGTERM, phase 2: how long in-flight requests may finish once /readyz is 503
                                   # and new fetch/push/LFS are refused (503 + Retry-After). The running maintenance unit
                                   # is interrupted at once in phase 1 while serving continues.

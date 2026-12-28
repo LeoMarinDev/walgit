@@ -53,6 +53,8 @@ pub struct ServerConfig {
     /// body; 0 = no limit. It is not a limit for the total time, so a long clone continues.
     /// Keep it above `content_fetch.timeout`: the checks of a push without side-band are
     /// silent for that long. With side-band, a push sends a heartbeat every 5 s after its upload.
+    /// It is also the longest time in which a socket accepts no byte of the server. Then the
+    /// server resets the connection, with all streams of an HTTP/2 connection.
     #[serde(with = "humantime_serde")]
     pub request_timeout: Duration,
     /// Graceful drain after SIGTERM: new object work (fetch/push/LFS) is

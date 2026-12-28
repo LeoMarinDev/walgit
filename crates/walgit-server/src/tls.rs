@@ -24,11 +24,11 @@ use std::{
 use anyhow::Context as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio_rustls::{Accept, TlsAcceptor, server::TlsStream};
 use walgit_config::{Config, TlsMode};
 
 use crate::TcpAccept;
+use crate::write_limit::WriteLimit;
 
 /// The loaded server identity: rustls config plus the PEM chain for `/services/public/ca.pem`.
 pub struct Tls {
@@ -151,7 +151,7 @@ impl axum::serve::Listener for TlsListener {
         loop {
             match self.tcp.accept().await {
                 Ok((stream, addr)) => {
-                    if let Err(e) = stream.set_nodelay(true) {
+                    if let Err(e) = stream.tcp().set_nodelay(true) {
                         tracing::debug!(error = ?e, %addr, "failed to set TCP_NODELAY");
                     }
                     return (LazyTls::Handshaking(self.acceptor.accept(stream)), addr);
@@ -168,14 +168,14 @@ impl axum::serve::Listener for TlsListener {
 
 /// A TLS connection whose handshake completes on first use.
 pub enum LazyTls {
-    Handshaking(Accept<TcpStream>),
-    Ready(TlsStream<TcpStream>),
+    Handshaking(Accept<WriteLimit>),
+    Ready(TlsStream<WriteLimit>),
     Failed,
 }
 
 impl LazyTls {
     /// Drive the handshake; `Ready(Ok(stream))` once established.
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&mut TlsStream<TcpStream>>> {
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&mut TlsStream<WriteLimit>>> {
         loop {
             match self {
                 LazyTls::Ready(s) => return Poll::Ready(Ok(s)),

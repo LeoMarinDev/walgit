@@ -69,6 +69,7 @@ pub mod stream;
 pub mod telemetry;
 pub mod tls;
 pub mod web;
+mod write_limit;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -89,6 +90,7 @@ use walgit_store::DynStore;
 
 use crate::error::ApiError;
 use crate::repo::{RepoRoute, parse_repo_route};
+use crate::write_limit::WriteLimit;
 
 /// Shared server state.
 pub struct AppState {
@@ -520,10 +522,15 @@ pub(crate) async fn collect_body(body: Body) -> Result<Bytes, ApiError> {
 /// resolve the name to IPv6 first (a v4-only bind looks like connection refused).
 pub(crate) struct TcpAccept {
     listeners: Vec<tokio::net::TcpListener>,
+    /// The limit for a blocked write of each connection ([`WriteLimit`]).
+    write_limit: std::time::Duration,
 }
 
 impl TcpAccept {
-    pub async fn bind(addr: std::net::SocketAddr) -> anyhow::Result<Self> {
+    pub async fn bind(
+        addr: std::net::SocketAddr,
+        write_limit: std::time::Duration,
+    ) -> anyhow::Result<Self> {
         let first = tokio::net::TcpListener::bind(addr).await?;
         let bound = first.local_addr()?;
         let mut listeners = vec![first];
@@ -533,20 +540,22 @@ impl TcpAccept {
                 Err(e) => tracing::debug!(%twin, error = %e, "loopback twin not bound"),
             }
         }
-        Ok(Self { listeners })
+        Ok(Self {
+            listeners,
+            write_limit,
+        })
     }
 
-    pub async fn accept(
-        &mut self,
-    ) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
-        match self.listeners.as_mut_slice() {
+    pub async fn accept(&mut self) -> std::io::Result<(WriteLimit, std::net::SocketAddr)> {
+        let (stream, addr) = match self.listeners.as_mut_slice() {
             [a] => a.accept().await,
             [a, b] => tokio::select! {
                 r = a.accept() => r,
                 r = b.accept() => r,
             },
             _ => unreachable!("TcpAccept always has 1 or 2 sockets"),
-        }
+        }?;
+        Ok((WriteLimit::new(stream, self.write_limit), addr))
     }
 
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
@@ -575,7 +584,7 @@ fn loopback_twin(addr: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
 struct NodelayListener(TcpAccept);
 
 impl axum::serve::Listener for NodelayListener {
-    type Io = tokio::net::TcpStream;
+    type Io = WriteLimit;
     type Addr = std::net::SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -594,13 +603,12 @@ impl axum::serve::Listener for NodelayListener {
     }
 }
 
-/// Enable `TCP_NODELAY` on an accepted stream. Applied via `Listener::tap_io` so
-/// the connection stays a plain `TcpStream` and axum's blanket `Connected` impl
-/// for `TapIo` supplies the peer `SocketAddr` to `ConnectInfo` (used by the
-/// accel-redirect loopback check). Git's receive-pack status is many small
-/// pkt-lines; leaving Nagle on turns those into delayed-ACK stalls.
-fn set_nodelay(stream: &mut tokio::net::TcpStream) {
-    if let Err(e) = stream.set_nodelay(true) {
+/// Enable `TCP_NODELAY` on an accepted stream. Applied via `Listener::tap_io`, because
+/// axum's blanket `Connected` impl for `TapIo` supplies the peer `SocketAddr` to
+/// `ConnectInfo` (used by the accel-redirect loopback check). Git's receive-pack status is
+/// many small pkt-lines; leaving Nagle on turns those into delayed-ACK stalls.
+fn set_nodelay(stream: &mut WriteLimit) {
+    if let Err(e) = stream.tcp().set_nodelay(true) {
         tracing::debug!(error = ?e, "failed to set TCP_NODELAY");
     }
 }
@@ -620,7 +628,8 @@ pub async fn serve(
     bridge::spawn_sweeper(state.clone());
     spawn_runtime_watchdog(state.registry.tasks().clone(), state.inflight.clone());
     let app = router(state);
-    let listener = TcpAccept::bind(addr).await?;
+    let write_limit = state_for_shutdown.cfg.server.request_timeout;
+    let listener = TcpAccept::bind(addr, write_limit).await?;
     let tls = state_for_shutdown.tls.clone();
     tracing::info!(%addr, addrs = ?listener.addrs(), tls = tls.is_some(), url = %listen_url(&state_for_shutdown.cfg), "walgit-server listening");
 
@@ -722,7 +731,7 @@ const UNIT_STOP_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 mod listen_tests {
     #[tokio::test]
     async fn ipv4_loopback_also_accepts_ipv6() {
-        let m = super::TcpAccept::bind("127.0.0.1:0".parse().unwrap())
+        let m = super::TcpAccept::bind("127.0.0.1:0".parse().unwrap(), std::time::Duration::ZERO)
             .await
             .unwrap();
         let port = m.local_addr().unwrap().port();
