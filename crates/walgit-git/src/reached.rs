@@ -255,10 +255,19 @@ impl<O: Objects> Walk<'_, O> {
         }
         let mut parents = Vec::new();
         let mut seconds = 0;
+        let lines = data.data.split(|byte| *byte == b'\n').skip(1);
+        let parent_lines = lines.take_while(|l| l.starts_with(b"parent ")).count();
         // `parent_ids` hides a parse error, so each field is examined here.
-        for token in CommitRefIter::from_bytes(data.data, id.kind()) {
+        let tokens = CommitRefIter::from_bytes(data.data, id.kind());
+        for (line, token) in tokens.enumerate() {
             use gix_object::commit::ref_iter::Token;
-            match token.map_err(|e| GitError::Gix(Box::new(e)))? {
+            let token = match token {
+                Ok(token) => token,
+                // The tree and all parents are known. The date changes only the sequence.
+                Err(_) if line > parent_lines => break,
+                Err(e) => return Err(GitError::Gix(Box::new(e))),
+            };
+            match token {
                 Token::Parent { id } => parents.push(id),
                 Token::Committer { signature } => {
                     seconds = signature.seconds();
