@@ -180,7 +180,7 @@ impl Stopped {
             let Ok(lock) = std::fs::File::open(attempt.unwrap().path().join(".lock")) else {
                 continue;
             };
-            tokio::task::spawn_blocking(move || lock.lock())
+            tokio::task::spawn_blocking(move || wait_for_worker(&lock))
                 .await
                 .unwrap()
                 .unwrap();
@@ -198,6 +198,27 @@ impl Stopped {
         let done = tokio::time::timeout(BOUND, self.unit).await;
         format!("{:#}", done.expect("unit").unwrap().unwrap_err())
     }
+}
+
+/// Wait for the worker that holds the scratch. The explicit unlock also frees the lock for a
+/// copy of the descriptor that a child of another test has until its `exec`.
+fn wait_for_worker(lock: &std::fs::File) -> std::io::Result<()> {
+    lock.lock()?;
+    lock.unlock()
+}
+
+#[test]
+fn the_wait_for_a_worker_frees_the_lock_for_a_forked_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".lock");
+    let lock = std::fs::File::create(&path).unwrap();
+    // As in a forked child, the copy has the same open file description.
+    let copy = lock.try_clone().unwrap();
+    wait_for_worker(&lock).unwrap();
+    drop(lock);
+    let next = std::fs::File::open(&path).unwrap();
+    next.try_lock().expect("the copy does not keep the lock");
+    drop(copy);
 }
 
 /// Other due units can go before the request, but it does not end without its rebuild.
