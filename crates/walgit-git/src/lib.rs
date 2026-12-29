@@ -18,6 +18,7 @@ pub mod pack_segments;
 pub mod packfile_uri;
 pub mod pkt;
 pub mod push_filter;
+pub mod reached;
 pub mod receive;
 pub mod remote_access;
 pub mod repair;
