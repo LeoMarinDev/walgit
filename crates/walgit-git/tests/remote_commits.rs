@@ -7,6 +7,7 @@
 mod common;
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -436,4 +437,75 @@ async fn at_most_four_commands_run_at_the_same_time() {
         .map(|n| n.trim().parse::<usize>().unwrap())
         .max();
     assert_eq!(most, Some(4));
+}
+
+/// The first `count` commits of a ref of the remote.
+fn oldest(f: &Fixture, name: &str, count: usize) -> Vec<String> {
+    let list = run_git(&f.remote, &["rev-list", "--reverse", name]);
+    list.lines().take(count).map(str::to_owned).collect()
+}
+
+// One copy of this history has about 3 MB, so one copy for each entry exceeds the limit.
+#[tokio::test]
+async fn many_old_commits_of_one_ref_share_one_copy_of_its_history() {
+    const LIMIT: u64 = 8 << 20;
+    let f = Fixture::new("sha1");
+    f.src.many_commits(&f.main[0]);
+    let to = f.remote.to_str().unwrap();
+    run_git(&f.src.dir, &["push", "-q", to, "refs/heads/many"]);
+    let old = oldest(&f, "refs/heads/many", 12);
+    for count in [3, 12] {
+        let questions: Vec<_> = old[..count]
+            .iter()
+            .map(|sha| (sha.as_str(), Some("refs/heads/many")))
+            .collect();
+        let tested = f.try_ask(&questions, LIMIT, 30).await.unwrap();
+        assert_eq!(tested.limit, None);
+        assert!(tested.bytes < LIMIT, "{count}: {}", tested.bytes);
+        let found = tested.findings.iter().map(|f| (f.exists, f.contained));
+        assert!(found.eq(vec![PRESENT; count]), "{count}");
+    }
+}
+
+/// A script for `git fast-import`: 3000 commits on `long`. Each tenth commit merges a side
+/// branch that starts 15 commits before it.
+fn merged_branches() -> String {
+    let mut script = String::new();
+    for n in 1..=3000 {
+        let mut commit = |mark: usize, name: &str, parents: &str| {
+            let head = format!("commit refs/heads/{name}\nmark :{mark}\n");
+            script.push_str(&head);
+            writeln!(script, "committer t <t@t> {n} +0000\ndata 0\n{parents}").unwrap();
+        };
+        let first = if n == 1 {
+            String::new()
+        } else {
+            format!("from :{}\n", n - 1)
+        };
+        if n > 20 && n % 10 == 0 {
+            commit(10_000 + n, "part", &format!("from :{}\n", n - 15));
+            commit(n, "long", &format!("{first}merge :{}\n", 10_000 + n));
+        } else {
+            commit(n, "long", &first);
+        }
+    }
+    script
+}
+
+// With the mark of the first fetch, the remote sends the history of each older side branch. The
+// complete history has more than 500 kB, and the part after these commits has about 60 kB.
+#[tokio::test]
+async fn commits_near_the_tip_do_not_copy_the_older_side_branches() {
+    let f = Fixture::new("sha1");
+    let script = merged_branches();
+    f.src
+        .git_with_input(&["fast-import", "--quiet", "--force"], &script);
+    let to = f.remote.to_str().unwrap();
+    run_git(&f.src.dir, &["push", "-q", to, "refs/heads/long"]);
+    let near = ["long~100", "long~99"].map(|name| f.src.rev(name));
+    let questions = [0, 1].map(|n| (near[n].as_str(), Some("refs/heads/long")));
+    let tested = f.try_ask(&questions, BIG, 30).await.unwrap();
+    let found = tested.findings.iter().map(|f| (f.exists, f.contained));
+    assert!(found.eq([PRESENT; 2]));
+    assert!(tested.bytes < 300_000, "{}", tested.bytes);
 }

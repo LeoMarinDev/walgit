@@ -410,6 +410,10 @@ One result for each entry, in the sequence of the request.
   result belongs to this commit.
 - `bytes`: the size of the private files at the last look.
 
+The two results are separate: `contained: no` can come with `exists: unknown`.
+The complete history of the ref then proves that the ref does not contain the
+commit, but the remote can still have it.
+
 `no` is a proof at the time of the call. A later push can change it. `unknown`
 is not `no`, and it has a reason in `exists_reason` or `contained_reason`:
 

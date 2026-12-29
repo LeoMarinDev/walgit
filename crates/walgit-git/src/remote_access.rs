@@ -2133,4 +2133,34 @@ mod tests {
         std::fs::write(&path, long).unwrap();
         assert!(!is_protocol_2(&read_trace(&path)));
     }
+
+    #[tokio::test]
+    async fn close_waits_for_the_end_of_each_recorded_group() {
+        let parent = tempfile::tempdir().unwrap();
+        let access = RemoteAccess::open(OpenRemote {
+            url: &RemoteUrl::parse("https://localhost/r.git").unwrap(),
+            credential: &Credential::None,
+            private_hosts: &["localhost".to_owned()],
+            parent: parent.path(),
+            git: Path::new("git"),
+            ssh: Path::new("ssh"),
+            deadline: Instant::now() + Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let dir = access.dir().to_path_buf();
+        assert!(dir.exists());
+        let mut command = Command::new("sleep");
+        let mut child = command.arg("0.5").process_group(0).spawn().unwrap();
+        let group = Pid::from_raw(child.id().unwrap().try_into().unwrap()).unwrap();
+        access.groups().push(group);
+        // A group exists until its last process is reaped.
+        let reaped = tokio::spawn(async move { child.wait().await });
+
+        access.close().await.unwrap();
+        let end = test_kill_process_group(group);
+        assert_eq!(end, Err(rustix::io::Errno::SRCH));
+        assert!(reaped.await.unwrap().unwrap().success());
+        assert!(!dir.exists());
+    }
 }

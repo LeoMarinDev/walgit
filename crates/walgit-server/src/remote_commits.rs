@@ -236,7 +236,9 @@ fn question(entry: Entry) -> Result<Question, RemoteError> {
     })
 }
 
-/// None if the client goes away. No process and no private file stays after the return.
+/// None if the client goes away. No process and no private file stays after the return, with one
+/// exception: if the work ends during [`RemoteAccess::open`], the directory can still exist for a
+/// short time. Its drop deletes it, and no process exists at that point.
 async fn work<T>(
     cfg: &Config,
     call: &Call,

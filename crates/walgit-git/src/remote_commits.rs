@@ -25,6 +25,9 @@ use crate::stop::task_failed;
 
 /// `git` commands of one call at the same time.
 const MAX_PROCESSES: usize = 4;
+/// Open questions of one ref that [`Test::ask_near`] can take. It copies the history from the
+/// commit to the ref for each question, and [`Test::ask_history`] copies one history for all.
+const MAX_NEAR: usize = 2;
 
 const TIME: &str = "time";
 const BYTES: &str = "bytes";
@@ -297,11 +300,17 @@ impl Test<'_> {
         let work: Vec<_> = open.iter().map(|(i, _)| self.ask_commit(*i)).collect();
         at_most_4(work).await?;
 
-        let open = self.open(|row| row.exists == Some(Exists::Yes) && row.contained.is_none());
-        let work: Vec<_> = open
-            .iter()
-            .filter_map(|(i, row)| Some(self.ask_near(*i, row.reference?)))
-            .collect();
+        let open = self.open(|row| row.contained.is_none());
+        let mut counts: HashMap<ObjectId, usize> = HashMap::new();
+        for ids in open.iter().filter_map(|(_, row)| row.reference) {
+            *counts.entry(ids.id).or_default() += 1;
+        }
+        let near = |(i, row): &(usize, Row)| {
+            let ids = row.reference?;
+            let few = counts.get(&ids.id).is_some_and(|n| *n <= MAX_NEAR);
+            (few && row.exists == Some(Exists::Yes)).then(|| self.ask_near(*i, ids))
+        };
+        let work: Vec<_> = open.iter().filter_map(near).collect();
         at_most_4(work).await?;
 
         let mut histories: BTreeMap<ObjectId, (RefIds, Vec<usize>)> = BTreeMap::new();
