@@ -19,6 +19,8 @@ use walgit_store::open_store;
 
 /// Time between two passes of the cache cleanup.
 const EVICT_INTERVAL: Duration = Duration::from_mins(10);
+/// Time between two passes that remove ended packs from the caches of this host.
+const ENDED_PACKS_INTERVAL: Duration = Duration::from_hours(1);
 
 pub async fn run(cfg: &Arc<Config>) -> Result<()> {
     // A wrong pattern of the host stops the start, not the first push.
@@ -38,6 +40,9 @@ pub async fn run(cfg: &Arc<Config>) -> Result<()> {
         state.registry.clone(),
         EVICT_INTERVAL,
     ))];
+
+    // Without a limit of the cache too: deleted contents must also leave this host.
+    bg_handles.push(tokio::spawn(ended_packs_loop(state.registry.clone())));
 
     let maintainer = cfg.has_role(Role::Maintain);
     if maintainer {
@@ -90,6 +95,16 @@ pub async fn run(cfg: &Arc<Config>) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// One pass at the start, then one after each [`ENDED_PACKS_INTERVAL`].
+async fn ended_packs_loop(registry: Arc<walgit_wal::Registry>) {
+    loop {
+        if let Err(e) = registry.remove_ended_packs().await {
+            warn!(error = %e, "removal of ended packs failed; the next pass tries again");
+        }
+        tokio::time::sleep(ENDED_PACKS_INTERVAL).await;
+    }
 }
 
 /// Cache cleanup: one pass at the start, then one after each `interval`.

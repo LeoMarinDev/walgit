@@ -2,7 +2,7 @@
 mod harness;
 use harness::{Server, TestRepo, git_in};
 use reqwest::StatusCode;
-use walgit_store::{ObjectStoreExt, PutMode};
+use walgit_store::{ObjectStore, ObjectStoreExt, PutMode};
 
 #[tokio::test]
 async fn missing_coverage_snapshots_share_one_three_read_budget() -> anyhow::Result<()> {
@@ -495,5 +495,67 @@ async fn protected_pack_downloads_require_membership_and_survive_retirement() ->
     }
     let cold = protected.state.registry.open(&id).await?;
     assert!(cold.local().packs()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retired_pack_has_no_route_and_no_bytes_after_its_end() -> anyhow::Result<()> {
+    use std::time::{Duration, SystemTime};
+    use walgit_server::maintain::{Unit, next_unit, run_pass};
+    let server = Server::start_with_tweak(|cfg| {
+        cfg.maintenance.checkpoints = false;
+        cfg.maintenance.fsck_interval = Duration::ZERO;
+    })
+    .await?;
+    server.put_repo("o", "ends").await?;
+    let source = TestRepo::synthetic(3, 2)?;
+    git_in(
+        &source,
+        &["push", "-q", &server.repo_url("o", "ends"), "main"],
+    )?;
+    let id = walgit_git::RepoId::new("o", "ends")?;
+    let handle = server.state.registry.open(&id).await?;
+    let checksum = handle.manifest().packs[0].checksum.clone();
+    let request = walgit_server::ops::CompactRequest {
+        force: true,
+        rebuild_base: true,
+    };
+    walgit_server::ops::compact_repo(&handle, request, &|_| {}).await?;
+    let set_end = async |end: SystemTime| {
+        let change = |m: &mut walgit_proto::v1::Manifest| {
+            for pack in &mut m.retired_packs {
+                pack.delete_after = Some(walgit_proto::time::from_system(end));
+            }
+            !m.retired_packs.is_empty()
+        };
+        handle.change_manifest(change).await
+    };
+    let url = format!("{}/o/ends.git/packfiles/{checksum}.pack", server.base_url);
+
+    let now = SystemTime::now();
+    assert!(set_end(now + Duration::from_hours(1)).await?);
+    assert_eq!(reqwest::get(&url).await?.status(), StatusCode::OK);
+    assert!(!matches!(
+        next_unit(&server.state, &id).await?,
+        Unit::ExpirePacks(_)
+    ));
+
+    assert!(set_end(now - Duration::from_secs(1)).await?);
+    assert_eq!(reqwest::get(&url).await?.status(), StatusCode::NOT_FOUND);
+    assert_eq!(next_unit(&server.state, &id).await?, Unit::ExpirePacks(1));
+    run_pass(&server.state).await?;
+    for key in walgit_proto::keys::pack_object_keys(&checksum) {
+        assert!(handle.store().head(&key).await?.is_none(), "{key}");
+    }
+    assert!(handle.manifest().retired_packs[0].purged);
+    assert!(!matches!(
+        next_unit(&server.state, &id).await?,
+        Unit::ExpirePacks(_)
+    ));
+    let clone = tempfile::tempdir()?;
+    git_in(
+        clone.path(),
+        &["clone", "-q", &server.repo_url("o", "ends"), "copy"],
+    )?;
     Ok(())
 }

@@ -3,18 +3,25 @@
 //! Each reader of the serving copy sees all of `objects/pack`. A pack that no manifest
 //! names must thus never be there: the publish can still refuse its contents.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use tokio::io::AsyncRead;
 
-use crate::content_fetch::blocking;
+use crate::content_fetch::{blocking, filter};
 use crate::push_filter::{ScratchDir, view_with_refs};
-use crate::remote_access::PrivateDir;
-use crate::{GitError, IngestOptions, IngestedPack, LocalRepo, check_configuration};
+use crate::remote_access::{PrivateDir, base_command_in};
+use crate::{
+    GitError, IngestOptions, IngestedPack, LocalRepo, check_configuration, ge, idx_object_count,
+};
 
 /// Prefix of the directory of one staged pack.
 pub const STAGE_PREFIX: &str = "pack-";
+
+/// Each level gives other pack bytes for the same objects, and thus another checksum.
+const OTHER_LEVELS: [u8; 5] = [1, 9, 3, 6, 0];
 
 /// Parent of the private directories. No owner name can start with a dot.
 pub fn stage_dir(cache: &Path) -> PathBuf {
@@ -56,6 +63,66 @@ impl HeldPack {
             })
         })
         .await
+    }
+
+    /// The same objects in a pack whose checksum `refused` does not name. `None` if no
+    /// compression level gives such a pack.
+    pub async fn with_other_checksum(
+        &self,
+        serving: &LocalRepo,
+        parent: &Path,
+        refused: impl Fn(&str) -> bool,
+    ) -> Result<Option<Self>, GitError> {
+        let (repo, parent, source) = (serving.clone(), parent.to_path_buf(), self.pack.clone());
+        let (dir, ids) = blocking(move || {
+            let dir = ScratchDir::new(PrivateDir::create(&parent, STAGE_PREFIX)?);
+            repo.make_stage(dir.path())?;
+            link_files(&source, &dir.path().join("objects/pack"))?;
+            let kind = repo.object_format().kind();
+            let index = gix_pack::index::File::at(&source.idx_path, kind).map_err(ge)?;
+            let mut ids = Vec::new();
+            for entry in index.iter() {
+                writeln!(ids, "{}", entry.oid)?;
+            }
+            Ok((dir, ids))
+        })
+        .await?;
+        for level in OTHER_LEVELS {
+            let out_dir = dir.path().join(format!("level-{level}"));
+            tokio::fs::create_dir(&out_dir).await?;
+            let mut command = base_command_in(Path::new("git"), dir.path(), dir.path())?;
+            command
+                .args(["-c", "pack.writeReverseIndex=true"])
+                .args(["-c", &format!("pack.compression={level}")])
+                .args(["pack-objects", "-q", "--threads=4", "--window-memory=64m"])
+                .args(["--delta-base-offset", "--no-reuse-object"])
+                .arg(out_dir.join("pack"));
+            let out = filter(command, "pack-objects", ids.clone(), Stdio::piped()).await?;
+            let checksum = gix_hash::ObjectId::from_hex(out.trim_ascii()).map_err(ge)?;
+            if refused(&checksum.to_string()) {
+                continue;
+            }
+            let pack_path = out_dir.join(format!("pack-{checksum}.pack"));
+            let idx_path = pack_path.with_extension("idx");
+            let pack = IngestedPack {
+                checksum,
+                pack_size: tokio::fs::metadata(&pack_path).await?.len(),
+                idx_size: tokio::fs::metadata(&idx_path).await?.len(),
+                object_count: idx_object_count(&idx_path)?,
+                pack_path,
+                idx_path,
+            };
+            if pack.object_count != self.pack.object_count {
+                return Err(GitError::InvalidInput(
+                    "the new pack has another number of objects".into(),
+                ));
+            }
+            return Ok(Some(Self {
+                pack,
+                _dir: Some(dir),
+            }));
+        }
+        Ok(None)
     }
 }
 

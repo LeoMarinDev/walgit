@@ -243,6 +243,7 @@ watermark in disk mode (D25). The limit is soft, and refs and handles stay (D59)
   without a rebuild after an error that a repeat cannot change, after 3 lost attempts in sequence without
   progress, or after `cancel-base`. A drain and a lost lease do not count.
 - Superseded pack records and bucket bytes remain indefinitely for issued downloads; there is no timed GC knob.
+  The only exception is a retired pack with an end time (D78).
 
 ### 2.5b Self-healing by construction (D22)
 Everything the maintainer produces — checkpoints, compactions, integrity work and retention — derives from
@@ -256,7 +257,7 @@ not a full cut; URI delivery remains a separately gated layer.
 packs selected during fetch. Exact current-policy group certificates and captured snapshots must prove every
 subtracted root, with complete same-generation dependencies and live checks on every CAS attempt. Metadata
 stays outside normal code delivery; retained indexed objects survive maintenance. Static URLs require read
-authorization plus exact live/retired membership. Retired downloads do not expire arbitrarily.
+authorization plus exact live/retired membership. Retired downloads expire only at the end time of D78.
 
 The native v2 path delivers proven URI packs for anonymous-read clients; gix/remote engines stay dynamic.
 Protected clients retain dynamic fallback pending independent authenticated-client qualification. Discovery
@@ -444,7 +445,7 @@ Unrelated constraints remain in force. The current design target and migration g
   ordinary dynamic clone/fetch remain. [PACKFILE_URI_DESIGN.md](docs/PACKFILE_URI_DESIGN.md) is the replacement
   target, not a claim that its later layers are wired. Independent code/meta groups, conserving history/blob
   lifecycle, exact captured coverage/dependencies, CAS revalidation and authenticated live/retired membership
-  gate static emission. Retired URI records/bytes have no time or count cap. All engines must either deliver
+  gate static emission. Retired URI records/bytes have no time or count cap, except for D78. All engines must either deliver
   selected URLs or avoid synthetic subtraction. Protected stock clients retain dynamic fallback until a
   distributable authenticated client is independently verified. Durable protobuf numbers/messages remain
   append-only/replayable; old bundle runtime objects are not read/written. Host config and new settings reject
@@ -872,6 +873,19 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     fetch of such a ref downloads its history again.
   - A fetch skips a tag that does not lead to a commit, so such a tag does not stop the other refs.
   - **Rejected.** No entry for such a ref: each fetch then downloads the history again.
+- **D78 (2026-12-29): The bytes of a deleted content have an end time.** A retired pack with such a content gets
+  `delete_after` in the manifest. After this time it has no route, and the unit `expire-packs` deletes its objects.
+  - **Order.** The unit first writes a tombstone with a CAS, then deletes the objects, then tests that they are absent.
+    Each publish is a CAS on the same manifest. So the publish comes first and the pack stays, or the tombstone comes
+    first and the publish finds it. The state is in the manifest, so another host can continue after a stop.
+  - **Checksum.** The checksum of a tombstone never becomes live again, because the store has no conditional delete and
+    a late delete can come at any time. A push with such a pack stores the same objects in a pack with other bytes. A
+    compaction and a direct import end with an error.
+  - **Hosts.** Each host removes the local files and the cached blocks of ended packs in each hour, also without a
+    request. A host with an active reader tries again in the next hour, and `walgit_cache_ended_packs_waiting` counts it.
+  - A download that runs longer than `maintenance.deleted_contents_retention` breaks. A new fetch gets live packs.
+  - **Rejected.** A test before the delete without a tombstone: a publish can come between them. An end time for each
+    retired pack: a download of a pack without a deleted content has no reason to break.
 
 ## 5. Working rules
 

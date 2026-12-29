@@ -196,16 +196,30 @@ impl RepoHandle {
         &self,
         mut change: impl FnMut(&mut BaseRebuild, u64, u64) -> bool,
     ) -> Result<(), WalError> {
+        self.change_manifest(|manifest| {
+            let (revision, head_seq) = (manifest.revision, manifest.head_seq);
+            let record = manifest.base_rebuild.get_or_insert_default();
+            change(record, revision, head_seq)
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Change the manifest with one CAS and no log entry. `change` gets a copy with the new
+    /// revision, and returns false if there is nothing to write. It runs again after each
+    /// lost CAS. Returns true if a changed manifest is in the store.
+    pub async fn change_manifest(
+        &self,
+        mut change: impl FnMut(&mut Manifest) -> bool,
+    ) -> Result<bool, WalError> {
         let attempts = self.cfg.wal.cas_max_retries;
         for attempt in 0..attempts {
             self.sync_impl_level(crate::sync::SyncLevel::Refs).await?;
             let (current, version) = self.manifest_pair();
             let mut updated = (*current).clone();
             updated.revision += 1;
-            let (revision, head_seq) = (updated.revision, updated.head_seq);
-            let record = updated.base_rebuild.get_or_insert_default();
-            if !change(record, revision, head_seq) {
-                return Ok(());
+            if !change(&mut updated) {
+                return Ok(false);
             }
             updated.updated_at = Some(time::now());
             updated.writer = crate::handle::instance_id();
@@ -213,7 +227,8 @@ impl RepoHandle {
             let mode = version.map_or(PutMode::Create, PutMode::Update);
             match self.store.put(keys::MANIFEST, body, mode.into()).await {
                 Ok(meta) => {
-                    return self.adopt_base_rebuild(updated, meta.version).await;
+                    self.adopt_changed_manifest(updated, meta.version).await?;
+                    return Ok(true);
                 }
                 Err(StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. }) => {
                     // The store can answer a repeat of our own write that landed. A second
@@ -222,7 +237,8 @@ impl RepoHandle {
                     if let Some((meta, stored)) = stored
                         && stored == updated
                     {
-                        return self.adopt_base_rebuild(updated, meta.version).await;
+                        self.adopt_changed_manifest(updated, meta.version).await?;
+                        return Ok(true);
                     }
                     // As for the class of a pack: the other writers need time to finish.
                     let pause = Duration::from_millis(5 + u64::from(attempt) * 7);
@@ -234,7 +250,7 @@ impl RepoHandle {
         Err(WalError::Retry { attempts })
     }
 
-    async fn adopt_base_rebuild(
+    async fn adopt_changed_manifest(
         &self,
         updated: Manifest,
         version: walgit_store::Version,

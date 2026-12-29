@@ -190,7 +190,9 @@ http {
             proxy_max_temp_file_size 0;
             proxy_cache walgit_store;
             proxy_cache_key "$store_key$slice_range";       # the object, not the (changing, presigned) URL
-            proxy_cache_valid 200 206 30d;
+            # walgit cannot remove slices from this cache. The slices of a pack with deleted contents thus
+            # stay for this time after the pack left the bucket, but walgit gives no route to them.
+            proxy_cache_valid 200 206 24h;
             proxy_cache_lock on; proxy_cache_lock_timeout 120s; proxy_cache_lock_age 120s;
             proxy_cache_use_stale updating error timeout;
             proxy_ignore_headers Cache-Control Expires Set-Cookie;

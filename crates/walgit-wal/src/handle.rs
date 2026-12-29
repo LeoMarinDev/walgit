@@ -816,7 +816,9 @@ impl RepoHandle {
         let guard = self.lock_sync().await;
         self.sync_locked_inner(&guard, &tracing::Span::current())
             .await?;
-        Ok(self.manifest().serves_pack(checksum))
+        Ok(self
+            .manifest()
+            .serves_pack(checksum, std::time::SystemTime::now()))
     }
 
     /// Whether a refs-level sync should pull the serving copy in the background:
@@ -960,7 +962,10 @@ impl RepoHandle {
         });
     }
 
-    async fn sync_level(&self, level: SyncLevel) -> Result<crate::sync::ReadGuard<'_>, WalError> {
+    pub(crate) async fn sync_level(
+        &self,
+        level: SyncLevel,
+    ) -> Result<crate::sync::ReadGuard<'_>, WalError> {
         let span = tracing::info_span!(
             "wal.sync",
             repo = %self.id,

@@ -459,6 +459,10 @@ pub struct MaintenanceConfig {
     /// each assigned repository's followed refs. 0 = off on this host.
     #[serde(with = "humantime_serde")]
     pub follow_interval: Duration,
+    /// How long the store keeps a retired pack that has a deleted content. Downloads that
+    /// use the pack must end in this time. Fixed at the delete. Host-only.
+    #[serde(with = "humantime_serde")]
+    pub deleted_contents_retention: Duration,
 }
 
 /// D25: how the local cache is bounded.
@@ -496,6 +500,7 @@ impl Default for MaintenanceConfig {
             host: None,
             fsck_interval: Duration::from_hours(168),
             follow_interval: Duration::from_secs(30),
+            deleted_contents_retention: Duration::from_hours(24),
         }
     }
 }
@@ -762,6 +767,12 @@ impl Config {
                 "settings: upstream.token_env is host-only (it names an env var on the maintaining host)"
             );
         }
+        if let Some(toml::Value::Table(m)) = overrides.get("maintenance") {
+            anyhow::ensure!(
+                !m.contains_key("deleted_contents_retention"),
+                "settings: maintenance.deleted_contents_retention is host-only"
+            );
+        }
         let mut doc: toml::Table = toml::Table::try_from(self).context("serializing config")?;
         merge(&mut doc, &overrides);
         let cfg: Config = doc.try_into().context("settings: applying")?;
@@ -771,12 +782,15 @@ impl Config {
     }
 
     /// The effective config a reader may see: only [`SETTINGS_SECTIONS`], and
-    /// never `upstream.token_env` (that name is host-only).
+    /// never `upstream.token_env` or `maintenance.deleted_contents_retention` (host-only).
     pub fn public_settings_toml(&self) -> Result<String> {
         let mut doc: toml::Table = toml::Table::try_from(self).context("serializing config")?;
         doc.retain(|k, _| SETTINGS_SECTIONS.contains(&k));
         if let Some(toml::Value::Table(u)) = doc.get_mut("upstream") {
             u.remove("token_env");
+        }
+        if let Some(toml::Value::Table(m)) = doc.get_mut("maintenance") {
+            m.remove("deleted_contents_retention");
         }
         toml::to_string_pretty(&doc).context("encoding settings")
     }
@@ -1126,6 +1140,10 @@ impl Config {
         );
         self.content_fetch.validate()?;
         self.contents.validate()?;
+        anyhow::ensure!(
+            !self.maintenance.deleted_contents_retention.is_zero(),
+            "maintenance.deleted_contents_retention must be greater than 0"
+        );
         anyhow::ensure!(!self.store.bucket.is_empty(), "store.bucket must be set");
         if let Some(p) = &self.policy.baseline {
             anyhow::ensure!(

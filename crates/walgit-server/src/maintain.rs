@@ -109,6 +109,8 @@ pub enum Unit {
     Fsck(String),
     /// The number of live packs that no check could read to the end in the store.
     VerifyPacks(usize),
+    /// The number of retired packs whose bytes must leave the store now.
+    ExpirePacks(usize),
     /// Nothing to do.
     Idle,
     /// Not this host's repository (placement).
@@ -161,6 +163,10 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
         && let Some(trigger) = handle.checkpoint_due()
     {
         return Ok(Unit::Checkpoint(trigger.to_string()));
+    }
+    let expired = handle.manifest().expired_packs(SystemTime::now()).count();
+    if expired > 0 {
+        return Ok(Unit::ExpirePacks(expired));
     }
     // Integrity before everything else that builds on the object set.
     let fsck = crate::ops::read_fsck(&handle).await.ok().flatten();
@@ -351,6 +357,7 @@ async fn run_unit(
         Unit::RevIndex(_) => "rev-index",
         Unit::Fsck(_) => "fsck",
         Unit::VerifyPacks(_) => "verify-packs",
+        Unit::ExpirePacks(_) => "expire-packs",
         Unit::Idle | Unit::NotAssigned => unreachable!(),
     };
     let unit_span =
@@ -390,6 +397,7 @@ async fn run_unit(
                 let params = HashMap::from([("due".to_string(), "1".to_string())]);
                 run_op(state, id, "verify-packs", params).await
             }
+            Unit::ExpirePacks(_) => run_op(state, id, "expire-packs", HashMap::new()).await,
             Unit::Idle | Unit::NotAssigned => false,
         }
     }

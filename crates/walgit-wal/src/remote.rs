@@ -51,6 +51,18 @@ impl BlockCache {
         })
     }
 
+    /// Remove the blocks of the objects with these full store keys.
+    pub(crate) async fn remove_objects(&self, keys: &std::collections::HashSet<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        for (key, _) in &self.cache {
+            if keys.contains(&*key.0) {
+                self.cache.invalidate(&*key).await;
+            }
+        }
+    }
+
     /// Fetch one block (`[n*BLOCK_SIZE, min((n+1)*BLOCK_SIZE, size))`) of the
     /// object `key` in `store`. `cache_key` must be globally unique (full
     /// store key including the repo prefix).
@@ -746,6 +758,19 @@ impl walgit_git::ObjectFaulter for Faulter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_blocks_of_the_named_objects_go() {
+        let cache = BlockCache::new(BLOCK_SIZE * 8);
+        let block = |key: &str, n| (Arc::<str>::from(key), n);
+        for key in [block("a", 0), block("a", 1), block("b", 0)] {
+            cache.cache.insert(key, Bytes::from_static(b"x")).await;
+        }
+        cache.remove_objects(&["a".to_owned()].into()).await;
+        assert!(!cache.cache.contains_key(&block("a", 0)));
+        assert!(!cache.cache.contains_key(&block("a", 1)));
+        assert!(cache.cache.contains_key(&block("b", 0)));
+    }
 
     #[test]
     fn delta_roundtrip_insert_and_copy() {

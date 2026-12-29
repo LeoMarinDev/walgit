@@ -154,6 +154,8 @@ fsck_interval = "7d"              # lowest-priority unit: git fsck --connectivit
                                   # 0 also turns off the check of new packs in the store (verify-packs)
 follow_interval = "30s"           # upstream-follow loop (its own loop next to the priority loop): fetch each assigned repo's
                                   # `upstream.follow` refs from upstream.git and publish the delta as a push; 0 = off on this host
+deleted_contents_retention = "24h" # a retired pack with a deleted content stays in the bucket for this time, so that a
+                                  # running download can finish; must be > 0. Only this file can set it, not the repo settings
 
 # Which repositories this host attends to — by rule, not by capacity. Globs "owner/name" | "owner/*" | "*",
 # each list minus its exclude list. One box: leave the defaults. Several: e.g. the big repository on the host

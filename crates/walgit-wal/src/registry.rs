@@ -153,7 +153,7 @@ impl Registry {
         self.failed_reads_out.lock().take()
     }
 
-    fn repo_store(&self, id: &RepoId) -> Prefixed {
+    pub(crate) fn repo_store(&self, id: &RepoId) -> Prefixed {
         let (repo, reads) = (id.clone(), self.failed_reads.clone());
         let watch = move |key: &str, offset: u64| {
             let file = key.strip_prefix(keys::WAL_DIR);
@@ -566,7 +566,7 @@ impl Registry {
 
     /// Size of each repository directory below the cache root, also of those that
     /// no request opened since the start.
-    fn cached_repositories(&self) -> std::io::Result<HashMap<Cached, u64>> {
+    pub(crate) fn cached_repositories(&self) -> std::io::Result<HashMap<Cached, u64>> {
         let mut sizes = HashMap::new();
         for owner in std::fs::read_dir(&self.cache_root)? {
             let owner = owner?;
@@ -630,7 +630,7 @@ impl Registry {
         }
     }
 
-    fn cached_dir(&self, (id, storage_id): &Cached) -> std::path::PathBuf {
+    pub(crate) fn cached_dir(&self, (id, storage_id): &Cached) -> std::path::PathBuf {
         id.storage_dir(&self.cache_root, storage_id)
     }
 
@@ -714,7 +714,7 @@ impl Registry {
 }
 
 /// The name and the storage ID of a local directory.
-type Cached = (RepoId, String);
+pub(crate) type Cached = (RepoId, String);
 
 /// Parse `<name>` or `<name>@<storage ID>`.
 fn cached(owner: &str, name: &str) -> Option<Cached> {

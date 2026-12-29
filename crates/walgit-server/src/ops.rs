@@ -126,6 +126,14 @@ pub const OPS: &[OpSpec] = &[
         mutating: true,
     },
     OpSpec {
+        id: "expire-packs",
+        label: "Expire packs",
+        description: "Delete the objects of each retired pack whose end time in the manifest is reached. \
+                      Needs no local copy.",
+        params: &[],
+        mutating: true,
+    },
+    OpSpec {
         id: "sync",
         label: "Sync",
         description: "Revalidate the manifest and catch this instance's local copy up to the WAL head.",
@@ -727,6 +735,19 @@ async fn run(
             Ok((
                 format!("pack-{checksum}.rev ({bytes} bytes) published"),
                 serde_json::json!({"pack": checksum, "bytes": bytes}),
+            ))
+        }
+        "expire-packs" => {
+            let report = handle.expire_packs().await.map_err(|e| e.to_string())?;
+            if report.remaining > 0 {
+                return Err(format!(
+                    "{} packs still have objects in the store; the next pass tries again",
+                    report.remaining
+                ));
+            }
+            Ok((
+                format!("{} packs are not in the store any more", report.purged),
+                serde_json::json!({ "purged": report.purged }),
             ))
         }
         "cancel-base" => {

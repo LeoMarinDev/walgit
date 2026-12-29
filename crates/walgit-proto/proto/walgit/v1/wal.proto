@@ -249,7 +249,14 @@ enum PackAudience {
 message RetiredPack {
   string checksum = 1;
   google.protobuf.Timestamp retired_at = 2;
+  // 0: the pack was never live, so no download of it exists.
   uint64 retired_seq = 3;
+  // The pack has a deleted content. Its bytes leave the store after this time.
+  google.protobuf.Timestamp delete_after = 4;
+  // Its bytes are being deleted. This checksum must never become live again.
+  bool deleted = 5;
+  // No object of the pack was in the store after the delete.
+  bool purged = 6;
 }
 
 message PackGroupCoverage {

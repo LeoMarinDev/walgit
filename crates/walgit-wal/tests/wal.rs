@@ -663,7 +663,11 @@ async fn test_compact_replays_on_other_registry() {
     for old in &supersedes {
         let checksum = old.to_string();
         assert!(retired.iter().any(|p| p.checksum == checksum));
-        assert!(handle2.manifest().serves_pack(&checksum));
+        assert!(
+            handle2
+                .manifest()
+                .serves_pack(&checksum, std::time::SystemTime::now())
+        );
         assert!(
             store
                 .head(&format!(
@@ -4517,4 +4521,164 @@ async fn a_create_never_uses_a_deleted_storage_id_again() {
     assert_ne!(created.storage_id(), lost);
     let entry = truth_manifest(&truth, &id).await;
     assert_eq!(entry.storage_id, created.storage_id());
+}
+
+/// A repository with one pushed pack, and the bytes of this pack.
+async fn one_pack(truth: &Arc<MemoryStore>) -> (tempfile::TempDir, Arc<Registry>, String, Vec<u8>) {
+    let (cache, registry) = server(truth.clone());
+    let id = repo_id("test", "expiry");
+    let handle = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+    let work = WorkRepo::new();
+    let tip = work.commit("first", "hello");
+    let bytes = work.create_pack();
+    let pack = ingest_pack_data(&handle, bytes.clone()).await;
+    let txn = make_txn(vec![("refs/heads/main", "", &tip)]);
+    handle
+        .publish_push(pack, txn, HashMap::new())
+        .await
+        .unwrap();
+    (cache, registry, tip, bytes)
+}
+
+/// Retire each live pack, with an end time that is already reached.
+async fn end_all_packs(handle: &walgit_wal::RepoHandle) -> String {
+    let checksum = handle.manifest().packs.first().unwrap().checksum.clone();
+    let end = std::time::SystemTime::now() - Duration::from_secs(1);
+    let changed = handle
+        .change_manifest(|m| {
+            let live: Vec<_> = m.packs.drain(..).map(|p| p.checksum).collect();
+            m.retired_packs = live
+                .into_iter()
+                .map(|checksum| walgit_proto::v1::RetiredPack {
+                    checksum,
+                    retired_seq: 1,
+                    delete_after: Some(walgit_proto::time::from_system(end)),
+                    ..Default::default()
+                })
+                .collect();
+            true
+        })
+        .await;
+    assert!(changed.unwrap());
+    checksum
+}
+
+async fn pack_objects_left(handle: &walgit_wal::RepoHandle, checksum: &str) -> usize {
+    let mut left = 0;
+    for key in walgit_proto::keys::pack_object_keys(checksum) {
+        left += usize::from(handle.store().head(&key).await.unwrap().is_some());
+    }
+    left
+}
+
+#[tokio::test]
+async fn a_push_never_uses_the_checksum_of_a_deleted_pack() {
+    let truth = MemoryStore::shared();
+    let (_cache, registry, tip, bytes) = one_pack(&truth).await;
+    let id = repo_id("test", "expiry");
+    let handle = registry.open(&id).await.unwrap();
+    let old = end_all_packs(&handle).await;
+    assert!(!handle.serves_pack_fresh(&old).await.unwrap());
+    assert!(pack_objects_left(&handle, &old).await >= 2);
+
+    let report = handle.expire_packs().await.unwrap();
+    assert_eq!((report.purged, report.remaining), (1, 0));
+    assert_eq!(pack_objects_left(&handle, &old).await, 0);
+
+    let pack = ingest_pack_data(&handle, bytes).await;
+    assert_eq!(pack.as_ref().unwrap().checksum.to_string(), old);
+    let txn = make_txn(vec![("refs/heads/two", "", &tip)]);
+    handle
+        .publish_push(pack, txn, HashMap::new())
+        .await
+        .unwrap();
+
+    let manifest = handle.manifest();
+    assert_eq!(manifest.packs.len(), 1);
+    assert_ne!(manifest.packs[0].checksum, old);
+    assert!(manifest.is_deleted_pack(&old), "the tombstone stays");
+    assert_eq!(pack_objects_left(&handle, &old).await, 0);
+
+    // The new pack is complete for a host that has only the store.
+    let (_cache, cold) = server(truth.clone());
+    let cold = cold.open(&id).await.unwrap();
+    drop(cold.sync_full().await.unwrap());
+    let tip = gix_hash::ObjectId::from_hex(tip.as_bytes()).unwrap();
+    assert!(cold.local().has_object(&tip));
+}
+
+#[tokio::test]
+async fn the_expiry_keeps_a_live_pack_and_continues_after_a_stop() {
+    let truth = MemoryStore::shared();
+    let (_cache, registry, _, _) = one_pack(&truth).await;
+    let id = repo_id("test", "expiry");
+    let handle = registry.open(&id).await.unwrap();
+    let live = handle.manifest().packs.clone();
+    let checksum = end_all_packs(&handle).await;
+
+    // A publish made the pack live before the tombstone.
+    handle
+        .change_manifest(|m| {
+            m.packs.clone_from(&live);
+            true
+        })
+        .await
+        .unwrap();
+    let report = handle.expire_packs().await.unwrap();
+    assert_eq!((report.purged, report.remaining), (0, 0));
+    assert!(handle.manifest().retired_packs.is_empty());
+    assert!(pack_objects_left(&handle, &checksum).await >= 2);
+
+    // A stop after the tombstone: another host deletes the bytes.
+    end_all_packs(&handle).await;
+    handle
+        .change_manifest(|m| {
+            m.retired_packs[0].deleted = true;
+            true
+        })
+        .await
+        .unwrap();
+    let (_cache, second) = server(truth.clone());
+    let second = second.open(&id).await.unwrap();
+    assert_eq!(second.expire_packs().await.unwrap().purged, 1);
+    assert_eq!(pack_objects_left(&second, &checksum).await, 0);
+    assert!(second.manifest().retired_packs[0].purged);
+
+    // An upload that comes after the delete goes with the next pass.
+    let key = walgit_proto::keys::pack_key(&checksum);
+    let late = walgit_store::PutBody::Bytes(b"late".to_vec().into());
+    let mode = walgit_store::PutMode::Create;
+    second.store().put(&key, late, mode.into()).await.unwrap();
+    let revision = second.manifest().revision;
+    second.expire_packs().await.unwrap();
+    assert_eq!(pack_objects_left(&second, &checksum).await, 0);
+    assert_eq!(second.manifest().revision, revision, "nothing to write");
+}
+
+#[tokio::test]
+async fn an_idle_host_removes_an_ended_pack_without_a_wait_for_a_reader() {
+    let truth = MemoryStore::shared();
+    let (_cache, registry, _, _) = one_pack(&truth).await;
+    let id = repo_id("test", "expiry");
+    let handle = registry.open(&id).await.unwrap();
+    let (_idle_cache, idle) = server(truth.clone());
+    let reader = idle.open(&id).await.unwrap();
+    let guard = reader.sync_full().await.unwrap();
+    let checksum = end_all_packs(&handle).await;
+    let file = reader
+        .local()
+        .path()
+        .join(format!("objects/pack/pack-{checksum}.pack"));
+    assert!(file.exists());
+
+    let limit = Duration::from_secs(20);
+    let pass = tokio::time::timeout(limit, idle.remove_ended_packs()).await;
+    assert_eq!(pass.unwrap().unwrap(), 1, "the reader keeps the files");
+    assert!(file.exists());
+    drop(guard);
+    eventually("the removal of the pack", async || {
+        idle.remove_ended_packs().await.unwrap() == 0
+    })
+    .await;
+    assert!(!file.exists());
 }

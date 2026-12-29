@@ -749,6 +749,9 @@ redelivers). Never cached, never served to the SPA.
   sha-addressed JSON in an LRU, since it can never go stale.
 - Reads must be as fresh as a `git fetch` from the same host would be:
   after a push is acknowledged, the next API call (any node) reflects it.
+- `GET /{owner}/{repo}/packfiles/{checksum}.pack` and `.idx` also give a pack that
+  a compaction replaced. If such a pack has a deleted content, it gives `404` after
+  `maintenance.deleted_contents_retention`. A new `git fetch` gets the present packs.
 - Writes on the JSON surface need a token with the matching permission:
   write for `PUT /{o}/{r}/api` (create), `POST …/ops/{op}`,
   `POST …/content-fetch` and `POST /api/v1/remote-refs`, admin for

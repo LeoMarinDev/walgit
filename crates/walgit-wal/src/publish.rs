@@ -124,6 +124,47 @@ pub(crate) fn pack_ref_from_info(p: &PackInfo, seq: u64, tier: u32) -> PackRef {
     }
 }
 
+/// Write each pack of the batch whose checksum is a tombstone again, with other bytes.
+async fn avoid_deleted_packs(
+    handle: &RepoHandle,
+    manifest: &Manifest,
+    batch: &mut [PublishRequest],
+) -> Result<(), WalError> {
+    for held in batch.iter_mut().filter_map(|req| req.pack.as_mut()) {
+        let old = held.pack.checksum.to_string();
+        if !manifest.is_deleted_pack(&old) {
+            continue;
+        }
+        let parent = walgit_git::staged_pack::stage_dir(&handle.cfg.cache.dir);
+        let refused = |checksum: &str| manifest.is_deleted_pack(checksum);
+        let new = held
+            .with_other_checksum(&handle.local, &parent, refused)
+            .await?
+            .ok_or_else(|| deleted_pack(&old))?;
+        tracing::info!(repo = %handle.id, old, new = %new.pack.checksum, "the checksum of a pack is deleted; the pack has new bytes");
+        *held = new;
+        // An earlier attempt can have uploaded it. The next expiry pass repeats a failed delete.
+        if let Err(error) = delete_pack_objects(&handle.store, &old).await {
+            tracing::warn!(repo = %handle.id, pack = old, %error, "objects of a deleted pack stay");
+        }
+    }
+    Ok(())
+}
+
+fn deleted_pack(checksum: &str) -> WalError {
+    WalError::Invalid(format!(
+        "pack {checksum} is deleted and must not become live again"
+    ))
+}
+
+/// Delete the objects of a pack. The caller has a tombstone for its checksum.
+pub(crate) async fn delete_pack_objects(store: &Prefixed, checksum: &str) -> Result<(), WalError> {
+    for key in keys::pack_object_keys(checksum) {
+        store.delete(&key, None).await?;
+    }
+    Ok(())
+}
+
 /// Upload a pack + idx to the store (immutable, skip if already present).
 ///
 /// Both objects use create-if-absent directly. A precondition failure means
@@ -611,7 +652,10 @@ impl Verified {
 }
 
 /// Process a batch of publish requests through the full CAS loop.
-async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Result<(), WalError> {
+async fn process_batch(
+    handle: &RepoHandle,
+    mut batch: Vec<PublishRequest>,
+) -> Result<(), WalError> {
     // A late attempt of a replacement seal holds back the pushes of this host.
     let _gate = crate::lockwait::timed(
         "publish_gate",
@@ -661,6 +705,13 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             (manifest, version, refs)
         };
         let head_seq = manifest.head_seq;
+        // In each attempt: the expiry can put a tombstone into each new manifest.
+        if let Err(e) = avoid_deleted_packs(handle, &manifest, &mut batch)
+            .instrument(span.clone())
+            .await
+        {
+            return finish_all_errors(batch, e);
+        }
         let mut absent = match AbsentBatch::prepare(handle, &manifest, &batch)
             .instrument(span.clone())
             .await
@@ -867,7 +918,8 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         // Packs are content-addressed: a pack that is already live, or that came
         // twice in this batch, keeps its first descriptor.
         for pack in &new_packs {
-            if !updated.packs.iter().any(|p| p.checksum == pack.checksum) {
+            if !updated.has_live_pack(&pack.checksum) {
+                updated.revive_pack(&pack.checksum);
                 updated.packs.push(pack.clone());
             }
         }
@@ -1270,6 +1322,9 @@ pub(crate) async fn publish_compact_classified(
         if let Some(rule) = rule {
             check_tested(handle, &manifest, rule)?;
         }
+        if manifest.is_deleted_pack(&checksum) {
+            return Err(deleted_pack(&checksum));
+        }
         let new_record = removal.apply(handle, &manifest).await?;
 
         let mut pack_ref = pack_ref.clone();
@@ -1339,6 +1394,7 @@ pub(crate) async fn publish_compact_classified(
         updated
             .packs
             .retain(|p| !sup_set.contains(p.checksum.as_str()) && p.checksum != pack_ref.checksum);
+        updated.revive_pack(&pack_ref.checksum);
         updated.packs.push(PackRef {
             seq,
             ..pack_ref.clone()

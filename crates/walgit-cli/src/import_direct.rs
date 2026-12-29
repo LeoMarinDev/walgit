@@ -864,6 +864,15 @@ async fn run_into(
         .map(|old| old.checksum.clone())
         .collect();
     manifest.retire_packs(&removed, seq);
+    for pack in &pack_refs {
+        anyhow::ensure!(
+            !manifest.is_deleted_pack(&pack.checksum),
+            "pack {} is deleted in this repository and must not become live again; repack the \
+             source with another pack.compression and import it again",
+            pack.checksum
+        );
+        manifest.revive_pack(&pack.checksum);
+    }
     let first_state_at = manifest
         .checkpoint
         .as_ref()
@@ -1971,6 +1980,7 @@ mod resume_tests {
             checksum: "ab".repeat(20),
             retired_seq: 0,
             retired_at: Some(time::now()),
+            ..Default::default()
         });
         before.packs[0].pack_groups = vec!["code".into()];
         before.packs[0].ref_policy = "classified-policy".into();
@@ -2035,7 +2045,7 @@ mod resume_tests {
         let replaced = manifest(&scoped).await;
         assert_eq!(replaced.settings, before.settings);
         for old in &after.packs {
-            assert!(replaced.serves_pack(&old.checksum));
+            assert!(replaced.serves_pack(&old.checksum, std::time::SystemTime::now()));
             assert!(
                 folder
                     .get_bytes(&keys::pack_key(&old.checksum))

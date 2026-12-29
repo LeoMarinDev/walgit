@@ -18,7 +18,8 @@ an index opt-in flag alone does not satisfy that release gate.
 `GET|HEAD /{owner}/{repo}[.git]/packfiles/{checksum}.pack` and `.idx` require ordinary read authorization
 and freshly revalidated live/retired manifest membership before conditional responses or byte offload.
 Protected responses use private immutable caching; optional loopback edge offload still requires admission
-on each request. Retired membership and bytes do not expire. No `.rev` delivery exists.
+on each request. Retired membership and bytes expire only for a pack with an end time (D78). No `.rev` delivery
+exists.
 
 The `packfile-indexes` fetch argument explicitly opts into an additional section containing
 `<pack-hash> <index-hash> <index-URL>`. Missing local index trailers omit that sidecar. This server framing
@@ -116,8 +117,8 @@ Missing proof triggers bounded coverage repair or dynamic fallback, not an autom
 
 Static routes require ordinary repository read authorization and exact live or recorded-retired manifest
 membership. Lost-CAS candidates remain inaccessible even if their bytes exist. Retired checksum records and
-objects do not expire and are not count-capped: no general collector proves that every issued download has
-finished. Storage/manifest growth is an explicit tradeoff until a separate safe collection protocol exists.
+objects are not count-capped, and only a pack with a deleted content has an end time (D78): no general collector
+proves that every issued download has finished. Storage/manifest growth is an explicit tradeoff until a separate safe collection protocol exists.
 
 ## 4. One conserving lifecycle
 
@@ -135,7 +136,7 @@ finds mixed packs rewrites all of them. After the seal, it gives a new class to 
 are not mixed, not only to the packs of its batch.
 
 `[packs]` is the lifecycle configuration; `walgit.example.toml` documents every field. No alternate engine
-selector or retired-object timeout exists. Delta-search threads are resolved explicitly before invoking Git;
+selector or general retired-object timeout exists. Delta-search threads are resolved explicitly before invoking Git;
 zero configured threads means CPU detection, never an uncontrolled `--threads=0` subprocess. The whole-operation
 window-memory budget is clamped to host headroom and divided over the resolved thread count. GNU `sort` and
 `comm` provide bounded on-disk inventory operations; packaged runtimes include GNU coreutils.

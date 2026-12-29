@@ -76,6 +76,16 @@ pub mod keys {
     pub fn commit_graph_key(checksum_hex: &str) -> String {
         format!("{WAL_DIR}{checksum_hex}.commit-graph")
     }
+    /// Each object that the store can have for one pack.
+    pub fn pack_object_keys(checksum_hex: &str) -> [String; 5] {
+        [
+            pack_key(checksum_hex),
+            idx_key(checksum_hex),
+            rev_key(checksum_hex),
+            bitmap_key(checksum_hex),
+            commit_graph_key(checksum_hex),
+        ]
+    }
     pub fn checkpoint_dir(seq: u64) -> String {
         format!("{CHECKPOINTS_DIR}{seq:016x}/")
     }

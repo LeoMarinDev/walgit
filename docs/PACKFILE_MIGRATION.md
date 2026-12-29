@@ -144,7 +144,8 @@ to see the complete ref set. A v0 client uses the configured advertisement selec
 Removing code does not authorize deleting bucket data. Obsolete `bundles/` objects and checkpoint `.bundle`
 wrappers can be considered for a separate operator cleanup only after no reader/writer depends on them.
 Never delete `wal/`, manifests, logs, refs snapshots or real checkpoint metadata because a bundle wrapped them.
-Retired pack data and exact URI membership records are retained without a timeout/count cap in the new design.
+Retired pack data and exact URI membership records are retained without a timeout/count cap in the new design,
+except a pack with a deleted content, which has an end time (D78).
 
 Before release, attach graph-equivalence, metadata-isolation, dependency-race, interrupted-download, auth/range,
 backend/edge, ordinary-client fallback, and engine-combination results. Include cold/truncated-read recovery,
