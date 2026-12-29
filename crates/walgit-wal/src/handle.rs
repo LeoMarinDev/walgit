@@ -115,6 +115,10 @@ pub struct RepoHandle {
 
     // Persistent local state.
     pub(crate) state: PLMutex<RepoState>,
+    /// Held from the copy of the state to the rename of its file, because the refs phase and
+    /// the pack phase have no common lock. Take it before `state`, and never while you hold
+    /// `state`.
+    pub(crate) state_file: PLMutex<()>,
 
     // Freshness TTL.
     pub(crate) last_freshness: PLMutex<Option<Instant>>,
@@ -178,6 +182,9 @@ pub struct RepoHandle {
     /// Runs on the thread of `write_refs`, before the write.
     #[cfg(test)]
     pub(crate) before_ref_write: TestHook,
+    /// Runs in `save_state` between the write of the temporary file and its rename.
+    #[cfg(test)]
+    pub(crate) before_state_commit: TestHook,
 }
 
 /// Delete each entry of `dir`. An absent directory is empty.
@@ -343,6 +350,7 @@ impl RepoHandle {
             manifest: PLRwLock::new(Arc::new(manifest)),
             manifest_version: PLMutex::new(version),
             state: PLMutex::new(state),
+            state_file: PLMutex::new(()),
             last_freshness: PLMutex::new(None),
             last_access: PLMutex::new(Instant::now()),
             last_object_access: PLMutex::new(Instant::now()),
@@ -368,6 +376,8 @@ impl RepoHandle {
             before_read_guard: PLMutex::new(None),
             #[cfg(test)]
             before_ref_write: PLMutex::new(None),
+            #[cfg(test)]
+            before_state_commit: PLMutex::new(None),
         }
     }
 
@@ -594,6 +604,16 @@ impl RepoHandle {
         self.manifest.read().clone()
     }
 
+    /// Store the current state. All writers of an open repository use this method.
+    pub(crate) fn save_state(&self) -> Result<(), WalError> {
+        let _file = self.state_file.lock();
+        let state = self.state.lock().clone();
+        crate::state::stage_state(self.local.path(), &state)?;
+        #[cfg(test)]
+        run_test_hook(&self.before_state_commit);
+        crate::state::commit_state(self.local.path())
+    }
+
     /// Capture the exact manifest and its CAS token atomically.
     pub fn manifest_pair(&self) -> (Arc<Manifest>, Option<Version>) {
         let manifest = self.manifest.read();
@@ -723,14 +743,14 @@ impl RepoHandle {
 
         // The state goes first. After a stop at any later point it says that the
         // packs are not ready, and the next object sync repairs the rest.
-        let (previous, evicted) = {
+        let previous = {
             let mut state = self.state.lock();
             let previous = state.clone();
             state.packs_revision = 0;
             state.packs_evicted = true;
-            (previous, state.clone())
+            previous
         };
-        if let Err(error) = crate::state::save_state(self.local.path(), &evicted) {
+        if let Err(error) = self.save_state() {
             let mut state = self.state.lock();
             state.packs_revision = previous.packs_revision;
             state.packs_evicted = previous.packs_evicted;

@@ -244,16 +244,16 @@ impl RepoHandle {
         if !self.adopt_manifest(Arc::new(updated), version.clone()) {
             return Ok(());
         }
-        let mut state = self.state.lock().clone();
-        let ready = state.packs_ready();
-        state.manifest_version = Some(version.as_str().to_string());
-        state.applied_seq = head_seq;
-        state.revision = revision;
-        if ready {
-            state.packs_revision = revision;
+        {
+            let mut state = self.state.lock();
+            let ready = state.packs_ready();
+            state.manifest_version = Some(version.as_str().to_string());
+            state.applied_seq = head_seq;
+            state.revision = revision;
+            if ready {
+                state.packs_revision = revision;
+            }
         }
-        *self.state.lock() = state.clone();
-        crate::state::save_state(self.local.path(), &state)?;
-        Ok(())
+        self.save_state()
     }
 }

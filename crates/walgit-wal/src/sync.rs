@@ -523,8 +523,7 @@ pub(crate) async fn apply_delta(
                 state.packs_revision = manifest.revision;
             }
         }
-        let state = handle.state.lock().clone();
-        crate::state::save_state(handle.local.path(), &state)?;
+        handle.save_state()?;
         handle.local.refresh()?;
         // Under the same guard: nobody can pair the new refs with the old manifest.
         handle.adopt_manifest(manifest, version);
@@ -896,7 +895,7 @@ pub(crate) async fn reconcile_packs_inner(
         state.packs_revision = manifest.revision;
         state.packs_evicted = false;
     }
-    crate::state::save_state(local.path(), &handle.state.lock().clone())?;
+    handle.save_state()?;
     Ok(())
 }
 

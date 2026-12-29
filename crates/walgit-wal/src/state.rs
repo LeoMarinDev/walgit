@@ -64,12 +64,26 @@ pub fn load_state(repo_dir: &Path) -> RepoState {
     }
 }
 
+fn staged_path(repo_dir: &Path) -> std::path::PathBuf {
+    state_path(repo_dir).with_extension("json.tmp")
+}
+
+/// Only for a directory without an open handle. All others use `RepoHandle::save_state`.
 pub fn save_state(repo_dir: &Path, state: &RepoState) -> Result<(), WalError> {
-    let path = state_path(repo_dir);
+    stage_state(repo_dir, state)?;
+    commit_state(repo_dir)
+}
+
+/// Write the temporary file. All writers of a directory share its name.
+pub(crate) fn stage_state(repo_dir: &Path, state: &RepoState) -> Result<(), WalError> {
     let text = serde_json::to_string_pretty(state).map_err(|e| WalError::Corrupt(e.to_string()))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)?;
+    std::fs::write(staged_path(repo_dir), text)?;
+    Ok(())
+}
+
+/// Put the file of `stage_state` in the place of the state file.
+pub(crate) fn commit_state(repo_dir: &Path) -> Result<(), WalError> {
+    std::fs::rename(staged_path(repo_dir), state_path(repo_dir))?;
     Ok(())
 }
 

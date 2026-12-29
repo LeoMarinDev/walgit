@@ -529,6 +529,37 @@ async fn a_sync_without_its_caller_keeps_the_lock_until_the_refs_are_written() -
     Ok(())
 }
 
+/// The refs phase and the pack phase can store the state at the same time.
+#[tokio::test]
+async fn two_writers_of_the_state_file_do_not_share_the_temporary_file() -> Result<()> {
+    const CHANGED: u64 = 77;
+    let f = Fixture::new(Duration::ZERO).await?;
+    let handle = f.reader.open(&f.id).await?;
+    let (start, release) = stop_write(&handle.before_state_commit);
+    let writer = handle.clone();
+    let first = tokio::task::spawn_blocking(move || writer.save_state());
+    tokio::time::timeout(LIMIT, start).await??;
+    ensure!(
+        handle.state_file.try_lock().is_none(),
+        "the lock is free before the rename"
+    );
+
+    handle.state.lock().packs_revision = CHANGED;
+    let writer = handle.clone();
+    let second = tokio::task::spawn_blocking(move || writer.save_state());
+    drop(release);
+    tokio::time::timeout(LIMIT, first).await???;
+    tokio::time::timeout(LIMIT, second).await???;
+    let dir = handle.local.path();
+    let stored = crate::state::load_state(dir).packs_revision;
+    ensure!(stored == CHANGED, "an older state landed last: {stored}");
+    ensure!(
+        !dir.join("walgit-state.json.tmp").exists(),
+        "the temporary file is still there"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_open_without_its_caller_keeps_the_gate_until_the_refs_are_written() -> Result<()> {
     let f = Fixture::new(Duration::ZERO).await?;

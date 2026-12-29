@@ -1039,9 +1039,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                             state.packs_revision = committed.revision;
                         }
                     }
-                    if let Err(e) =
-                        crate::state::save_state(handle.local.path(), &handle.state.lock().clone())
-                    {
+                    if let Err(e) = handle.save_state() {
                         tracing::warn!(repo = %handle.id, error = %e, "published (CAS ok), but saving local state failed; the next sync repairs it");
                     }
                 } else if !local_ok {
@@ -1447,7 +1445,7 @@ pub(crate) async fn publish_compact_classified(
                     state.packs_revision = committed.revision;
                 }
             }
-            crate::state::save_state(handle.local.path(), &handle.state.lock().clone())?;
+            handle.save_state()?;
             sweep_burned(&handle.store, &slot).await;
             return Ok(seq);
         }
@@ -1555,7 +1553,7 @@ pub(crate) async fn annotate_pack_impl(
                     state.manifest_version = Some(meta.version.as_str().to_string());
                     state.revision = updated.revision;
                 }
-                crate::state::save_state(handle.local.path(), &handle.state.lock().clone())?;
+                handle.save_state()?;
                 return Ok(pack_ref);
             }
             Err(StoreError::PreconditionFailed { .. } | StoreError::Conflict { .. }) => {
@@ -1737,7 +1735,7 @@ pub(crate) async fn publish_settings_impl(
                         state.packs_revision = updated.revision;
                     }
                 }
-                crate::state::save_state(handle.local.path(), &handle.state.lock().clone())?;
+                handle.save_state()?;
                 *handle.effective.lock() = None;
                 sweep_burned(&handle.store, &slot).await;
                 tracing::info!(repo = %handle.id, seq, revision, author, "settings published");
