@@ -230,7 +230,7 @@ fn checked(out: std::process::Output, name: &str) -> Result<Vec<u8>, GitError> {
 }
 
 /// How often a running fetch looks at its limits.
-const WATCH_INTERVAL: Duration = Duration::from_millis(200);
+pub(crate) const WATCH_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Runs `work` until its end or until a limit of `watch`. `git` has no limit for the
 /// size of a fetch, so this measures the files below `objects`. The drop of `work`
@@ -276,7 +276,7 @@ async fn check_size(objects: &Path, max_bytes: u64) -> Result<(), FetchError> {
 
 /// The size of all files below `dir`. `git` renames and deletes files at the same
 /// time, so an absent entry counts as empty.
-fn size_below(dir: &Path) -> std::io::Result<u64> {
+pub(crate) fn size_below(dir: &Path) -> std::io::Result<u64> {
     let Some(entries) = if_present(std::fs::read_dir(dir))? else {
         return Ok(0);
     };
@@ -316,15 +316,29 @@ fn pack_name(out: &[u8]) -> Result<ObjectId, GitError> {
 }
 
 /// `git fetch --quiet` writes nothing to stdout.
-const MAX_FETCH_OUTPUT: usize = 64 * 1024;
+pub(crate) const MAX_FETCH_OUTPUT: usize = 64 * 1024;
 
-const FETCH_OPTIONS: &[&str] = &[
+pub(crate) const FETCH_OPTIONS: &[&str] = &[
     "--no-tags",
     "--no-write-fetch-head",
     "--no-auto-gc",
     "--no-recurse-submodules",
     "--quiet",
 ];
+
+/// The configuration of each `git fetch` from `access`.
+pub(crate) fn fetch_config(access: &RemoteAccess) -> Vec<(&str, &str)> {
+    vec![
+        ("remote.origin.url", access.url().as_str()),
+        // Without it, `git` sends the ID of each ref of an alternate to the remote.
+        ("core.alternateRefsPrefixes", "refs/none/"),
+        ("protocol.version", "2"),
+        ("fetch.unpackLimit", "1"),
+        ("transfer.unpackLimit", "1"),
+        ("fetch.writeCommitGraph", "false"),
+        ("gc.auto", "0"),
+    ]
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Found {
@@ -419,16 +433,7 @@ impl Scratch {
         let mut all = vec!["--git-dir", dir, "fetch"];
         all.extend(FETCH_OPTIONS);
         all.extend(args);
-        let mut pairs = vec![
-            ("remote.origin.url", access.url().as_str()),
-            // Without it, `git` sends the ID of each ref of an alternate to the remote.
-            ("core.alternateRefsPrefixes", "refs/none/"),
-            ("protocol.version", "2"),
-            ("fetch.unpackLimit", "1"),
-            ("transfer.unpackLimit", "1"),
-            ("fetch.writeCommitGraph", "false"),
-            ("gc.auto", "0"),
-        ];
+        let mut pairs = fetch_config(access);
         pairs.extend(config);
         let command = RemoteCommand {
             args: &all,

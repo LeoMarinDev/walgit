@@ -367,8 +367,10 @@ fn production_code_starts_git_in_a_repository_only_after_the_check() {
         ("walgit-git/src/content_fetch.rs", 1),
         ("walgit-git/src/lib.rs", 1),
         ("walgit-git/src/push_filter.rs", 1),
-        // `base_command` with its `git_program`, `base_command_in` and `RemoteAccess::run`.
+        // `base_command` with its `git_program`, `base_command_in` and `RemoteAccess::finish`.
         ("walgit-git/src/remote_access.rs", 4),
+        // `init` in a new private directory, without a template.
+        ("walgit-git/src/remote_commits.rs", 1),
         // `init`, after `check_configuration`.
         ("walgit-git/src/special_files.rs", 1),
     ];
@@ -383,7 +385,7 @@ fn production_code_keeps_the_english_of_git() {
     let expected = [
         // `run` also starts `sort` and `comm`, which need the sequence of bytes.
         ("walgit-git/src/pack_segments.rs", 1),
-        // `base_command` clears the environment and sets `LC_ALL=C` again. `RemoteAccess::run`
+        // `base_command` clears the environment and sets `LC_ALL=C` again. `RemoteAccess::finish`
         // adds the variables of the access.
         ("walgit-git/src/remote_access.rs", 3),
     ];

@@ -21,6 +21,7 @@ pub mod push_filter;
 pub mod reached;
 pub mod receive;
 pub mod remote_access;
+pub mod remote_commits;
 pub mod repair;
 pub mod special_files;
 pub mod staged_pack;

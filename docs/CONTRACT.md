@@ -167,6 +167,8 @@ pub mod remote_access {  // the one way to contact a remote that a caller names 
     /// Returns stdout. Drop of the future or the deadline kills the whole process group.
     pub async fn run(&self, cmd: RemoteCommand<'_>) -> Result<Vec<u8>, RemoteError>;
     pub async fn list_refs(&self, deadline: Instant) -> Result<RemoteRefs, RemoteError>;  // branches and tags
+    /// Waits at most 5 s for the end of the killed processes, then deletes the private directory and reports an error.
+    pub async fn close(self) -> io::Result<()>;
   }
   pub struct RemoteCommand<'a> { args, config, stdin, max_stdout, deadline }  // the size of a pack on disk has no limit here
   /// `git` with an empty environment plus a fixed list, no host configuration and no credential.
@@ -179,6 +181,17 @@ pub mod remote_access {  // the one way to contact a remote that a caller names 
   /// code(): remote_auth_failed, remote_host_key_mismatch, remote_not_found, remote_unreachable (Resolve, Connect),
   /// remote_tls_failed, and remote_failed for each other cause (D73).
   pub enum Failure { Authentication, HostKey, Redirect, NotFound, Resolve, Connect, Tls, Protocol, Other }
+}
+pub mod remote_commits {  // does a remote have a commit, and does a ref of it contain the commit? (D77)
+  pub struct Question { pub sha: ObjectId, pub reference: Option<String> }
+  pub enum Exists { Yes, No, Unknown(&'static str) }               // No and Contained::No only after a proof
+  pub enum Contained { Yes, No, RefAbsent, Unknown(&'static str) }  // the reason is a constant
+  pub struct Finding { pub exists: Exists, pub contained: Option<Contained>, pub ref_commit: Option<ObjectId> }
+  pub struct Tested { pub findings: Vec<Finding>, pub bytes: u64, pub limit: Option<&'static str> }
+  /// At most 4 `git` at the same time. A limit after the list of the refs keeps each proven result. An error only
+  /// without any result, or after a local failure. The files stay until `RemoteAccess::close`.
+  pub async fn test_commits(access: &RemoteAccess, questions: &[Question], max_bytes: u64, deadline: Instant)
+      -> Result<Tested, RemoteError>;
 }
 pub mod live_packs {  // links to the packs that a manifest names. The serving copy can have more, for example of a lost push
   pub struct LivePack { pub checksum: ObjectId, pub pack: PathBuf, pub idx: PathBuf }

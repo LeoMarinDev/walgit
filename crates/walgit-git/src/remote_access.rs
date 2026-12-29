@@ -11,9 +11,12 @@ use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use gix_hash::ObjectId;
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStdin, Command};
@@ -21,6 +24,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::GitError;
 use crate::git_command::{enter, git_program};
+use crate::push_filter::{DELETE_ATTEMPTS, DELETE_PAUSE};
 use crate::stop::task_failed;
 
 /// Name prefix of the directories of [`RemoteAccess`], for [`clear_leftovers`].
@@ -31,8 +35,14 @@ const MAX_URL: usize = 2048;
 const MAX_TOKEN: usize = 8 * 1024;
 const MAX_KEY_FILE: usize = 64 * 1024;
 const MAX_REFS: usize = 100_000;
-const MAX_REF_OUTPUT: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_REF_OUTPUT: usize = 16 * 1024 * 1024;
 const STDERR_KEEP: usize = 64 * 1024;
+const MAX_TRACE: u64 = 1024 * 1024;
+/// `git fetch` over `ssh` records the protocol version at the depth 3, and the default is 2.
+const TRACE_DEPTH: &str = "4";
+/// How long [`RemoteAccess::close`] waits for the end of the killed processes.
+const END_WAIT: Duration = Duration::from_secs(5);
+const END_PAUSE: Duration = Duration::from_millis(10);
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -446,6 +456,19 @@ impl PrivateDir {
     pub fn path(&self) -> &Path {
         self.dir.path()
     }
+
+    /// Blocks. Unlike the drop, it repeats a failed delete and reports the last error.
+    fn delete(self) -> std::io::Result<()> {
+        let mut result = Ok(());
+        for _ in 0..DELETE_ATTEMPTS {
+            result = match std::fs::remove_dir_all(self.path()) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => return Ok(()),
+            };
+            std::thread::sleep(DELETE_PAUSE);
+        }
+        result
+    }
 }
 
 fn open_lock(parent: &Path) -> std::io::Result<std::fs::File> {
@@ -565,6 +588,8 @@ pub struct RemoteAccess {
     env: Vec<(&'static str, OsString)>,
     config: Vec<(&'static str, String)>,
     dir: PrivateDir,
+    /// Process groups without a normal end so far, for [`RemoteAccess::close`].
+    groups: Mutex<Vec<Pid>>,
 }
 
 pub struct RemoteCommand<'a> {
@@ -649,6 +674,7 @@ impl RemoteAccess {
             env,
             config,
             dir,
+            groups: Mutex::new(Vec::new()),
         })
     }
 
@@ -729,28 +755,125 @@ fn plain_path(path: &Path) -> Result<&str, RemoteError> {
 
 /// Kills the process group of a child. A kill of `git` alone leaves its transport
 /// helper alive, and that helper keeps the connection open.
-struct GroupGuard(Option<Pid>);
+pub(crate) struct GroupGuard<'a> {
+    access: &'a RemoteAccess,
+    group: Option<Pid>,
+}
 
-impl GroupGuard {
-    fn new(child: &Child) -> Self {
-        let id = child.id().and_then(|id| i32::try_from(id).ok());
-        Self(id.and_then(Pid::from_raw))
+impl GroupGuard<'_> {
+    /// After the normal end of the child: there is no process to kill or to wait for.
+    pub(crate) fn finish(mut self) {
+        if let Some(group) = self.group.take() {
+            self.access.groups().retain(|other| *other != group);
+        }
     }
 }
 
-impl Drop for GroupGuard {
+impl Drop for GroupGuard<'_> {
     fn drop(&mut self) {
-        if let Some(group) = self.0 {
+        if let Some(group) = self.group {
             let _ = kill_process_group(group, Signal::KILL);
         }
     }
 }
 
+/// The end of one `git`. Its stderr does not leave this module.
+struct Ended {
+    out: Vec<u8>,
+    message: Vec<u8>,
+    status: ExitStatus,
+}
+
+/// Result of a fetch by ID. It has no text of the remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fetched {
+    Done,
+    /// The remote does not have the object.
+    NotOurRef,
+    /// The remote refuses the ID. It can still have the object.
+    RefusedById,
+    Failed(Failure),
+}
+
 impl RemoteAccess {
+    fn groups(&self) -> MutexGuard<'_, Vec<Pid>> {
+        self.groups.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub(crate) fn git(&self) -> &Path {
+        &self.git
+    }
+
+    /// A local command in a repository below the private directory. It has no credential.
+    pub(crate) fn local(&self, git_dir: &Path) -> Result<Command, GitError> {
+        base_command_in(&self.git, self.dir(), git_dir)
+    }
+
+    /// Starts `command` in its own process group. Declare the guard after the child, so
+    /// that it drops first: the group exists until the child is reaped.
+    pub(crate) fn start(&self, command: &mut Command) -> std::io::Result<(Child, GroupGuard<'_>)> {
+        let child = command
+            .current_dir(self.dir())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
+        let id = child.id().and_then(|id| i32::try_from(id).ok());
+        let group = id.and_then(Pid::from_raw);
+        self.groups().extend(group);
+        Ok((
+            child,
+            GroupGuard {
+                access: self,
+                group,
+            },
+        ))
+    }
+
     /// Runs `git` and returns its stdout. The working directory is the private
     /// directory. Drop of the future kills `git` and each process that it started.
     pub async fn run(&self, cmd: RemoteCommand<'_>) -> Result<Vec<u8>, RemoteError> {
-        let mut command = base_command(&self.git, self.dir.path());
+        let end = self.finish(cmd, None).await?;
+        if end.status.success() {
+            return Ok(end.out);
+        }
+        Err(RemoteError::Failed(self.cause(&end)))
+    }
+
+    fn cause(&self, end: &Ended) -> Failure {
+        let reason = classify(&end.message, &self.url);
+        tracing::info!(host = %self.url.host, exit = ?end.status.code(), %reason, "remote git failed");
+        reason
+    }
+
+    /// Runs a `git fetch` of the object `id`. `trace` is a new file in the private
+    /// directory, for the version of the protocol.
+    pub(crate) async fn fetch_id(
+        &self,
+        cmd: RemoteCommand<'_>,
+        id: &ObjectId,
+        trace: &Path,
+    ) -> Result<Fetched, RemoteError> {
+        let end = self.finish(cmd, Some(trace)).await?;
+        if end.status.success() {
+            return Ok(Fetched::Done);
+        }
+        let path = trace.to_path_buf();
+        let trace = tokio::task::spawn_blocking(move || read_trace(&path))
+            .await
+            .map_err(task_failed)?;
+        Ok(refusal(&end.message, &trace, id).unwrap_or_else(|| Fetched::Failed(self.cause(&end))))
+    }
+
+    async fn finish(
+        &self,
+        cmd: RemoteCommand<'_>,
+        trace: Option<&Path>,
+    ) -> Result<Ended, RemoteError> {
+        let mut command = base_command(&self.git, self.dir());
         let own = self
             .config
             .iter()
@@ -762,24 +885,25 @@ impl RemoteAccess {
                 .env(format!("GIT_CONFIG_VALUE_{count}"), value);
             count += 1;
         }
+        // A configuration pair has no effect on the trace.
+        if let Some(trace) = trace {
+            command
+                .env("GIT_TRACE2_EVENT", trace)
+                .env("GIT_TRACE2_EVENT_NESTING", TRACE_DEPTH);
+        }
         let input = if cmd.stdin.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         };
-        let mut child = command
+        command
             .args(cmd.args)
             .envs(self.env.iter().map(|(name, value)| (name, value)))
             .env("GIT_CONFIG_COUNT", count.to_string())
-            .current_dir(self.dir.path())
             .stdin(input)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
-        // Below `child`, so it drops first: the group exists until the child is reaped.
-        let mut group = GroupGuard::new(&child);
+            .stderr(Stdio::piped());
+        let (mut child, group) = self.start(&mut command)?;
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             return Err(std::io::Error::other("git pipes unavailable").into());
         };
@@ -793,18 +917,43 @@ impl RemoteAccess {
             // Not beside the pipes: a helper can still hold them after the end of `git`,
             // and the guard must not kill a group whose leader is reaped.
             let status = child.wait().await?;
-            Ok::<_, RemoteError>((out, message, status))
+            Ok::<_, RemoteError>(Ended {
+                out,
+                message,
+                status,
+            })
         };
-        let (out, message, status) = timeout_at(cmd.deadline, work)
+        let end = timeout_at(cmd.deadline, work)
             .await
             .map_err(|_| RemoteError::Limit(Limit::Time))??;
-        group.0 = None;
-        if status.success() {
-            return Ok(out);
+        group.finish();
+        Ok(end)
+    }
+
+    /// Waits for the end of each killed process and deletes the private directory. A
+    /// killed process can still end one system call, so the drop alone can leave files.
+    /// `self` by value: no command runs any more.
+    pub async fn close(self) -> std::io::Result<()> {
+        let mut groups = self
+            .groups
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let end = Instant::now() + END_WAIT;
+        loop {
+            groups.retain(|group| test_kill_process_group(*group) != Err(rustix::io::Errno::SRCH));
+            if groups.is_empty() {
+                break;
+            }
+            if Instant::now() >= end {
+                tracing::warn!(groups = groups.len(), "processes of a remote access stay");
+                break;
+            }
+            tokio::time::sleep(END_PAUSE).await;
         }
-        let reason = classify(&message, &self.url);
-        tracing::info!(host = %self.url.host, exit = ?status.code(), %reason, "remote git failed");
-        Err(RemoteError::Failed(reason))
+        let dir = self.dir;
+        tokio::task::spawn_blocking(move || dir.delete())
+            .await
+            .map_err(task_failed)?
     }
 
     /// The branches and tags of the remote, in the sequence of `git ls-remote`.
@@ -850,6 +999,47 @@ async fn read_limited(pipe: impl AsyncRead + Unpin, max: usize) -> Result<Vec<u8
 async fn read_message(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>, RemoteError> {
     let (text, cut) = read_end(pipe).await?;
     Ok(if cut { Vec::new() } else { text })
+}
+
+/// The trace of one `git`, or nothing if it is absent or too long.
+fn read_trace(path: &Path) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut text = Vec::new();
+    let read =
+        std::fs::File::open(path).and_then(|file| file.take(MAX_TRACE + 1).read_to_end(&mut text));
+    match read {
+        Ok(size) if u64::try_from(size).is_ok_and(|size| size <= MAX_TRACE) => text,
+        _ => Vec::new(),
+    }
+}
+
+/// How the remote refused the object `id`, if stderr has exactly this line. With protocol 0,
+/// a remote can give the first text for an object that it has but that no ref names, so
+/// only protocol 2 makes it a proof.
+fn refusal(stderr: &[u8], trace: &[u8], id: &ObjectId) -> Option<Fetched> {
+    let absent = format!("fatal: remote error: upload-pack: not our ref {id}");
+    let refused = format!("error: Server does not allow request for unadvertised object {id}");
+    let text = String::from_utf8_lossy(stderr);
+    if text.lines().any(|line| line == absent) {
+        return Some(if is_protocol_2(trace) {
+            Fetched::NotOurRef
+        } else {
+            Fetched::RefusedById
+        });
+    }
+    text.lines()
+        .any(|line| line == refused)
+        .then_some(Fetched::RefusedById)
+}
+
+/// The trace names the version 2 and no other version.
+fn is_protocol_2(trace: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(trace);
+    let mut versions = text
+        .lines()
+        .filter(|line| line.contains(r#""key":"negotiated-version""#))
+        .peekable();
+    versions.peek().is_some() && versions.all(|line| line.contains(r#""value":"2""#))
 }
 
 /// The end of `pipe`, at most `2 * STDERR_KEEP` bytes, and `true` if its start is lost.
@@ -1089,8 +1279,6 @@ fn parse_refs(out: &[u8]) -> Result<(RemoteRefs, usize), RemoteError> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use serde::de::value::{Error as ValueError, MapDeserializer};
 
     use super::*;
@@ -1893,5 +2081,56 @@ mod tests {
         let request = server.await.unwrap().to_ascii_lowercase();
         let host = format!("host: pinned.invalid:{}\r\n", address.port());
         assert!(request.contains(&host), "{request}");
+    }
+
+    /// The lines of `git` 2.98.0 for a fetch by ID.
+    #[test]
+    fn only_a_refusal_over_protocol_2_proves_an_absent_object() {
+        let id = ObjectId::from_hex(&[b'a'; 40]).unwrap();
+        let other = "b".repeat(40);
+        let version = |v| {
+            format!(
+                r#"{{"event":"data","category":"transfer","key":"negotiated-version","value":"{v}"}}"#
+            ) + "\n"
+        };
+        let (v2, v0) = (version("2"), version("0"));
+        let line = format!("fatal: remote error: upload-pack: not our ref {id}\n");
+        let check = |text: &str, trace: &str| refusal(text.as_bytes(), trace.as_bytes(), &id);
+
+        assert_eq!(check(&line, &v2), Some(Fetched::NotOurRef));
+        for trace in [
+            &v0,
+            &(v2.clone() + &v0),
+            &(v0.clone() + &v2),
+            &String::new(),
+        ] {
+            assert_eq!(check(&line, trace), Some(Fetched::RefusedById), "{trace}");
+        }
+        let unadvertised =
+            format!("error: Server does not allow request for unadvertised object {id}\n");
+        assert_eq!(check(&unadvertised, &v2), Some(Fetched::RefusedById));
+        for text in [
+            format!("fatal: remote error: upload-pack: not our ref {other}\n"),
+            format!("remote: {line}"),
+            format!("{} and more\n", line.trim_end()),
+            "fatal: the remote end hung up unexpectedly\n".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(check(&text, &v2), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_absent_or_too_long_trace_has_no_version() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("trace");
+        assert!(read_trace(&path).is_empty());
+        let line = br#""key":"negotiated-version","value":"2""#;
+        std::fs::write(&path, line).unwrap();
+        assert!(is_protocol_2(&read_trace(&path)));
+        let mut long = line.to_vec();
+        long.resize(usize::try_from(MAX_TRACE).unwrap() + 1, b' ');
+        std::fs::write(&path, long).unwrap();
+        assert!(!is_protocol_2(&read_trace(&path)));
     }
 }
