@@ -74,6 +74,10 @@ pub fn router(state: Arc<AppState>) -> Router {
                     .post(crate::unused_contents::mark_unused_contents),
             )
             .route(
+                &format!("{base}/reached-commits"),
+                post(crate::reached_commits::reached_commits),
+            )
+            .route(
                 &format!("{base}/settings"),
                 get(repo_admin).put(repo_admin).delete(repo_admin),
             )
@@ -260,6 +264,7 @@ async fn discovery(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "POST /{owner}/{repo}/api/ops/{op}",
             "POST /{owner}/{repo}/api/content-fetch",
             "GET|POST /{owner}/{repo}/api/unused-contents",
+            "POST /{owner}/{repo}/api/reached-commits",
             "GET|PUT|DELETE /{owner}/{repo}/api/policy",
             "GET  /{owner}/{repo}/api/policy/effective",
             "POST /{owner}/{repo}/api/policy/validate | dry-run?last=N",

@@ -840,6 +840,49 @@ form is that of a content fetch, `<code>: <reason>`.
 | 500 | `incomplete` | The calculation did not complete, for example after 1 hour or because the host stops. The text names the step |
 | 503 | `draining`, `wrong_host` | As for a content fetch |
 
+### `POST /{owner}/{repo}/api/reached-commits`
+
+Names the given commits that a selected ref reaches. Needs the read permission
+and changes nothing. The SDK has no method for it.
+
+```json
+{
+  "commits": ["<commit>", "<commit>"],
+  "refs": ["refs/heads/", "refs/tags/v1"],
+  "timeout_seconds": 5
+}
+```
+
+- `commits`: at most 10,000 full object IDs.
+- `refs`: 1 to 1000 values. A value with `/` at its end is a prefix, each other
+  value is an exact full name. A name without a ref selects nothing. `refs/`
+  alone is an error, because it also selects private and staged refs.
+- `timeout_seconds`: 1 to 60, default 10. It includes the sync of the packs and
+  the wait for one of the 4 places that all callers of a process share.
+
+```json
+{ "reached": ["<commit>"] }
+```
+
+`reached` has the sequence of the request, without duplicates. The commit of a
+ref counts as reached, and an annotated tag counts with its commit. The ID of a
+tag, a tree or a blob is never in the list.
+
+A commit that is not in `reached` is not reached or not in the repository. An
+error never means "not reached": a damaged object, a limit or a failure of the
+store fails the complete request. The answer is plain JSON with `no-store`, and
+an error is plain text.
+
+| Status | When |
+|---|---|
+| 400 | The body, an ID, a ref or `timeout_seconds` is not valid |
+| 401, 403 | No read permission |
+| 404 | The repository does not exist |
+| 413 | `limit_exceeded`: a body above 1 MiB, or too many commits or refs |
+| 500 | An object, a pack or an index is damaged or absent, or the store failed |
+| 503 | The host does not serve the repository, the store asks for a retry, or the packs changed during each of 3 attempts. `Retry-After: 15` |
+| 504 | `limit_exceeded`: the time is over. A sync that already runs continues, so a later request can succeed |
+
 ### Service routes (not for the browser)
 
 `POST /_events/notify` is the events bridge's wake-up (`docs/EVENTS.md`): the
@@ -889,6 +932,7 @@ POST /api/v1/remote-refs {"remote": "https://…"} → 200 {head,refs:[{name,sha
 POST /o/r/api/content-fetch {"remote","refs":[…]} → 200 event stream | 400 invalid_request | 403 without the write permission
 GET /o/r/api/unused-contents                    → 200 {state,marked,oldest_unused_at,expiring}; no-store
 POST /o/r/api/unused-contents {"state","dry_run","refs":[…]} → 200 event stream | 400 invalid_request | 403 without the admin permission
+POST /o/r/api/reached-commits {"commits":[…],"refs":["refs/heads/"]} → 200 {reached:[…]}; no-store | 400 for the prefix refs/
 GET /o/r/api                                    → 200 {owner,name,full_name,head,branches,tags,clone_url,html_url,api_url}; SWR + ETag "<head sha>"
 GET /o/r/api-browser/refs                           → same handlers (browser lane)
 OPTIONS /api/v1/… (Origin ∈ cors_origins)       → 204 + Access-Control-Allow-{Origin,Credentials,Methods,Headers}

@@ -856,6 +856,17 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - `web/API.md` lists what a code does not prove.
   - **Rejected.** A search in the complete text: a path with `SSL_` at a closed port became a TLS failure. A separate
     code for the status 403: hosts use it for a token without the permission and for a rate limit.
+- **D74 (2026-12-29): A read names the commits that refs reach.** `POST …/reached-commits` gets commits and refs, and
+  one walk answers for the complete list. "Not reached" needs a proof, so an error, a limit or a damaged object fails
+  the complete request:
+  - **Walk.** It goes from the refs to the parents and compares the hash of each object that it reads. A missing parent
+    is an error. Replacement refs do not apply. The walk reads only commits and tags, so absent contents (D50) do not
+    change an answer.
+  - **Absent commit.** It is "not reached", but only after a check of the index of each pack in the manifest: the
+    object database skips a pack that it cannot open. The refs and the manifest come from one state.
+  - **Commit-graph.** It makes the walk faster and is never necessary. The walk ignores a damaged one.
+  - **Rejected.** `git rev-list` with the refs as excluded tips: with a missing parent or a wrong clock it exits with 0
+    and names a reached commit as not reached. `git cat-file --batch-check`: a damaged loose commit looks absent.
 - **D75 (2026-12-29): A push keeps the sent contents that the repository lacks.** The walk of a push hides the commits
   of the present refs, but the repository can know a commit without its contents (D50). So the push also compares the
   sent blobs with the absent-blob record and searches the history of the pushed refs for them. It stores each one that
