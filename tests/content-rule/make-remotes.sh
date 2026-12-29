@@ -64,11 +64,16 @@ bare nofilter false
 bare ruled false
 git -C /tmp/work push -q -f /srv/git/ruled.git ruled:refs/heads/main
 git -C /srv/git/nofilter.git config uploadpack.allowFilter false
+# main ends at c2 here, and side has s1 and c1. The mark at c2 hides that c1 is its parent.
+git clone -q --bare --depth 2 --no-single-branch file:///srv/git/plain.git /srv/git/shallow.git
+git -C /srv/git/shallow.git config uploadpack.allowFilter true
 : >/srv/log/packets
 chown -R git:git /srv/git /srv/log
 chmod 600 /srv/log/users
 
 lighttpd -f /etc/lighttpd/remote.conf
-exec /usr/sbin/sshd -D -e -p 2222 -o PasswordAuthentication=no \
-	-o KbdInteractiveAuthentication=no -o AllowUsers=git \
-	-o AuthorizedKeysFile=/etc/ssh/authorized_keys/%u
+set -- -D -e -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+	-o AllowUsers=git -o AuthorizedKeysFile=/etc/ssh/authorized_keys/%u
+# A client can select protocol 2 only at the port 2223.
+/usr/sbin/sshd "$@" -p 2223 -o AcceptEnv=GIT_PROTOCOL -o PidFile=none &
+exec /usr/sbin/sshd "$@" -p 2222

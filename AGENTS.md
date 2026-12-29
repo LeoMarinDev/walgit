@@ -898,6 +898,16 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     can stay in the bucket.
   - A fetch skips a tag that does not lead to a commit, so such a tag does not stop the other refs.
   - **Rejected.** No entry for such a ref: each fetch then downloads the history again.
+- **D77 (2026-12-29): `POST /api/v1/remote-commits` tests commits at a remote and stores nothing.** A "no" needs a
+  proof. Each other case is "unknown" with a reason.
+  - **An absent commit** needs the refusal `not our ref` over protocol 2, because protocol 0 gives the same text for a
+    present commit that no ref names. The version comes from the trace of the same fetch.
+  - **"Not contained"** needs the complete history of the ref: a walk that needs each parent ends without an error. A
+    shallow remote thus gives "unknown".
+  - **Cleanup.** The files of one call are in one private directory. The server waits for the end of its processes,
+    deletes the directory and then answers. The work has its own task, so a client that goes away does not skip this.
+  - **Rejected.** The exit code of `git fetch` as a proof: it is not the same for each transport. The answer of an
+    `ls-remote` as a proof for a commit: it has only the tips.
 - **D78 (2026-12-29): The bytes of a deleted content have an end time.** A retired pack with such a content gets
   `delete_after` in the manifest. After this time it has no route, and the unit `expire-packs` deletes its objects.
   - **Order.** The unit first writes a tombstone with a CAS, then deletes the objects, then tests that they are absent.

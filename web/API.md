@@ -13,7 +13,7 @@ walgit internals except the optional `overview`/`ops`/`tasks` endpoints.
 ```
 https://git.example.com/{owner}/{repo}/api/…           bearer lane   a bearer token or the same-origin session cookie
 https://git.example.com/{owner}/{repo}/api-browser/…   browser lane  credentials: "include" (other origins; the cross-origin cookie lane)
-https://git.example.com/api/v1                         non-repo      discovery, me, authenticate, owners, remote-refs (+ /api-browser/v1/me|authenticate for the browser lane)
+https://git.example.com/api/v1                         non-repo      discovery, me, authenticate, owners, remote-refs, remote-commits (+ /api-browser/v1/me|authenticate for the browser lane)
 https://git.example.com/repos.js                       the SDK       window.repos — permanent URL on every host
 ```
 Lanes differ by **credential handling** and CORS (D27): the bearer is a walgit access token (`/_auth/tokens`), a
@@ -59,7 +59,7 @@ lane segment (e.g. `/{owner}/{repo}/api2/…`) without infrastructure work.
 |---|---|
 | Asset base | Built assets are served under **`/_ui/`** (`vite.config.ts` `base: "/_ui/"`, content-hashed filenames, `public, max-age=31536000, immutable`, strong ETag, brotli/gzip precompressed; `index.html` is `no-cache` + ETag and carries the import map; see `web/README.md`). |
 | Page routes | Every UI route below MUST return `web/dist/index.html` (`text/html; charset=utf-8`, `Cache-Control: no-cache`) so deep links and reloads work: `/`, `/{owner}`, `/{owner}/{repo}`, `/{owner}/{repo}/tree/*`, `/{owner}/{repo}/blob/*`, `/{owner}/{repo}/commits`, `/{owner}/{repo}/commits/*`, `/{owner}/{repo}/commit/*`, `/{owner}/{repo}/wal`, `/{owner}/{repo}/settings`, and `/api` (the "API" docs page in the UI; `?repo=owner/name` pre-fills its examples; `/api/v1` itself is the JSON discovery document). |
-| API base | **`/{owner}/{repo}/api`** (bearer / same-origin cookie) and **`/{owner}/{repo}/api-browser`** (cross-origin browser), D15/D26/D27: one path prefix per repository, so the edge routes e.g. `acme/monorepo` to its host. Non-repo: `/api/v1` (discovery, `me`, `authenticate`, `owners`, `remote-refs`), `/services/api/owners*`, `/services/api/instance`. The bundled UI fetches same-origin with the session cookie and `Accept: application/json, text/event-stream`. No aliases or application sessions. |
+| API base | **`/{owner}/{repo}/api`** (bearer / same-origin cookie) and **`/{owner}/{repo}/api-browser`** (cross-origin browser), D15/D26/D27: one path prefix per repository, so the edge routes e.g. `acme/monorepo` to its host. Non-repo: `/api/v1` (discovery, `me`, `authenticate`, `owners`, `remote-refs`, `remote-commits`), `/services/api/owners*`, `/services/api/instance`. The bundled UI fetches same-origin with the session cookie and `Accept: application/json, text/event-stream`. No aliases or application sessions. |
 | Public lane | **`/services/public/*`** — the one open prefix besides health and the SDK (nginx skips `auth_request` there; the app never authenticates here and never reads repo data). Today exactly `/services/public/install.sh[?repo=owner/name]` (`text/x-shellscript`, `Cache-Control: public, max-age=300`); plus `/services/public/ca.pem` (the certificate this process presents when it terminates TLS itself, `application/x-pem-file`, D39; 404 behind an edge); anything else under it is 404. |
 | Setup | `/services/setup.json[?repo=owner/name]` — the clone/setup recipes (`setup::Recipes`: `token_url`, `install`, `install_url`, `plain_clone`, `blobless_clone`, `manual_clone`, `setup_text`, and `ca_url` + `trust` when the host terminates self-signed TLS itself — D39), `no-cache`; `/services/public/install.sh[?repo=]` — the one-time installer (open lane, AGENTS §1.3) (POSIX sh). The Clone menu and the API page render these, never their own copies. |
 | Auth | `/_auth/login?next=`, `/_auth/callback`, `/_auth/logout`, `/_auth/me`, `/_auth/check` (an `auth_request` target for an edge), `/_auth/tokens` (GET: the token page; POST: mint a walgit access token for the signed-in principal, `{token, principal, write, expires_at}`, same-origin only) — in-app OIDC sign-in + session cookie. Off until `session_secret` + the OAuth client are set. |
@@ -360,6 +360,72 @@ A code does not prove more than the remote shows:
   `remote_unreachable`, `remote_tls_failed` (only HTTPS) or `remote_failed`. The
   code depends on the timing, so do not tell these cases apart.
 - An SSH host that sends a disconnect message gives `remote_failed`.
+
+### `POST /api/v1/remote-commits`
+
+Does a remote have commits, and does a ref of the remote contain them? Needs
+the write permission. It needs no repository here and stores nothing. The SDK
+has no method for it, because the body can have a credential.
+
+```json
+{
+  "remote": "https://git.example.org/o/r.git",
+  "credential": { "kind": "https_token", "username": "robot", "token": "…" },
+  "timeout_seconds": 60,
+  "max_bytes": 67108864,
+  "entries": [
+    { "sha": "<commit>", "ref": "refs/heads/main" },
+    { "sha": "<commit>" }
+  ]
+}
+```
+
+- `remote`, `credential`: as for `POST /api/v1/remote-refs`.
+- `timeout_seconds`: 1 to 300, default 60. It includes the wait for one of the
+  4 places that all callers of a process share. The cleanup comes after it, so
+  the answer can take some seconds more.
+- `max_bytes`: above 0. The default and the maximum are
+  `content_fetch.remote_commits_max_bytes`. It limits the private files of the
+  call. The server looks each 200 ms, so the files can exceed it.
+- `entries`: 1 to 50. `sha` is a full ID. `ref` is the full name of a ref.
+
+```json
+{
+  "entries": [
+    { "sha": "<commit>", "exists": "yes", "ref": "refs/heads/main",
+      "ref_commit": "<commit>", "contained": "unknown", "contained_reason": "bytes" },
+    { "sha": "<commit>", "exists": "no" }
+  ],
+  "bytes": 12345
+}
+```
+
+One result for each entry, in the sequence of the request.
+`Cache-Control: no-store`.
+
+- `exists`: `yes`, `no` or `unknown`. `no` also applies to the ID of an object
+  that is not a commit. `yes` can apply to a commit that no ref reaches.
+- `contained`, only with a `ref`: `yes`, `no`, `unknown` or `ref_absent`.
+- `ref_commit`: the commit of the ref, only if the remote has the ref. The
+  result belongs to this commit.
+- `bytes`: the size of the private files at the last look.
+
+`no` is a proof at the time of the call. A later push can change it. `unknown`
+is not `no`, and it has a reason in `exists_reason` or `contained_reason`:
+
+| Reason | Meaning |
+|---|---|
+| `time`, `bytes` | A limit ended the work. The proven results stay |
+| `refused_by_remote` | The remote does not send an object by its ID, or its refusal is no proof. An SSH host that does not accept `GIT_PROTOCOL` gives this for each absent commit |
+| `object_format` | The ID has another hash length than the IDs of the remote |
+| `commit_absent` | `exists` is `no`. The history of a shallow remote can still have the commit, so this is not `contained: no` |
+| `ref_not_commit` | The ref leads to a file tree or to a file content |
+| `shallow_remote` | The history of the remote is not complete, and its present part does not have the commit |
+| A code of the status 502 | This one fetch failed |
+
+Treat a reason that is not in this table as `unknown` too. An error of the
+complete call is as for `POST /api/v1/remote-refs`. The status is 504 only if
+the time ends before the list of the refs is complete.
 
 ### `GET /{owner}/{repo}/api`
 
@@ -922,7 +988,8 @@ redelivers). Never cached, never served to the SPA.
   `maintenance.deleted_contents_retention`. A new `git fetch` gets the present packs.
 - Writes on the JSON surface need a token with the matching permission:
   write for `PUT /{o}/{r}/api` (create), `POST …/ops/{op}`,
-  `POST …/content-fetch` and `POST /api/v1/remote-refs`, admin for
+  `POST …/content-fetch`, `POST /api/v1/remote-refs` and
+  `POST /api/v1/remote-commits`, admin for
   `DELETE /{o}/{r}/api` (also with `?storage_id=`), `POST …/unused-contents`, `PUT|DELETE …/policy` and `PUT|DELETE …/settings`
   (D24: write is push, not admin). Content moves over git
   (`git-receive-pack`) and LFS, never through JSON.
@@ -935,6 +1002,7 @@ GET /api/v1/me                                  → 200 {principal,write,anonymo
 GET /api/v1/owners                              → 200 [..]   ([] when empty)
 GET /api/v1/owners/nobody/repos                 → 200 []
 POST /api/v1/remote-refs {"remote": "https://…"} → 200 {head,refs:[{name,sha,peeled}]}; no-store | 403 without the write permission
+POST /api/v1/remote-commits {"remote","entries":[{sha,ref?}]} → 200 {entries:[{sha,exists,ref?,ref_commit?,contained?}],bytes}; no-store | 403 without the write permission
 POST /o/r/api/content-fetch {"remote","refs":[…]} → 200 event stream | 400 invalid_request | 403 without the write permission
 GET /o/r/api/unused-contents                    → 200 {state,marked,oldest_unused_at,expiring}; no-store
 POST /o/r/api/unused-contents {"state","dry_run","refs":[…]} → 200 event stream | 400 invalid_request | 403 without the admin permission

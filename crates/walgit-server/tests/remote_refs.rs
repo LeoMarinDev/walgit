@@ -4,182 +4,31 @@
 //! `POST /api/v1/remote-refs` against a second server and against raw listeners.
 
 mod harness;
+mod remote_common;
 
-use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use base64::Engine;
-use harness::{Server, TestRepo, git, git_in};
+use harness::{Server, TestRepo, git_in};
+use remote_common::{
+    LogBuffer, Logins, PATIENCE, Reply, SilentRemote, closed_port, front, front_with,
+    has_private_directory, post, protected, random_text, remote_with_refs, send, ssh_key,
+    static_token, wait_until,
+};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
-use tokio::net::TcpListener;
-use walgit_config::{AuthMode, Config, StaticToken};
+use walgit_config::AuthMode;
 use walgit_server::remote_refs::access_dir;
 
 const ROUTE: &str = "/api/v1/remote-refs";
-const PATIENCE: Duration = Duration::from_secs(5);
-
-fn random_text() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
-}
-
-fn static_token(principal: &str, token: &str, write: bool) -> StaticToken {
-    StaticToken {
-        principal: principal.into(),
-        token: token.into(),
-        token_env: None,
-        write,
-        admin: false,
-    }
-}
-
-/// The server that gets the calls. It can contact the servers of the tests.
-async fn front() -> Server {
-    front_with(|_| {}).await
-}
-
-async fn front_with(tweak: impl FnOnce(&mut Config)) -> Server {
-    Server::start_with_tweak(|cfg| {
-        cfg.content_fetch.private_hosts = vec!["other.example".into(), "127.0.0.1".into()];
-        tweak(cfg);
-    })
-    .await
-    .unwrap()
-}
-
-struct Reply {
-    status: StatusCode,
-    cache_control: String,
-    text: String,
-}
-
-async fn send(request: reqwest::RequestBuilder) -> Reply {
-    let answer = request.send().await.unwrap();
-    Reply {
-        status: answer.status(),
-        cache_control: answer
-            .headers()
-            .get("cache-control")
-            .map(|v| v.to_str().unwrap().to_owned())
-            .unwrap_or_default(),
-        text: answer.text().await.unwrap(),
-    }
-}
-
 fn request(front: &Server, body: impl Into<reqwest::Body>) -> reqwest::RequestBuilder {
-    reqwest::Client::new()
-        .post(format!("{}{ROUTE}", front.base_url))
-        .body(body)
+    post(front, ROUTE, body)
 }
 
 async fn call(front: &Server, body: &Value) -> Reply {
     send(request(front, body.to_string())).await
-}
-
-/// Accepts each connection, reads it and never answers.
-struct SilentRemote {
-    port: u16,
-    connections: Arc<AtomicUsize>,
-    closed: Arc<AtomicUsize>,
-}
-
-impl SilentRemote {
-    async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let connections = Arc::new(AtomicUsize::new(0));
-        let closed = Arc::new(AtomicUsize::new(0));
-        let (opens, ends) = (connections.clone(), closed.clone());
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                opens.fetch_add(1, Ordering::SeqCst);
-                let ends = ends.clone();
-                tokio::spawn(async move {
-                    let mut buffer = [0; 1024];
-                    while matches!(stream.read(&mut buffer).await, Ok(n) if n > 0) {}
-                    ends.fetch_add(1, Ordering::SeqCst);
-                });
-            }
-        });
-        Self {
-            port,
-            connections,
-            closed,
-        }
-    }
-
-    fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/r.git", self.port)
-    }
-
-    fn connections(&self) -> usize {
-        self.connections.load(Ordering::SeqCst)
-    }
-}
-
-async fn wait_until(what: &str, condition: impl Fn() -> bool) {
-    let end = Instant::now() + PATIENCE;
-    while !condition() {
-        assert!(Instant::now() < end, "no {what} in {PATIENCE:?}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-fn has_private_directory(front: &Server) -> bool {
-    std::fs::read_dir(access_dir(&front.state.cfg)).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("access-"))
-    })
-}
-
-/// An open server with two branches, an annotated tag and one ref of another kind.
-async fn remote_with_refs() -> (Server, TestRepo) {
-    let remote = Server::start_with_tweak(|_| {}).await.unwrap();
-    remote.put_repo("o", "r").await.unwrap();
-    let repo = TestRepo::synthetic(2, 1).unwrap();
-    git(&["tag", "-a", "v1", "-m", "v1"], &repo.dir).unwrap();
-    let url = remote.repo_url("o", "r");
-    let push = [
-        "push",
-        "-q",
-        &url,
-        "main",
-        "main~1:refs/heads/side",
-        "main:refs/notes/n",
-        "v1",
-    ];
-    git(&push, &repo.dir).unwrap();
-    (remote, repo)
-}
-
-/// The same repositories behind a token. This server offers only `Bearer`, and `git` sends
-/// a user name and a token only to a server that offers `Basic`, as other hosts do.
-async fn protected(open: &Server, token: &str) -> (Server, String) {
-    let server = open
-        .start_sibling_with(|cfg| {
-            cfg.server.auth.mode = AuthMode::Token;
-            cfg.server.auth.anonymous_read = false;
-            cfg.server.auth.tokens = vec![static_token("robot", token, false)];
-        })
-        .await
-        .unwrap();
-    let app = walgit_server::router(server.state.clone()).layer(axum::middleware::map_response(
-        |mut answer: axum::response::Response| async move {
-            if let Some(offer) = answer.headers_mut().get_mut("www-authenticate") {
-                *offer = "Basic realm=\"test\"".parse().unwrap();
-            }
-            answer
-        },
-    ));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/o/r.git", listener.local_addr().unwrap());
-    let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-    tokio::spawn(async move { axum::serve(listener, service).await });
-    (server, url)
 }
 
 /// The branches and tags that upstream `git` lists, in the form of the answer.
@@ -238,7 +87,7 @@ async fn the_list_is_equal_to_the_list_of_upstream_git() {
 async fn a_token_opens_a_protected_remote() {
     let (open, repo) = remote_with_refs().await;
     let secret = random_text();
-    let (_remote, url) = protected(&open, &secret).await;
+    let (_remote, url) = protected(&open, &secret, &Logins::default()).await;
     let front = front().await;
     let body = |token: &str| {
         json!({
@@ -259,12 +108,6 @@ async fn a_token_opens_a_protected_remote() {
     let reply = call(&front, &json!({"remote": url})).await;
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
     assert_eq!(reply.text, "remote_auth_failed: authentication failed");
-}
-
-/// A port of this host that no process listens on.
-async fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -335,14 +178,6 @@ async fn only_a_principal_with_write_can_call() {
     let body = json!({"remote": remote.repo_url("o", "r")}).to_string();
     let reply = send(request(&front, body).bearer_auth(&writer)).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
-}
-
-fn ssh_key(secret: &str) -> Value {
-    json!({
-        "kind": "ssh_key",
-        "private_key": format!("-----BEGIN TEST KEY-----\n{secret}\n-----END TEST KEY-----\n"),
-        "known_hosts": "h.example ssh-ed25519 AAAA\n",
-    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -514,19 +349,6 @@ async fn a_local_error_is_a_server_error_and_does_not_stop_the_start() {
     assert_eq!(silent.connections(), 0);
 }
 
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl Write for LogBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_log_and_no_answer_has_a_credential() {
     let log = LogBuffer::default();
@@ -540,7 +362,7 @@ async fn no_log_and_no_answer_has_a_credential() {
 
     let (open, _repo) = remote_with_refs().await;
     let (valid, wrong, key) = (random_text(), random_text(), random_text());
-    let (_remote, url) = protected(&open, &valid).await;
+    let (_remote, url) = protected(&open, &valid, &Logins::default()).await;
     let front = front().await;
     let token = |token: &str| {
         let credential = json!({"kind": "https_token", "username": "robot", "token": token});

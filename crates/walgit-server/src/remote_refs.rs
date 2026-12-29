@@ -22,7 +22,7 @@ use walgit_git::remote_access::{
 use crate::AppState;
 use crate::error::ApiError;
 
-const MAX_BODY: usize = 256 * 1024;
+pub(crate) const MAX_BODY: usize = 256 * 1024;
 const DEFAULT_SECONDS: u64 = 60;
 const MAX_SECONDS: u64 = 300;
 const MAX_CALLS: usize = 8;
@@ -41,7 +41,7 @@ struct RemoteRefsRequest {
     timeout_seconds: Option<u64>,
 }
 
-enum CallError {
+pub(crate) enum CallError {
     /// The text of a JSON error repeats the wrong value, which can be the credential.
     Json {
         line: usize,
@@ -57,7 +57,7 @@ impl From<RemoteError> for CallError {
 }
 
 impl CallError {
-    fn code(&self) -> &'static str {
+    pub(crate) fn code(&self) -> &'static str {
         match self {
             CallError::Json { .. } => "invalid_request",
             CallError::Remote(e) => e.code(),
@@ -93,9 +93,9 @@ impl IntoResponse for CallError {
 
 /// What the log can name. The credential gives only its kind.
 #[derive(Default)]
-struct Seen {
-    remote: Option<RemoteUrl>,
-    credential: &'static str,
+pub(crate) struct Seen {
+    pub(crate) remote: Option<RemoteUrl>,
+    pub(crate) credential: &'static str,
 }
 
 pub async fn remote_refs(
@@ -157,7 +157,7 @@ async fn list(cfg: &Config, body: Body, seen: &mut Seen) -> Result<RemoteRefs, C
     Ok(access.list_refs(deadline).await?)
 }
 
-fn time_limit(seconds: Option<u64>) -> Result<Duration, RemoteError> {
+pub(crate) fn time_limit(seconds: Option<u64>) -> Result<Duration, RemoteError> {
     let seconds = seconds.unwrap_or(DEFAULT_SECONDS);
     if !(1..=MAX_SECONDS).contains(&seconds) {
         return Err(RemoteError::Invalid("timeout_seconds must be 1 to 300"));

@@ -849,6 +849,67 @@ return_marks() {
 	audit $r; clean_cache
 }
 
+# ask <url> <seconds> <commit>[=<ref>]...: "<status> <code>: <text>", or "200" and for each entry
+# "<exists>[:<reason>]/<contained>[:<reason>]".
+ask() {
+	local out
+	out=$(CRED=${CRED:-} python3 -c '
+import json, os, sys
+entries = [dict(zip(("sha", "ref"), a.split("="))) for a in sys.argv[3:]]
+b = dict(remote=sys.argv[1], timeout_seconds=int(sys.argv[2]), entries=entries)
+if os.environ["CRED"]: b["credential"] = json.loads(os.environ["CRED"])
+print(json.dumps(b))' "$@" | call POST /api/v1/remote-commits --data-binary @-)
+	no_secret "remote commits: answer" <<<"$out"
+	[ "${out##*$'\n'}" = 200 ] || { echo "${out##*$'\n'} ${out%$'\n'*}"; return; }
+	echo "200 $(json '" ".join("/".join(":".join(e[k] for k in (n, n + "_reason") if k in e) for n in ("exists", "contained")) for e in d["entries"])' <<<"${out%$'\n'*}")"
+}
+stored() { in_service minio mc ls -r local/wgproto | sort; }
+
+remote_commits() {
+	local good user other host bad known n out before i main==refs/heads/main none=7777777777777777777777777777777777777777
+	local ssh=ssh://git@remote:2222/srv/git/plain.git private=$TLS/private/plain.git answer
+	good=$(token "$RULE_REMOTE_TOKEN"); before=$(stored)
+	user=$(in_service remote cat /run/keys/user); other=$(in_service remote cat /run/keys/wrong)
+	host=$(in_service remote cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub); bad=$(in_service remote cut -d' ' -f1,2 /run/keys/user.pub)
+	known="[remote]:2222 $host"
+	# c1 is old, s1 is on another branch, and no repository has the last ID.
+	answer="200 yes/yes yes/no no/unknown:commit_absent yes/"
+	for n in "HTTPS|$good|$private" "SSH|$(key "$user" "[remote]:2223 $host")|${ssh/2222/2223}" "no filter||$HTTP/git/nofilter.git"; do
+		out=${n#*|}
+		out=$(CRED=${out%|*} ask "${out##*|}" 60 "${ID[c1]}$main" "${ID[s1]}$main" "$none$main" "${ID[c1]}")
+		check "remote commits: ${n%%|*}" "$out" "$answer"
+	done
+	# Without protocol 2, the refusal of an absent commit proves nothing.
+	out=$(CRED=$(key "$user" "$known") ask $ssh 60 "${ID[c1]}$main" "${ID[s1]}$main" "$none$main")
+	check "remote commits: SSH without protocol 2" "$out" "200 yes/yes yes/no unknown:refused_by_remote/no"
+	out=$(ask $HTTP/git/shallow.git 60 "${ID[c3]}$main" "${ID[c1]}$main" "${ID[s1]}$main")
+	check "remote commits: shallow remote" "$out" "200 yes/yes yes/yes yes/unknown:shallow_remote"
+
+	for n in "502 remote_auth_failed|$(token wrong-value)|$private" "502 remote_auth_failed|$(key "$other" "$known")|$ssh" \
+		"502 remote_host_key_mismatch|$(key "$user" "[remote]:2222 $bad")|$ssh" "502 remote_unreachable||https://remote:1/r.git"; do
+		out=${n#*|}; out=$(CRED=${out%|*} ask "${out##*|}" 60 "${ID[c1]}$main")
+		check "remote commits: refusal" "${out%%:*}" "${n%%|*}"
+	done
+	no_child; clean_cache
+
+	# A kill of the server during a call. The next start deletes the files of the call.
+	compose pause remote >/dev/null 2>&1
+	CRED=$good ask $private 60 "${ID[c1]}$main" >/dev/null 2>&1 &
+	for i in $(seq 50); do
+		n=$(in_service walgit find /var/lib/walgit/.remote-access -name 'access-*'); [ -z "$n" ] || break
+		sleep 0.1
+	done
+	compose kill walgit >/dev/null 2>&1; wait $! || true
+	compose unpause remote >/dev/null 2>&1
+	[ -n "$n" ] || fail "remote commits: no directory during the call"
+	compose up -d --wait --wait-timeout 120 walgit >/dev/null 2>&1 || fail "start after the kill"
+	check "remote commits: files after the kill" "$(in_service walgit find /var/lib/walgit/.remote-access -name 'access-*')" ""
+	no_child; clean_cache
+	compose logs --no-color walgit 2>&1 | no_secret "remote commits: log"
+	check "remote commits: objects in the bucket" "$(stored)" "$before"
+	echo "ok   remote commits: no secret, no process, no file"
+}
+
 # accepted <token|key>: how many times the remote accepted this credential for contents or a connection.
 accepted() {
 	if [ "$1" = token ]; then
@@ -947,7 +1008,7 @@ git_behavior() { compose exec -T client bash -s <"$HERE/git-behavior.sh"; }
 
 run_tests() {
 	fixture; git_behavior
-	first_fetch; maintenance; new_server; filtered_push; remote_refs; credential_fetch; rewritten_ref; contents_rule; unused_contents; return_refusals; return_bare; return_marks
+	first_fetch; maintenance; new_server; filtered_push; remote_refs; remote_commits; credential_fetch; rewritten_ref; contents_rule; unused_contents; return_refusals; return_bare; return_marks
 	echo "ok   all tests"
 }
 

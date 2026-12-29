@@ -62,6 +62,7 @@ pub mod pktline;
 pub mod policy;
 pub mod prewarm;
 pub mod reached_commits;
+pub mod remote_commits;
 pub mod remote_refs;
 pub mod repo;
 pub mod settings;

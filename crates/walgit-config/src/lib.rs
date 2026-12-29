@@ -1896,6 +1896,19 @@ webhook_secret = "s"
     }
 
     #[test]
+    fn a_test_of_remote_commits_has_a_size_limit_of_the_host() {
+        let limit = |text: &str| {
+            Config::parse(text).map(|c| c.content_fetch.remote_commits_max_bytes.as_u64())
+        };
+        let with = |value: &str| format!("[content_fetch]\nremote_commits_max_bytes = {value}\n");
+        assert_eq!(limit("").unwrap(), 536_870_912);
+        assert_eq!(limit(&with("\"1KiB\"")).unwrap(), 1024);
+        let err = limit(&with("0")).unwrap_err().to_string();
+        assert!(err.contains("remote_commits_max_bytes"), "{err}");
+        assert!(Config::default().with_settings(&with("1")).is_err());
+    }
+
+    #[test]
     fn a_content_fetch_has_a_size_limit_and_a_time_limit() {
         let limits = |text: &str| {
             let fetch = Config::parse(text).unwrap().content_fetch;
@@ -1999,6 +2012,9 @@ pub struct ContentFetchConfig {
     /// Keep it below `server.request_timeout`, so that a push without side-band gets a report.
     #[serde(with = "humantime_serde")]
     pub timeout: Duration,
+    /// Upper limit for the private files of one `POST /api/v1/remote-commits`. A request can
+    /// only decrease it. At most 4 calls run at the same time in one process.
+    pub remote_commits_max_bytes: ByteSize,
 }
 impl Default for ContentFetchConfig {
     fn default() -> Self {
@@ -2006,6 +2022,7 @@ impl Default for ContentFetchConfig {
             private_hosts: Vec::new(),
             max_bytes: ByteSize::gib(2),
             timeout: Duration::from_mins(30),
+            remote_commits_max_bytes: ByteSize::mib(512),
         }
     }
 }
@@ -2031,6 +2048,10 @@ impl ContentFetchConfig {
         anyhow::ensure!(
             !self.timeout.is_zero(),
             "content_fetch.timeout must be greater than 0"
+        );
+        anyhow::ensure!(
+            self.remote_commits_max_bytes.as_u64() > 0,
+            "content_fetch.remote_commits_max_bytes must be greater than 0"
         );
         Ok(())
     }
