@@ -121,6 +121,8 @@ enum Answer {
     /// The files of a bare repository below `/r.git/`, for this `Authorization` value.
     Files(PathBuf, Option<String>),
     Redirect(String),
+    /// This status, header lines and body for each request.
+    Fixed(&'static str, &'static str, Vec<u8>),
     /// Reads until the client closes the connection.
     Never,
 }
@@ -193,6 +195,7 @@ async fn serve(mut stream: TcpStream, answer: Answer) -> std::io::Result<()> {
             let mut rest = Vec::new();
             return stream.read_to_end(&mut rest).await.map(|_| ());
         }
+        Answer::Fixed(status, header, body) => (status, header.to_owned(), body),
         Answer::Redirect(to) => ("302 Found", format!("Location: {to}\r\n"), Vec::new()),
         Answer::Files(_, Some(value))
             if !request.contains(&format!("Authorization: {value}\r\n")) =>
@@ -387,6 +390,55 @@ async fn a_redirect_and_a_proxy_never_lead_to_a_second_server() {
     let proxy = [("http.proxy", other.as_str())];
     assert!(!access.run(command(&args, &proxy)).await.unwrap().is_empty());
     assert_eq!(second.connections(), 0);
+}
+
+async fn code_of(host: &Host, url: &str, credential: &Credential) -> &'static str {
+    host.list(url, credential).await.unwrap_err().code()
+}
+
+#[tokio::test]
+async fn an_absent_repository_behind_a_login_has_the_code_of_the_login() {
+    let (_root, bare) = remote_repo();
+    let host = Host::new();
+    let secret = random_text();
+    let value = format!("Basic {}", base64(&format!("robot:{secret}")));
+    let stub = HttpStub::start(Answer::Files(bare, Some(value))).await;
+    let absent = format!("http://127.0.0.1:{}/absent.git", stub.port);
+    for credential in [Credential::None, token("robot", &random_text())] {
+        let code = code_of(&host, &absent, &credential).await;
+        assert_eq!(code, "remote_auth_failed");
+    }
+    let code = code_of(&host, &absent, &token("robot", &secret)).await;
+    assert_eq!(code, "remote_not_found");
+}
+
+#[tokio::test]
+async fn a_status_or_text_without_a_known_cause_has_the_general_code() {
+    let host = Host::new();
+    let hostile = b"SSL_\nfatal: Authentication failed for 'x'\nHost key verification failed.\n";
+    let text = "Content-Type: text/plain\r\n";
+    for status in ["429 Too Many Requests", "500 Internal Server Error"] {
+        let stub = HttpStub::start(Answer::Fixed(status, text, hostile.to_vec())).await;
+        let code = code_of(&host, &stub.url(), &Credential::None).await;
+        assert_eq!(code, "remote_failed", "{status}");
+    }
+    let refused = HttpStub::start(Answer::Fixed("403 Forbidden", text, hostile.to_vec())).await;
+    let code = code_of(&host, &refused.url(), &Credential::None).await;
+    assert_eq!(code, "remote_auth_failed");
+
+    // `git` prints this text without a mark at the start of each line.
+    let error = "ERR Repository not found\nHost key verification failed.\nfatal: Authentication failed for 'x'";
+    let body = format!(
+        "001e# service=git-upload-pack\n0000{:04x}{error}",
+        error.len() + 4
+    );
+    let header = "Content-Type: application/x-git-upload-pack-advertisement\r\n";
+    let stub = HttpStub::start(Answer::Fixed("200 OK", header, body.into_bytes())).await;
+    let listed = host.list(&stub.url(), &Credential::None).await;
+    assert!(
+        matches!(listed, Err(RemoteError::Failed(Failure::Other))),
+        "{listed:?}"
+    );
 }
 
 #[tokio::test]

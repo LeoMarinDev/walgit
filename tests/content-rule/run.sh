@@ -635,19 +635,22 @@ remote_refs() {
 		out=$(CRED=${out%|*} list "${out##*|}"); [ "${out%% *}" = 200 ] || fail "remote refs: list: $out"
 		check "remote refs: list" "$(json '"\n".join([d["head"]] + [r["name"] + " " + r["sha"] for r in d["refs"]])' <<<"${out#* }")" "refs/heads/main"$'\n'"$n"
 	done
-	CRED=$wrong refused "wrong token" $private "502 remote_failed: authentication failed"
-	refused "no token" $private "502 remote_failed: authentication failed"
-	refused "certificate of another issuer" https://remote:8444/git/plain.git "502 remote_failed"
-	CRED=$(key "$other" "$known") refused "wrong key" $ssh "502 remote_failed: authentication failed"
-	CRED=$(key "$user" "[remote]:2222 $bad") refused "wrong host key" $ssh "502 remote_failed"
-	CRED=$(key "$user" "remote $host") refused "unknown host" $ssh "502 remote_failed"
+	CRED=$wrong refused "wrong token" $private "502 remote_auth_failed: authentication failed"
+	refused "no token" $private "502 remote_auth_failed: authentication failed"
+	refused "certificate of another issuer" https://remote:8444/git/plain.git "502 remote_tls_failed"
+	CRED=$(key "$other" "$known") refused "wrong key" $ssh "502 remote_auth_failed: authentication failed"
+	CRED=$(key "$user" "[remote]:2222 $bad") refused "wrong host key" $ssh "502 remote_host_key_mismatch"
+	CRED=$(key "$user" "remote $host") refused "unknown host" $ssh "502 remote_host_key_mismatch"
+	CRED=$(key "$user" "$known") refused "absent repository, SSH" ssh://git@remote:2222/srv/git/none.git "502 remote_not_found"
+	refused "absent repository, HTTP" $HTTP/git/none.git "502 remote_not_found"
+	refused "closed port" https://remote:1/SSL_x/ "502 remote_unreachable"
 	refused "private address" https://other:8443/git/plain.git "422 remote_refused"
 	for out in "public-first 1.1.1.1 10.255.255.1" "private-first 10.255.255.1 8.8.8.8"; do
 		n=${out%% *}
 		check "remote refs: addresses of $n" "$(in_service walgit getent ahosts "$n" | awk '!seen[$1]++ {print $1}' | xargs)" "${out#* }"
 		refused "one private address, $n" "https://$n/git/plain.git" "422 remote_refused"
 	done
-	refused "only a public address, no route" https://public/git/plain.git "502 remote_failed"
+	refused "only a public address, no route" https://public/git/plain.git "502 remote_unreachable"
 	refused "HTTP to another host" http://other:8080/git/plain.git "422 remote_refused"
 	refused "file URL" file:///srv/git/plain.git "422 remote_refused"
 	n=$(access | grep -vc /moved/)
@@ -692,7 +695,7 @@ credential_fetch() {
 		out=$(CRED=$wrong body $url refs/heads/main "${ID[c3]}" "" "${ID[c3]}" | call POST "/$r/api/content-fetch" --data-binary @-)
 		no_secret "fetch with a $n: refusal" <<<"$out"
 		check "fetch with a $n: wrong $n" "$(last_packet <<<"$out" | sed 's/^error //' | json '(d["status"], d["message"])')" \
-			"(502, 'remote_failed: authentication failed')"
+			"(502, 'remote_auth_failed: authentication failed')"
 		check "fetch with a $n: manifest after the wrong $n" "$(digest $r)" "$before"
 		now=$(accepted $n); check "fetch with a $n: the remote refused the wrong $n" "$now" "$count"
 

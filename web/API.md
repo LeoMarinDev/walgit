@@ -322,8 +322,30 @@ or text from the remote.
 | 403 | | No write permission |
 | 413 | `limit_exceeded` | A body above 256 KiB, a list above 16 MiB or 100,000 refs |
 | 422 | `remote_refused` | The scheme is not permitted, or the host has an address that is not public. `content_fetch.private_hosts` permits a host. |
-| 502 | `remote_failed` | The remote gave no list: authentication, host key, redirect, not found, connection, TLS |
+| 502 | `remote_auth_failed` | The remote refused the login or the permission: HTTP status 401 or 403, or a refused SSH key |
+| 502 | `remote_host_key_mismatch` | The SSH host key is not in `known_hosts`, or it is a different key |
+| 502 | `remote_not_found` | The remote reports that the repository does not exist |
+| 502 | `remote_unreachable` | The name does not resolve, or there is no connection |
+| 502 | `remote_tls_failed` | The TLS connection or the certificate is not valid |
+| 502 | `remote_failed` | Each other cause: a redirect, another HTTP status, an answer that is not valid, an unknown text |
 | 504 | `limit_exceeded` | The time is over |
+
+A code does not prove more than the remote shows:
+
+- A host can report `not found` for a repository that the credential cannot
+  read. A host can also ask for a login if the repository does not exist.
+- A host can use the status 403 for a rate limit or a blocked address. The code
+  is `remote_auth_failed`. The status 429 and each status 5xx give
+  `remote_failed`.
+- After the login, an SSH host can send any text, and `ssh` does not mark it. So
+  the host can cause each of these codes except `remote_tls_failed`.
+- A host can report an absent repository in its own words, over SSH or in the
+  Git protocol. The code is then `remote_failed`.
+- An SSH host that accepts the connection and sends nothing gives
+  `remote_unreachable` after 15 s, or 504 if `timeout_seconds` is shorter.
+- A connection that the host resets during its start gives `remote_unreachable`.
+  An SSH host that closes the connection or sends a disconnect message gives
+  `remote_failed`.
 
 ### `GET /{owner}/{repo}/api`
 
@@ -665,6 +687,7 @@ It never has a credential or text from the remote.
 | 422 | `remote_refused` | As for `POST /api/v1/remote-refs` |
 | 422 | `filter_unsupported` | The remote ignores the filter and sends all contents |
 | 500 | `internal` | The cause is only in the log of the host |
+| 502 | `remote_auth_failed`, `remote_host_key_mismatch`, `remote_not_found`, `remote_unreachable`, `remote_tls_failed` | As for `POST /api/v1/remote-refs` |
 | 502 | `remote_failed` | As for `POST /api/v1/remote-refs`, or the received objects are not valid |
 | 502 | `required_blob_absent` | The remote did not send the named contents |
 | 503 | `draining`, `wrong_host` | The host stops, or it does not write this repository. `Retry-After: 15` |

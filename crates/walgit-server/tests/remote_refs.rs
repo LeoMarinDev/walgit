@@ -255,10 +255,52 @@ async fn a_token_opens_a_protected_remote() {
     let wrong = random_text();
     let reply = call(&front, &body(&wrong)).await;
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(reply.text, "remote_failed: authentication failed");
+    assert_eq!(reply.text, "remote_auth_failed: authentication failed");
     let reply = call(&front, &json!({"remote": url})).await;
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(reply.text, "remote_failed: authentication failed");
+    assert_eq!(reply.text, "remote_auth_failed: authentication failed");
+}
+
+/// A port of this host that no process listens on.
+async fn closed_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_and_an_absent_remote_have_their_codes() {
+    let (remote, _repo) = remote_with_refs().await;
+    let front = front().await;
+    let port = closed_port().await;
+    let unreachable = "remote_unreachable: connection failed";
+    let mut cases = vec![
+        (
+            json!({"remote": "https://absent.invalid/r.git"}),
+            "remote_unreachable: the host name does not resolve",
+        ),
+        (
+            json!({"remote": remote.repo_url("o", "absent")}),
+            "remote_not_found: repository not found",
+        ),
+        (
+            json!({
+                "remote": format!("ssh://git@127.0.0.1:{port}/r"),
+                "credential": ssh_key(&random_text()),
+            }),
+            unreachable,
+        ),
+    ];
+    for path in ["r.git", "SSL_x/", "x'%20not%20found/r"] {
+        for scheme in ["http", "https"] {
+            let url = format!("{scheme}://127.0.0.1:{port}/{path}");
+            cases.push((json!({"remote": url}), unreachable));
+        }
+    }
+    for (body, text) in cases {
+        let reply = call(&front, &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{}", body["remote"]);
+        assert_eq!(reply.text, text, "{}", body["remote"]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -504,9 +546,7 @@ async fn no_log_and_no_answer_has_a_credential() {
         let credential = json!({"kind": "https_token", "username": "robot", "token": token});
         json!({"remote": url, "credential": credential})
     };
-    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
+    let port = closed_port().await;
     let ssh = json!({
         "remote": format!("ssh://git@127.0.0.1:{port}/r"),
         "credential": ssh_key(&key),
@@ -526,6 +566,7 @@ async fn no_log_and_no_answer_has_a_credential() {
         assert_eq!(reply.status, status, "{}", reply.text);
         texts.push(reply.text);
     }
+    assert!(texts[2].starts_with("remote_unreachable: "), "{}", texts[2]);
     texts.push(String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned());
 
     for secret in [&valid, &wrong, &key] {
@@ -549,6 +590,6 @@ async fn no_log_and_no_answer_has_a_credential() {
         "refs=3",
         "elapsed_ms="
     ]));
-    assert!(has(&[&url, "\"https_token\"", "\"remote_failed\""]));
+    assert!(has(&[&url, "\"https_token\"", "\"remote_auth_failed\""]));
     assert!(has(&["ssh://git@127.0.0.1", "\"ssh_key\""]));
 }

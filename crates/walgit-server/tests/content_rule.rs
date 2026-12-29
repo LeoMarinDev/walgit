@@ -3217,7 +3217,11 @@ async fn a_fetch_leaves_no_secret_and_no_file() {
 
     let refused = fetch(&server, "r", &body(&url, &wrong)).await.unwrap_err();
     assert_eq!(refused.0, 502, "{}", refused.1);
-    assert!(refused.1.starts_with("remote_failed: "), "{}", refused.1);
+    assert!(
+        refused.1.starts_with("remote_auth_failed: "),
+        "{}",
+        refused.1
+    );
     answers.push(refused.1);
     wait_until("clean directory", || private_files(&server).is_empty()).await;
 
@@ -3264,7 +3268,10 @@ async fn a_fetch_leaves_no_secret_and_no_file() {
     let log = Logs::get().text();
     let events = Logs::get().fetches(&url);
     assert_eq!(events.len(), 2, "{events:?}");
-    assert!(events[0].contains(" code=\"remote_failed\" "), "{events:?}");
+    assert!(
+        events[0].contains(" code=\"remote_auth_failed\" "),
+        "{events:?}"
+    );
     assert!(events[1].contains(" code=\"ok\" "), "{events:?}");
     for event in &events {
         assert!(event.contains(" credential=\"https_token\" "), "{event}");
@@ -3281,6 +3288,30 @@ async fn a_fetch_leaves_no_secret_and_no_file() {
                 assert!(!answer.contains(form.trim_end_matches('=')), "{answer}");
             }
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_has_the_codes_of_a_failed_contact() {
+    let src = source();
+    let (remote, _) = remote_with(&src, |_| {}).await;
+    let (server, _handle) = empty_front(|_| {}).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    for (url, text) in [
+        (
+            format!("http://127.0.0.1:{port}/SSL_x/r.git"),
+            "remote_unreachable: connection failed",
+        ),
+        (
+            remote.repo_url("o", "absent"),
+            "remote_not_found: repository not found",
+        ),
+    ] {
+        let body = request(&url, &[entry(MAIN, &src.c3, "", &src.c3)]);
+        let refused = fetch(&server, "r", &body).await.unwrap_err();
+        assert_eq!((refused.0, refused.1.as_str()), (502, text), "{url}");
     }
 }
 

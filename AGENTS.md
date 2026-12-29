@@ -841,6 +841,18 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Rejected.** A list of file extensions: a name proves nothing about the content. A test after the store: the
     refused bytes would already be there. A refusal of the complete push for each refused content: a client cannot
     remove a file from its old commits.
+- **D73 (2026-12-29): A failed contact with a remote has a code for each cause that a caller can correct.** The codes
+  are `remote_auth_failed`, `remote_host_key_mismatch`, `remote_not_found`, `remote_unreachable` and
+  `remote_tls_failed`. Each other cause is `remote_failed`, also an unknown text and a text that is too long. The
+  causes come from the error text of `git` and `ssh` (D51), and no URL or text of a remote may select a code there:
+  - **HTTP.** Only the first error line of `git` counts, because text of the remote can follow it without a mark.
+    `git` repeats the URL in that line, so the URL is removed before the start of the cause is compared.
+  - **SSH.** A line must start with a known text, and the first such line counts. A disconnect message has text of the
+    host, so it gives `remote_failed`. `LogLevel=ERROR` must stay: a higher level prints other text of the host before
+    the login. After the login, `ssh` does not mark the text of the host, so that text can still select a code.
+  - `web/API.md` lists what a code does not prove.
+  - **Rejected.** A search in the complete text: a path with `SSL_` at a closed port became a TLS failure. A separate
+    code for the status 403: hosts use it for a token without the permission and for a rate limit.
 
 ## 5. Working rules
 

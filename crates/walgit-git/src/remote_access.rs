@@ -58,7 +58,7 @@ impl RemoteError {
         match self {
             RemoteError::Invalid(_) => "invalid_request",
             RemoteError::Refused(_) => "remote_refused",
-            RemoteError::Failed(_) => "remote_failed",
+            RemoteError::Failed(failure) => failure.code(),
             RemoteError::Limit(_) => "limit_exceeded",
             RemoteError::Local(_) => "internal",
         }
@@ -77,6 +77,20 @@ pub enum Failure {
     Tls,
     Protocol,
     Other,
+}
+
+impl Failure {
+    /// Each cause that a caller can correct has its own code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Failure::Authentication => "remote_auth_failed",
+            Failure::HostKey => "remote_host_key_mismatch",
+            Failure::NotFound => "remote_not_found",
+            Failure::Resolve | Failure::Connect => "remote_unreachable",
+            Failure::Tls => "remote_tls_failed",
+            Failure::Redirect | Failure::Protocol | Failure::Other => "remote_failed",
+        }
+    }
 }
 
 impl fmt::Display for Failure {
@@ -686,6 +700,7 @@ fn ssh_command(
     } else {
         format!("[{}]:{}", url.host, url.port)
     };
+    // A higher log level prints text that the host sends before the login.
     Ok(format!(
         "'{ssh}' -F /dev/null -i '{dir}/key' -o IdentitiesOnly=yes -o IdentityAgent=none \
          -o BatchMode=yes -o StrictHostKeyChecking=yes \
@@ -772,7 +787,7 @@ impl RemoteAccess {
         let work = async {
             let (out, message, ()) = tokio::try_join!(
                 read_limited(stdout, cmd.max_stdout),
-                read_tail(stderr),
+                read_message(stderr),
                 write_input(stdin, cmd.stdin),
             )?;
             // Not beside the pipes: a helper can still hold them after the end of `git`,
@@ -787,7 +802,7 @@ impl RemoteAccess {
         if status.success() {
             return Ok(out);
         }
-        let reason = classify(&message);
+        let reason = classify(&message, &self.url);
         tracing::info!(host = %self.url.host, exit = ?status.code(), %reason, "remote git failed");
         Err(RemoteError::Failed(reason))
     }
@@ -831,15 +846,10 @@ async fn read_limited(pipe: impl AsyncRead + Unpin, max: usize) -> Result<Vec<u8
     Ok(out)
 }
 
-/// The last lines of `pipe`.
-async fn read_tail(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>, RemoteError> {
-    let (mut tail, cut) = read_end(pipe).await?;
-    if cut {
-        // The start of this line is gone, and with it a possible `remote:` mark.
-        let end = tail.iter().position(|b| *b == b'\n');
-        tail.drain(..end.map_or(tail.len(), |end| end + 1));
-    }
-    Ok(tail)
+/// The text of `pipe`, or nothing if it is too long: without its start it proves nothing.
+async fn read_message(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>, RemoteError> {
+    let (text, cut) = read_end(pipe).await?;
+    Ok(if cut { Vec::new() } else { text })
 }
 
 /// The end of `pipe`, at most `2 * STDERR_KEEP` bytes, and `true` if its start is lost.
@@ -867,86 +877,139 @@ async fn write_input(pipe: Option<ChildStdin>, input: Option<Vec<u8>>) -> Result
     Ok(())
 }
 
-/// The first row that matches wins.
-const FAILURE_TEXTS: &[(Failure, &[&str])] = &[
+/// The start of a cause that `git` prints after the URL. The first row that matches wins.
+const HTTP_CAUSES: &[(&str, Failure)] = &[
     (
-        Failure::HostKey,
-        &[
-            "Host key verification failed",
-            "host key is known for",
-            "REMOTE HOST IDENTIFICATION HAS CHANGED",
-        ],
-    ),
-    (
+        "The requested URL returned error: 401",
         Failure::Authentication,
-        &[
-            "Authentication failed",
-            "could not read Username",
-            "could not read Password",
-            "Permission denied (",
-            "returned error: 401",
-            "returned error: 403",
-        ],
-    ),
-    (Failure::Redirect, &["returned error: 30"]),
-    (
-        Failure::NotFound,
-        &[
-            "' not found",
-            "Repository not found",
-            "does not appear to be a git repository",
-        ],
-    ),
-    (Failure::Resolve, &["Could not resolve host"]),
-    (
-        Failure::Tls,
-        &[
-            "SSL certificate",
-            "SSL_",
-            "TLS connect error",
-            "server verification failed",
-            "SSL: certificate",
-        ],
     ),
     (
+        "The requested URL returned error: 403",
+        Failure::Authentication,
+    ),
+    ("The requested URL returned error: 30", Failure::Redirect),
+    ("Could not resolve host", Failure::Resolve),
+    ("Failed to connect to ", Failure::Connect),
+    ("Connection timed out", Failure::Connect),
+    ("Recv failure: Connection reset", Failure::Connect),
+    ("server verification failed", Failure::Tls),
+    ("SSL certificate", Failure::Tls),
+    ("SSL: ", Failure::Tls),
+    ("GnuTLS, handshake failed", Failure::Tls),
+    ("TLS connect error", Failure::Tls),
+    ("OpenSSL SSL_connect", Failure::Tls),
+];
+
+/// The start of a line of `ssh`, or of a host over SSH.
+const SSH_LINES: &[(&str, Failure)] = &[
+    // The server writes the rest of this line and can add more lines.
+    ("Received disconnect from ", Failure::Other),
+    ("Host key verification failed", Failure::HostKey),
+    ("ssh: connect to host ", Failure::Connect),
+    ("Connection timed out", Failure::Connect),
+    ("Connection reset by ", Failure::Connect),
+    ("Connection closed by ", Failure::Connect),
+    (
+        "kex_exchange_identification: Connection closed",
         Failure::Connect,
-        &[
-            "Failed to connect",
-            "Connection refused",
-            "Connection timed out",
-            "Connection reset",
-            "Connection closed",
-            "No route to host",
-            "Network is unreachable",
-        ],
     ),
     (
-        Failure::Protocol,
-        &[
-            "protocol error",
-            "bad line length",
-            "invalid server response",
-            "not valid: is this a git repository",
-        ],
+        "kex_exchange_identification: read: Connection reset",
+        Failure::Connect,
     ),
+    ("ERROR: Repository not found", Failure::NotFound),
+];
+
+const PROTOCOL_ERRORS: &[&str] = &[
+    "protocol error",
+    "bad line length",
+    "invalid server response",
 ];
 
 /// Maps stderr to a fixed reason. The text itself goes nowhere: the remote controls a
-/// part of it, and it could send a credential back.
-fn classify(stderr: &[u8]) -> Failure {
+/// part of it, and it could send a credential back. A text without a known cause gives
+/// [`Failure::Other`], because a code must not claim more than the text proves.
+fn classify(stderr: &[u8], url: &RemoteUrl) -> Failure {
     let text = String::from_utf8_lossy(stderr);
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.starts_with("remote:"))
-        .collect();
-    FAILURE_TEXTS
-        .iter()
-        .find(|(_, texts)| {
-            lines
-                .iter()
-                .any(|line| texts.iter().any(|text| line.contains(text)))
-        })
-        .map_or(Failure::Other, |(failure, _)| *failure)
+    let mut lines = text.lines();
+    let cause = if url.scheme == Scheme::Ssh {
+        lines.find_map(ssh_cause)
+    } else {
+        lines.find_map(|line| http_cause(line, url.as_str()))
+    };
+    cause.unwrap_or(Failure::Other)
+}
+
+fn starts(text: &str, rows: &[(&str, Failure)]) -> Option<Failure> {
+    rows.iter()
+        .find(|(start, _)| text.starts_with(start))
+        .map(|(_, failure)| *failure)
+}
+
+fn is_protocol_error(text: &str) -> bool {
+    PROTOCOL_ERRORS.iter().any(|start| text.starts_with(start))
+}
+
+/// The reason of the first error line of `git`. Text of the remote can follow that line
+/// without a mark, so no later line counts.
+fn http_cause(line: &str, url: &str) -> Option<Failure> {
+    if let Some(rest) = line.strip_prefix("error: RPC failed; ") {
+        let cause = rest
+            .split_once("curl ")
+            .and_then(|(_, rest)| rest.split_once(' '));
+        return Some(
+            cause
+                .and_then(|(_, cause)| starts(cause, HTTP_CAUSES))
+                .unwrap_or(Failure::Other),
+        );
+    }
+    Some(fatal_cause(line.strip_prefix("fatal: ")?, url))
+}
+
+fn fatal_cause(text: &str, url: &str) -> Failure {
+    // `git` adds a `/` at the end. The URL is not a part of the cause.
+    let after_url = |start: &str| {
+        let rest = text.strip_prefix(start)?.strip_prefix(url)?;
+        Some(rest.strip_prefix('/').unwrap_or(rest))
+    };
+    if let Some(cause) = after_url("unable to access '").and_then(|rest| rest.strip_prefix("': ")) {
+        return starts(cause, HTTP_CAUSES).unwrap_or(Failure::Other);
+    }
+    if after_url("repository '").is_some_and(|rest| rest == "' not found") {
+        return Failure::NotFound;
+    }
+    if [
+        "Authentication failed for '",
+        "could not read Username for '",
+        "could not read Password for '",
+    ]
+    .iter()
+    .any(|start| text.starts_with(start))
+    {
+        return Failure::Authentication;
+    }
+    let not_git = after_url("").is_some_and(|rest| rest.starts_with("info/refs not valid: "));
+    if not_git || is_protocol_error(text) {
+        return Failure::Protocol;
+    }
+    Failure::Other
+}
+
+/// `ssh` gives text of the host without a mark after the login, so that text can match.
+fn ssh_cause(line: &str) -> Option<Failure> {
+    let refused = line
+        .split_once(": Permission denied (")
+        .is_some_and(|(login, _)| login.contains('@') && !login.contains(' '));
+    if refused {
+        return Some(Failure::Authentication);
+    }
+    if let Some(text) = line.strip_prefix("fatal: ") {
+        if text.starts_with('\'') && text.ends_with("' does not appear to be a git repository") {
+            return Some(Failure::NotFound);
+        }
+        return is_protocol_error(text).then_some(Failure::Protocol);
+    }
+    starts(line, SSH_LINES)
 }
 
 // ---------------------------------------------------------------------------
@@ -1235,65 +1298,65 @@ mod tests {
         }
     }
 
+    fn reason(url: &str, stderr: &str) -> Failure {
+        classify(stderr.as_bytes(), &RemoteUrl::parse(url).unwrap())
+    }
+
     #[test]
-    fn stderr_becomes_a_fixed_reason() {
-        for (line, failure) in [
-            ("Host key verification failed.", Failure::HostKey),
+    fn each_cause_that_a_caller_can_correct_has_a_code() {
+        for (failure, code) in [
+            (Failure::Authentication, "remote_auth_failed"),
+            (Failure::HostKey, "remote_host_key_mismatch"),
+            (Failure::NotFound, "remote_not_found"),
+            (Failure::Resolve, "remote_unreachable"),
+            (Failure::Connect, "remote_unreachable"),
+            (Failure::Tls, "remote_tls_failed"),
+            (Failure::Redirect, "remote_failed"),
+            (Failure::Protocol, "remote_failed"),
+            (Failure::Other, "remote_failed"),
+        ] {
+            assert_eq!(RemoteError::Failed(failure).code(), code, "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn the_cause_after_the_url_gives_the_reason() {
+        for (cause, failure) in [
             (
-                "No ED25519 host key is known for h and you have requested strict checking.",
-                Failure::HostKey,
-            ),
-            (
-                "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
-                Failure::HostKey,
-            ),
-            (
-                "fatal: Authentication failed for 'https://h/r/'",
+                "The requested URL returned error: 401",
                 Failure::Authentication,
             ),
             (
-                "fatal: could not read Username for 'https://h': terminal prompts disabled",
+                "The requested URL returned error: 403",
                 Failure::Authentication,
             ),
+            ("The requested URL returned error: 302", Failure::Redirect),
+            ("The requested URL returned error: 429", Failure::Other),
+            ("The requested URL returned error: 500", Failure::Other),
+            ("Could not resolve host: h", Failure::Resolve),
             (
-                "fatal: could not read Password for 'https://u@h': terminal prompts disabled",
-                Failure::Authentication,
+                "Failed to connect to h port 443 after 0 ms: Could not connect to server",
+                Failure::Connect,
+            ),
+            ("Recv failure: Connection reset by peer", Failure::Connect),
+            (
+                "server verification failed: certificate signer not trusted. (CAfile: /ca CRLfile: none)",
+                Failure::Tls,
             ),
             (
-                "git@h: Permission denied (publickey).",
-                Failure::Authentication,
-            ),
-            (
-                "fatal: unable to access 'https://h/r/': The requested URL returned error: 401",
-                Failure::Authentication,
-            ),
-            (
-                "fatal: unable to access 'https://h/r/': The requested URL returned error: 403",
-                Failure::Authentication,
-            ),
-            (
-                "fatal: unable to access 'https://h/r/': The requested URL returned error: 302",
-                Failure::Redirect,
-            ),
-            (
-                "fatal: repository 'https://h/r/' not found",
-                Failure::NotFound,
-            ),
-            ("ERROR: Repository not found.", Failure::NotFound),
-            (
-                "fatal: '/r' does not appear to be a git repository",
-                Failure::NotFound,
-            ),
-            (
-                "fatal: unable to access 'https://h/r/': Could not resolve host: h",
-                Failure::Resolve,
+                "server verification failed: certificate has expired. (CAfile: /ca CRLfile: none)",
+                Failure::Tls,
             ),
             (
                 "SSL certificate problem: self-signed certificate",
                 Failure::Tls,
             ),
             (
-                "OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to h:443",
+                "SSL: certificate subject name (x) does not match target hostname 'h'",
+                Failure::Tls,
+            ),
+            (
+                "GnuTLS, handshake failed: An unexpected TLS packet was received.",
                 Failure::Tls,
             ),
             (
@@ -1301,69 +1364,182 @@ mod tests {
                 Failure::Tls,
             ),
             (
-                "server verification failed: certificate signer not trusted.",
+                "OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to h:443",
                 Failure::Tls,
             ),
             (
-                "SSL: certificate subject name 'x' does not match target hostname 'h'",
-                Failure::Tls,
+                "GnuTLS recv error (-110): The TLS connection was non-properly terminated.",
+                Failure::Other,
             ),
             (
-                "Failed to connect to h port 443 after 1 ms: Could not connect to server",
-                Failure::Connect,
+                "Problem with the SSL CA cert (path? access rights?)",
+                Failure::Other,
+            ),
+            ("something new", Failure::Other),
+        ] {
+            let line = format!("fatal: unable to access 'https://h/r/': {cause}\n");
+            for url in ["https://h/r", "https://h/r/"] {
+                assert_eq!(reason(url, &line), failure, "{cause}");
+            }
+            // The body of an answer is text of the remote, and it comes first.
+            let marked = format!("remote: {line}remote: \rfatal: Authentication failed for 'x'\n");
+            assert_eq!(reason("https://h/r", &marked), Failure::Other, "{cause}");
+            assert_eq!(reason("https://h/r", &(marked + &line)), failure, "{cause}");
+        }
+    }
+
+    #[test]
+    fn the_first_line_of_git_gives_the_reason() {
+        for (stderr, failure) in [
+            (
+                "fatal: Authentication failed for 'https://h/r/'\n",
+                Failure::Authentication,
             ),
             (
-                "ssh: connect to host h port 22: Connection refused",
-                Failure::Connect,
+                "fatal: could not read Username for 'https://h': terminal prompts disabled\n",
+                Failure::Authentication,
             ),
             (
-                "ssh: connect to host h port 22: Connection timed out",
-                Failure::Connect,
-            ),
-            ("Recv failure: Connection reset by peer", Failure::Connect),
-            ("Connection closed by 192.0.2.1 port 22", Failure::Connect),
-            (
-                "ssh: connect to host h port 22: No route to host",
-                Failure::Connect,
+                "fatal: could not read Password for 'https://u@h': terminal prompts disabled\n",
+                Failure::Authentication,
             ),
             (
-                "ssh: connect to host h port 22: Network is unreachable",
-                Failure::Connect,
+                "warning: x\nfatal: repository 'https://h/r/' not found\n",
+                Failure::NotFound,
             ),
             (
-                "fatal: unable to access 'https://remote:1/r/': Failed to connect to remote port 1",
-                Failure::Connect,
-            ),
-            ("fatal: protocol error: unexpected 'x'", Failure::Protocol),
-            ("fatal: bad line length character: HTTP", Failure::Protocol),
-            ("fatal: invalid server response; got 'x'", Failure::Protocol),
-            (
-                "fatal: https://h/r/info/refs not valid: is this a git repository?",
+                "fatal: https://h/r/info/refs not valid: is this a git repository?\n",
                 Failure::Protocol,
             ),
-            ("fatal: something else", Failure::Other),
+            (
+                "fatal: protocol error: bad line length character: zzzz\n",
+                Failure::Protocol,
+            ),
+            (
+                "fatal: invalid server response; got 'x'\n",
+                Failure::Protocol,
+            ),
+            (
+                "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: expected 'packfile'\n",
+                Failure::Authentication,
+            ),
+            (
+                "error: RPC failed; HTTP 500 curl 22 The requested URL returned error: 500\nfatal: Authentication failed for 'x'\n",
+                Failure::Other,
+            ),
+            // A remote wrote the text after `remote error: `, also the next lines.
+            (
+                "fatal: remote error: Repository not found\n",
+                Failure::Other,
+            ),
+            (
+                "fatal: remote error: x\nfatal: Authentication failed for 'x'\nHost key verification failed.\n",
+                Failure::Other,
+            ),
+            ("fatal: something else\n", Failure::Other),
+            ("", Failure::Other),
         ] {
-            let stderr = format!("warning: x\n{line}\nfatal: Could not read\n");
-            assert_eq!(classify(stderr.as_bytes()), failure, "{line}");
-            // The remote controls these lines.
-            let stderr = format!("remote: {line}\n");
-            assert_eq!(classify(stderr.as_bytes()), Failure::Other, "{line}");
+            assert_eq!(reason("https://h/r", stderr), failure, "{stderr}");
         }
-        // A closed connection is the effect, and the host key is the cause.
-        let both = b"Connection closed by h\nHost key verification failed.\n";
-        assert_eq!(classify(both), Failure::HostKey);
-        assert_eq!(classify(b""), Failure::Other);
-        assert_eq!(classify(b"\xff\xfe"), Failure::Other);
+        let https = RemoteUrl::parse("https://h/r").unwrap();
+        assert_eq!(classify(b"\xff\xfe", &https), Failure::Other);
+    }
+
+    #[test]
+    fn the_url_has_no_effect_on_the_reason() {
+        for path in [
+            "SSL_x/",
+            "x'%20not%20found/r",
+            "x':SSL_",
+            "Authentication%20failed",
+            "x':%20SSL:%20",
+        ] {
+            let url = format!("https://h:1/{path}");
+            let shown = url.trim_end_matches('/');
+            let line = format!(
+                "fatal: unable to access '{shown}/': Failed to connect to h port 1 after 0 ms: Could not connect to server\n"
+            );
+            assert_eq!(reason(&url, &line), Failure::Connect, "{url}");
+            let line = format!("fatal: unable to access '{shown}/': something new\n");
+            assert_eq!(reason(&url, &line), Failure::Other, "{url}");
+        }
+    }
+
+    #[test]
+    fn an_ssh_line_gives_the_reason() {
+        const END: &str = "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n";
+        // `ssh` ends its lines with `\r\n`.
+        let changed = "@@@@@@@@@@\r\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n@@@@@@@@@@\r\n\
+             The fingerprint for the ED25519 key sent by the remote host is\nSHA256:x.\r\n\
+             Host key for [h]:2222 has changed and you have requested strict checking.\r\nHost key verification failed.\r\n";
+        for (text, failure) in [
+            (changed, Failure::HostKey),
+            (
+                "No ED25519 host key is known for [h]:2222 and you have requested strict checking.\r\nHost key verification failed.\r\n",
+                Failure::HostKey,
+            ),
+            (
+                "git@192.0.2.1: Permission denied (publickey).\r\n",
+                Failure::Authentication,
+            ),
+            (
+                "fatal: '/r' does not appear to be a git repository\n",
+                Failure::NotFound,
+            ),
+            ("ERROR: Repository not found.\n", Failure::NotFound),
+            (
+                "ssh: connect to host 192.0.2.1 port 1: Connection refused\r\n",
+                Failure::Connect,
+            ),
+            (
+                "ssh: connect to host 192.0.2.1 port 22: Network is unreachable\r\n",
+                Failure::Connect,
+            ),
+            (
+                "Connection timed out during banner exchange\r\n",
+                Failure::Connect,
+            ),
+            (
+                "kex_exchange_identification: read: Connection reset by peer\r\n",
+                Failure::Connect,
+            ),
+            // The first line counts.
+            (
+                "Connection closed by 192.0.2.1 port 22\r\nHost key verification failed.\r\n",
+                Failure::Connect,
+            ),
+            // The server writes the text of a disconnect, also the next lines.
+            (
+                "Received disconnect from 192.0.2.1 port 22:2: x\nHost key verification failed.\ngit@h: Permission denied (publickey).\r\n",
+                Failure::Other,
+            ),
+            (
+                "Protocol major versions differ: 2 vs. 9\r\n",
+                Failure::Other,
+            ),
+            ("remote: ERROR: Repository not found.\n", Failure::Other),
+            ("x: Permission denied (publickey).\n", Failure::Other),
+            // SSH has no TLS.
+            ("fatal: unable to access 'x': SSL_connect\n", Failure::Other),
+            ("SSL certificate problem\n", Failure::Other),
+            ("", Failure::Other),
+        ] {
+            for url in ["ssh://git@h:2222/r", "git@h:r"] {
+                assert_eq!(reason(url, &format!("{text}{END}")), failure, "{text}");
+            }
+            assert_eq!(reason("https://h/r", text), Failure::Other, "{text}");
+        }
     }
 
     #[tokio::test]
-    async fn a_cut_stderr_starts_at_a_complete_line() {
-        let line = b"remote: Authentication failed\n";
-        let text = line.repeat(8 * STDERR_KEEP / line.len());
-        let tail = read_tail(text.as_slice()).await.unwrap();
-        assert!(tail.len() <= 2 * STDERR_KEEP && tail.starts_with(b"remote: "));
-        assert_eq!(classify(&tail), Failure::Other);
-        assert_eq!(read_tail(&b"short"[..]).await.unwrap(), b"short");
+    async fn a_cut_stderr_proves_no_reason() {
+        let first = b"fatal: remote error: x\n".to_vec();
+        let line = b"fatal: Authentication failed for 'x'\n";
+        let text = [first, line.repeat(8 * STDERR_KEEP / line.len())].concat();
+        let message = read_message(text.as_slice()).await.unwrap();
+        assert!(message.is_empty());
+        assert_eq!(reason("https://h/r", ""), Failure::Other);
+        assert_eq!(read_message(&b"short"[..]).await.unwrap(), b"short");
     }
 
     #[tokio::test]

@@ -167,6 +167,9 @@ pub mod remote_access {  // the one way to contact a remote that a caller names 
   /// Deletes what a dead process left. Does nothing while any PrivateDir below `parent` exists.
   pub async fn clear_leftovers(parent: &Path, prefix: &'static str) -> io::Result<()>;
   pub enum RemoteError { Invalid, Refused, Failed(Failure), Limit(Limit), Local }  // constant texts; code() for an API
+  /// code(): remote_auth_failed, remote_host_key_mismatch, remote_not_found, remote_unreachable (Resolve, Connect),
+  /// remote_tls_failed, and remote_failed for each other cause (D73).
+  pub enum Failure { Authentication, HostKey, Redirect, NotFound, Resolve, Connect, Tls, Protocol, Other }
 }
 pub mod live_packs {  // links to the packs that a manifest names. The serving copy can have more, for example of a lost push
   pub struct LivePack { pub checksum: ObjectId, pub pack: PathBuf, pub idx: PathBuf }
