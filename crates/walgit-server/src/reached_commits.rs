@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
+use tokio_util::sync::CancellationToken;
 use walgit_git::reached::{LocalObjects, reached, redundant, verified_graph};
-use walgit_git::stop::stoppable;
+use walgit_git::stop::{StopSignal, stoppable};
 use walgit_git::{GitError, RefSnapshotData, RepoId};
 use walgit_proto::v1::Manifest;
 use walgit_wal::remote::RemotePacks;
-use walgit_wal::{ObjectAccess, RepoHandle, WalError};
+use walgit_wal::{CoordError, ObjectAccess, RepoHandle, WalError};
 
 use crate::AppState;
 use crate::error::ApiError;
@@ -70,6 +71,11 @@ impl From<ApiError> for CallError {
 
 impl From<WalError> for CallError {
     fn from(e: WalError) -> Self {
+        let e = match e {
+            // A read of the manifest. `wal_err` finds a retryable error only in `Store`.
+            WalError::Coord(CoordError::Store(e)) => WalError::Store(e),
+            e => e,
+        };
         CallError::Api(crate::smart::wal_err(e))
     }
 }
@@ -78,6 +84,11 @@ impl From<GitError> for CallError {
     fn from(e: GitError) -> Self {
         match e {
             GitError::TimeLimit => CallError::Time,
+            // `RemoteObjects` gives the error of the store in this variant.
+            GitError::Gix(e) => match e.downcast::<WalError>() {
+                Ok(e) => (*e).into(),
+                Err(e) => ApiError::Internal(format!("reached commits: {e}")).into(),
+            },
             e => ApiError::Internal(format!("reached commits: {e}")).into(),
         }
     }
@@ -180,6 +191,10 @@ async fn walk(
     let hash = handle.local().object_format().kind();
     // The repository cannot have an ID of the other object format.
     given.retain(|id| id.kind() == hash);
+    let selected = distinct(selected);
+    // The drop of this future, also at the time limit, ends a store read that hangs.
+    let ended = CancellationToken::new();
+    let _end = ended.clone().drop_guard();
     for _ in 0..MAX_SYNCS {
         let (guard, access) = handle.sync_objects().await?;
         let (refs, manifest) = handle.refs_and_manifest().await?;
@@ -196,7 +211,7 @@ async fn walk(
         let runtime = Handle::current();
         return stoppable(Some(deadline.into_std()), move |stop| {
             let _owned = (pin, place);
-            let tips = tips(&refs, &selected)?;
+            let tips = tips(&refs, &selected, stop)?;
             let graph = verified_graph(&local.path().join("objects"));
             let found = match access {
                 ObjectAccess::Local => {
@@ -204,7 +219,11 @@ async fn walk(
                     reached(&objects, graph.as_ref(), &tips, &given, stop)?
                 }
                 ObjectAccess::Remote(packs) => {
-                    let objects = RemoteObjects { packs, runtime };
+                    let objects = RemoteObjects {
+                        packs,
+                        runtime,
+                        ended,
+                    };
                     reached(&objects, graph.as_ref(), &tips, &given, stop)?
                 }
             };
@@ -225,8 +244,23 @@ fn complete(handle: &RepoHandle, access: &ObjectAccess, manifest: &Manifest) -> 
     }
 }
 
+/// The values without duplicates and without the values that a prefix contains. Each ref
+/// thus agrees with at most one value.
+fn distinct(mut selected: Vec<String>) -> Vec<String> {
+    // The sort puts all values that a prefix contains directly after it.
+    selected.sort_unstable();
+    selected.dedup_by(|value, kept| {
+        value == kept || kept.ends_with('/') && value.starts_with(kept.as_str())
+    });
+    selected
+}
+
 /// The IDs of the selected refs, without duplicates.
-fn tips(refs: &RefSnapshotData, selected: &[String]) -> Result<Vec<ObjectId>, GitError> {
+fn tips(
+    refs: &RefSnapshotData,
+    selected: &[String],
+    stop: &StopSignal,
+) -> Result<Vec<ObjectId>, GitError> {
     let mut tips = HashSet::new();
     for name in selected {
         // The refs are sorted by name.
@@ -235,6 +269,7 @@ fn tips(refs: &RefSnapshotData, selected: &[String]) -> Result<Vec<ObjectId>, Gi
             .partition_point(|r| r.name.as_str() < name.as_str());
         let prefix = name.ends_with('/');
         for r in refs.refs.iter().skip(start) {
+            stop.check()?;
             if !(r.name == *name || prefix && r.name.starts_with(name.as_str())) {
                 break;
             }
@@ -254,6 +289,18 @@ fn tips(refs: &RefSnapshotData, selected: &[String]) -> Result<Vec<ObjectId>, Gi
 struct RemoteObjects {
     packs: Arc<RemotePacks>,
     runtime: Handle,
+    ended: CancellationToken,
+}
+
+impl RemoteObjects {
+    /// Waits for `read`, but not longer than the caller of the walk waits.
+    fn wait<T>(
+        &self,
+        read: impl Future<Output = Result<T, WalError>>,
+    ) -> Result<T, gix_object::find::Error> {
+        let done = self.runtime.block_on(self.ended.run_until_cancelled(read));
+        Ok(done.ok_or(GitError::TimeLimit)??)
+    }
 }
 
 impl gix_object::Find for RemoteObjects {
@@ -262,7 +309,7 @@ impl gix_object::Find for RemoteObjects {
         id: &gix_hash::oid,
         buffer: &'b mut Vec<u8>,
     ) -> Result<Option<gix_object::Data<'b>>, gix_object::find::Error> {
-        let Some(object) = self.runtime.block_on(self.packs.find(id))? else {
+        let Some(object) = self.wait(self.packs.find(id))? else {
             return Ok(None);
         };
         buffer.clear();
@@ -280,7 +327,7 @@ impl gix_object::FindHeader for RemoteObjects {
         &self,
         id: &gix_hash::oid,
     ) -> Result<Option<gix_object::Header>, gix_object::find::Error> {
-        let header = self.runtime.block_on(self.packs.header(id))?;
+        let header = self.wait(self.packs.header(id))?;
         Ok(header.map(|(kind, size)| gix_object::Header { kind, size }))
     }
 }
@@ -335,5 +382,63 @@ mod tests {
         let oid = "1".repeat(40);
         let damaged = CallError::from(GitError::MissingObject { oid }).into_response();
         assert_eq!(damaged.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    fn past() -> Instant {
+        Instant::now().checked_sub(Duration::from_secs(1)).unwrap()
+    }
+
+    /// The time limit of the caller drops the walk, so only a direct call shows this one.
+    #[tokio::test]
+    async fn a_walk_has_its_own_time_limit() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut cfg = walgit_config::Config::default();
+        cfg.cache.dir = cache.path().to_path_buf();
+        let store = walgit_store::memory::MemoryStore::shared();
+        let state = AppState::new(Arc::new(cfg), store).await.unwrap();
+        let id = RepoId::new("o", "r").unwrap();
+        let format = walgit_git::ObjectFormat::Sha1;
+        let handle = state.registry.create(&id, format).await.unwrap();
+        let given = vec![ObjectId::from_hex(&[b'1'; 40]).unwrap()];
+        let refs = vec!["refs/heads/".to_owned()];
+        let late = walk(&handle, refs, given, past()).await;
+        assert!(matches!(late, Err(CallError::Time)));
+    }
+
+    #[tokio::test]
+    async fn each_ref_is_read_one_time_until_the_time_limit() {
+        let list =
+            |names: &[&str]| -> Vec<String> { names.iter().map(ToString::to_string).collect() };
+        let given = [
+            "refs/heads/a/b",
+            "refs/heads/",
+            "refs/tags/v1",
+            "refs/heads/",
+            "refs/heads/a/",
+            "refs/heads-old",
+            "refs/tags/v1",
+            "refs/tags/v10",
+        ];
+        let kept = [
+            "refs/heads-old",
+            "refs/heads/",
+            "refs/tags/v1",
+            "refs/tags/v10",
+        ];
+        assert_eq!(distinct(list(&given)), list(&kept));
+
+        let refs = RefSnapshotData {
+            refs: vec![walgit_git::Ref {
+                name: "refs/heads/main".into(),
+                oid: "1".repeat(40),
+                peeled: String::new(),
+            }],
+            head_target: String::new(),
+        };
+        let selected = list(&["refs/heads/"]);
+        let late = stoppable(Some(past().into_std()), move |stop| {
+            tips(&refs, &selected, stop)
+        });
+        assert!(matches!(late.await, Err(GitError::TimeLimit)));
     }
 }

@@ -864,6 +864,11 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     change an answer.
   - **Absent commit.** It is "not reached", but only after a check of the index of each pack in the manifest: the
     object database skips a pack that it cannot open. The refs and the manifest come from one state.
+  - **Limit.** The route is no check of the repository. An absent commit that a present child names is damage, but the
+    request finds it only if another given commit needs the walk. A walk for each absent ID would remove the short
+    answer for the commits of other repositories.
+  - **Store.** A walk of remote packs ends its read when its caller goes away or the time is over, so a store that
+    hangs does not keep one of the shared places. An error that a retry can correct gives 503.
   - **Commit-graph.** It makes the walk faster and is never necessary. The walk ignores a damaged one.
   - **Rejected.** `git rev-list` with the refs as excluded tips: with a missing parent or a wrong clock it exits with 0
     and names a reached commit as not reached. `git cat-file --batch-check`: a damaged loose commit looks absent.

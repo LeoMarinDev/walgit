@@ -21,7 +21,7 @@ use tracing::Instrument;
 use walgit_proto::v1::Manifest;
 use walgit_store::{GetOptions, GetResult, ObjectStore, Prefixed};
 
-use crate::error::WalError;
+use crate::error::{WalError, copy_error};
 use crate::progress::Reporter;
 
 pub const BLOCK_SIZE: u64 = 1024 * 1024;
@@ -118,7 +118,11 @@ impl BlockCache {
                 Ok::<Bytes, WalError>(b)
             }.instrument(tracing::debug_span!("remote.read", repo = %repo_for_span, key = %key_for_span, block = n, bytes = end - start, cache_hit = hit)))
             .await
-            .map_err(|e: Arc<WalError>| WalError::Corrupt(format!("remote pack block: {e}")))
+            .map_err(|e: Arc<WalError>| match &*e {
+                // The caller can tell its client to try again.
+                WalError::Store(store) if store.is_retryable() => copy_error(&e),
+                _ => WalError::Corrupt(format!("remote pack block: {e}")),
+            })
     }
 
     pub fn stats(&self) -> (u64, u64, u64) {

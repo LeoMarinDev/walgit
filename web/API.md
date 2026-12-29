@@ -873,6 +873,12 @@ error never means "not reached": a damaged object, a limit or a failure of the
 store fails the complete request. The answer is plain JSON with `no-store`, and
 an error is plain text.
 
+The route does not examine the complete repository. If a commit is absent, but a
+present commit names it as its parent, the repository is damaged. The request
+finds this damage only if the walk for another given commit must read the absent
+one. Without such a walk, the absent commit is not in `reached`, and the request
+succeeds.
+
 | Status | When |
 |---|---|
 | 400 | The body, an ID, a ref or `timeout_seconds` is not valid |
