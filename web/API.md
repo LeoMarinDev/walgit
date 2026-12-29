@@ -697,6 +697,21 @@ It never has a credential or text from the remote.
 A host that stops also interrupts a running fetch. Then the summary of the task
 starts with `interrupted`, and the client sends the request again.
 
+A push can also bring an absent content. It stores each sent content that has a
+permitted path in the history of a pushed ref and that `[contents]` permits. The
+record then no longer names it. The client sends the content in the pack of a
+request to `git-receive-pack`:
+
+- The ref already has the commit: one command whose old and new ID are this
+  commit, and a pack with the contents (`git pack-objects`).
+- The ref is new or gets a new commit: the usual command. The pack also has the
+  absent contents.
+
+`git push` cannot do this: it sends no request for a ref that has the commit,
+and it leaves out the contents of the commits that the server has. The report is
+`ok <ref>` also for a pack without the contents, so read a content to be sure,
+for example `GET /{owner}/{repo}/api/blob/<ref>/<path>?raw`.
+
 ### Service routes (not for the browser)
 
 `POST /_events/notify` is the events bridge's wake-up (`docs/EVENTS.md`): the

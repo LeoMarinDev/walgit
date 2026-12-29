@@ -853,6 +853,14 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - `web/API.md` lists what a code does not prove.
   - **Rejected.** A search in the complete text: a path with `SSL_` at a closed port became a TLS failure. A separate
     code for the status 403: hosts use it for a token without the permission and for a rate limit.
+- **D75 (2026-12-29): A push keeps the sent contents that the repository lacks.** The walk of a push hides the commits
+  of the present refs, but the repository can know a commit without its contents (D50). So the push also compares the
+  sent blobs with the absent-blob record and searches the history of the pushed refs for them. It stores each one that
+  has a permitted path there and that the rule permits (D72), and the record no longer names it.
+  - A push whose old and new ID are equal, with a pack, is valid for this purpose. `web/API.md` has both requests.
+  - The search reads the newest commits first and stops when it has each content. A content without a permitted path
+    costs the complete history, up to the deadline of the push. A push without an absent content starts no search.
+  - **Rejected.** Hide fewer refs: each push then walks known history.
 
 ## 5. Working rules
 

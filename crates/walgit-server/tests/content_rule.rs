@@ -5918,7 +5918,7 @@ async fn the_log_and_the_event_describe_a_filtered_push() {
     let (event, _) = event.split_once(" ms=").unwrap();
     let stored = handle.manifest().packs.last().unwrap().pack_size;
     let expected = format!(
-        "repo=o/described seq={} attempts=1 received_objects=6 kept_objects=4 excluded=2 \
+        "repo=o/described seq={} attempts=1 received_objects=6 kept_objects=5 excluded=1 \
          absent_added=1 received_bytes={} result_bytes={stored}",
         handle.manifest().head_seq,
         pack.len(),
@@ -9061,7 +9061,13 @@ async fn a_new_limit_applies_to_new_contents() {
     // A push cannot bring a content that the client does not send. A fetch brings it.
     set_rule(&server, "max_file_bytes = 1000").await;
     let second = commit_files(&src, &tip, &[("new.txt", Some("new\n"))]);
-    assert_ok(&push_commit(&server, &src, WS, "", &second).await, WS);
+    let ids = [
+        &*second,
+        &tree_of(&src, &second),
+        &blob(&src, &second, "new.txt"),
+    ];
+    let body = push_body(&[(WS, "", &second)], &pack_of(&src, &ids));
+    assert_ok(&send_push(&server.base_url, "r", body).await, WS);
     assert_eq!(refused(&handle).await, kept);
     assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
     let body = request(&url, &[entry(MAIN, &tip, &tip, &tip)]);
@@ -9288,5 +9294,155 @@ async fn a_stored_content_that_the_record_names_stays_readable() {
         assert_eq!((status, &value["contents"]), (200, &json!(long)), "{value}");
         let (status, _, text) = blob_answer(&server, &format!("{at}/x.txt?raw")).await;
         assert_eq!((status, &*text), (200, &*long));
+    }
+}
+
+/// A repository that knows `c3` without one content. All contents are in the record.
+async fn known_without_contents(server: &Server, src: &Source) -> Arc<RepoHandle> {
+    let absent = [&*src.a1, &src.a2, &src.a3, &src.b3, &src.old1, &src.x1];
+    let handle = store_with(server, src, "r", &absent).await;
+    let manifest = handle.manifest();
+    let record = AbsentRecord {
+        object_format: manifest.object_format.clone(),
+        blobs: Arc::new(set_of(&absent)),
+        refused: Arc::default(),
+        ranges: Vec::new(),
+        paths: Vec::new(),
+    };
+    let update = AbsentUpdate::new(&manifest, record);
+    let txn = ref_update("refs/heads/known", "", &src.c3);
+    let published = handle.publish_push_with_absent(None, txn, HashMap::new(), update, true);
+    step("known", published).await.unwrap();
+    drop(step("sync", handle.sync()).await.unwrap());
+    handle
+}
+
+/// The sent contents of the tree of `c3` that the push did not store.
+async fn lost_of(src: &Source, name: &str, old: &str, tip: &str) -> (String, Vec<String>) {
+    let server = front_with(|_| {}).await;
+    let handle = known_without_contents(&server, src).await;
+    // The pack has all objects of the tip, also the contents that the repository lacks.
+    let all = git(
+        src.dir.path(),
+        &["rev-list", "--objects", "--no-object-names", tip],
+        "",
+    );
+    let ids: Vec<&str> = all.lines().collect();
+    let body = push_body(&[(name, old, tip)], &pack_of(src, &ids));
+    let report = send_push(&server.base_url, "r", body).await;
+    let saved = record(&handle).await;
+    let stored = objects(&handle);
+    let mut lost = Vec::new();
+    for (path, id, line) in [
+        ("a.txt", &src.a3, "a3\n"),
+        ("b.txt", &src.b3, "b3\n"),
+        ("dir/x.txt", &src.x1, "x1\n"),
+    ] {
+        let present = stored.iter().any(|line| line.starts_with(id.as_str()));
+        let branch = name.strip_prefix("refs/heads/").unwrap();
+        let (status, _, text) = blob_answer(&server, &format!("{branch}/{path}?raw")).await;
+        let read = (status, &*text) == (200, line);
+        if !present || !read || saved.absent.contains(id) {
+            lost.push(path.to_owned());
+        }
+    }
+    (report, lost)
+}
+
+#[tokio::test]
+async fn a_push_keeps_the_sent_contents_of_a_known_commit() {
+    let src = source();
+    let child = commit_on(&src, &src.c3, "new.txt", "new");
+    let mut wrong = Vec::new();
+    for (case, name, old, tip) in [
+        (
+            "a new branch at the known commit",
+            "refs/heads/work",
+            "",
+            &src.c3,
+        ),
+        (
+            "a new branch on the known commit",
+            "refs/heads/work",
+            "",
+            &child,
+        ),
+        (
+            "the same ref with the same commit",
+            "refs/heads/known",
+            src.c3.as_str(),
+            &src.c3,
+        ),
+    ] {
+        let (report, lost) = lost_of(&src, name, old, tip).await;
+        eprintln!(
+            "CASE {case}: accepted={} lost={lost:?}",
+            report.contains(&format!("ok {name}\n"))
+        );
+        if !lost.is_empty() {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "lost contents: {wrong:?}");
+}
+
+/// Both pushes change the record, so one of them starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_pushes_each_bring_an_absent_content() {
+    let src = source();
+    let server = front_with(|_| {}).await;
+    let handle = known_without_contents(&server, &src).await;
+    let send = |name: &'static str, id: &str| {
+        let body = push_body(&[(name, "", &src.c3)], &pack_of(&src, &[&*src.c3, id]));
+        let url = server.base_url.clone();
+        async move { assert_ok(&send_push(&url, "r", body).await, name) }
+    };
+    tokio::join!(send(WS, &src.a3), send("refs/heads/second", &src.b3));
+    let (saved, stored) = (record(&handle).await, stored_ids(&handle).await);
+    for id in [&src.a3, &src.b3] {
+        assert!(has(&stored, id) && !saved.absent.contains(id));
+    }
+    assert!(saved.absent.contains(&src.x1));
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_brings_a_refused_content_only_under_a_wider_rule() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let long = "long\n".repeat(30);
+    let tip = commit_files(&src, &src.c3, &[("long.txt", Some(&*long))]);
+    add_to_remote(&src, &url, &[&tip]);
+    let id = blob(&src, &tip, "long.txt");
+    let child = commit_files(&src, &tip, &[("new.txt", Some("new\n"))]);
+    let sent = [
+        &*child,
+        &tree_of(&src, &child),
+        &blob(&src, &child, "new.txt"),
+        &id,
+    ];
+    // Without a push under the small limit, the push under the larger one has a new commit.
+    let cases = [(MAIN, &tip), (MAIN, &child), (WS, &child)];
+    for ((name, new), small) in cases.iter().flat_map(|c| [(*c, true), (*c, false)]) {
+        let (server, handle) = empty_front(|_| {}).await;
+        set_rule(&server, "max_file_bytes = 100").await;
+        let full = request(&url, &[entry(MAIN, &tip, "", &tip)]);
+        fetch(&server, "r", &full).await.unwrap();
+        let kept = [(id.clone(), "too_large", 150)];
+        let mut old = if name == MAIN { &*tip } else { "" };
+        if small {
+            let body = push_body(&[(name, old, new)], &pack_of(&src, &sent));
+            assert_ok(&send_push(&server.base_url, "r", body).await, name);
+            old = new;
+        }
+        assert_eq!(refused(&handle).await, kept);
+        assert!(!has(&stored_ids(&handle).await, &id));
+
+        set_rule(&server, "max_file_bytes = 1000").await;
+        let body = push_body(&[(name, old, new)], &pack_of(&src, &sent));
+        assert_ok(&send_push(&server.base_url, "r", body).await, name);
+        assert_eq!(refused(&handle).await, []);
+        assert!(has(&stored_ids(&handle).await, &id));
+        assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
     }
 }

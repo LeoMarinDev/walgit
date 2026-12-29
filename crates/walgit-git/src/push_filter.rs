@@ -334,6 +334,35 @@ impl PushScratch {
         .await
     }
 
+    /// Those of `ids` that have an allowed path in the history of a commit of `tips`, and
+    /// the special files among them. Without `ids`, this starts no process.
+    pub async fn permitted_in_history(
+        self: &Arc<Self>,
+        received: &ReceivedPack,
+        tips: Vec<ObjectId>,
+        ids: Vec<ObjectId>,
+        paths: PathList,
+        deadline: Option<Instant>,
+    ) -> Result<(AbsentSet, SpecialFiles), GitError> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let scratch = Arc::clone(self);
+        let view = received.view.clone();
+        stoppable(deadline, move |stop| {
+            let _directory = scratch;
+            let (repo, mut buf) = (view.gix(), Vec::new());
+            let mut commits = Vec::new();
+            for tip in tips {
+                if let (Kind::Commit, id) = peel_tip(&repo, tip, &mut HashSet::new(), &mut buf)? {
+                    commits.push(id);
+                }
+            }
+            crate::content_rule::permitted_in_history(view.path(), &commits, &ids, &paths, stop)
+        })
+        .await
+    }
+
     /// The tests of these blobs, which the received pack or a live pack has.
     pub async fn refused(
         self: &Arc<Self>,

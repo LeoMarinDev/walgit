@@ -245,7 +245,9 @@ impl<'a> Push<'a> {
                 return Ok(build_report(self.caps, Ok(()), &per_ref).await);
             }
             let mut selected = self
-                .select(&scratch, &received, &record, &paths, &txn, deadline)
+                .select(
+                    &scratch, &received, &record, &paths, &txn, &tested, deadline,
+                )
                 .instrument(tracing::info_span!("receive.select"))
                 .await?;
             // Before the check of the special files: the store does not get a refused one.
@@ -443,6 +445,7 @@ impl<'a> Push<'a> {
         record: &AbsentRecord,
         paths: &PathList,
         txn: &RefTransaction,
+        tested: &Tested,
         deadline: Option<Instant>,
     ) -> Result<PushSelection, Stop> {
         let selected = scratch.select(received, new_tips(txn)?, paths.clone(), deadline);
@@ -499,6 +502,30 @@ impl<'a> Push<'a> {
             excluded.extend(range.excluded.as_slice());
             special.extend(range.special);
         }
+        // The repository can know the commits of a sent content without this content.
+        let rule = &tested.rule;
+        let known: HashSet<ObjectId> = required.iter().copied().collect();
+        let sent = received.sent().iter().copied();
+        let sent = sent.filter(|id| record.blobs.contains(id) && !known.contains(id));
+        let sent = sent.filter(|id| {
+            record
+                .refused
+                .get(id)
+                .is_none_or(|r| !rule.still_refuses(r))
+        });
+        let found = scratch
+            .permitted_in_history(
+                received,
+                new_tips(txn)?,
+                sent.collect(),
+                paths.clone(),
+                deadline,
+            )
+            .await
+            .map_err(disconnected)?;
+        keep.extend(found.0.as_slice());
+        required.extend(found.0.as_slice());
+        special.extend(found.1);
         keep.sort_unstable();
         keep.dedup();
         special.retain(|(id, _)| keep.binary_search(id).is_ok());

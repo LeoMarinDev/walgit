@@ -453,6 +453,68 @@ pub(crate) fn allowed_in_history(
     Ok(Some(found))
 }
 
+/// Commits of the first `diff-tree` process of [`permitted_in_history`]. Each later process
+/// gets ten times as many: a new content is near the tip, and a full walk needs few processes.
+const FIRST_BLOCK: usize = 1000;
+
+/// Those of `ids` that have an allowed path in the history of `commits`, and the special
+/// files among them. It walks the newest commits first and ends when it found each ID, so
+/// an ID without an allowed path costs the walk of the complete history.
+/// Blocks: call it on a blocking thread.
+pub(crate) fn permitted_in_history(
+    git_dir: &Path,
+    commits: &[ObjectId],
+    ids: &[ObjectId],
+    paths: &PathList,
+    stop: &StopSignal,
+) -> Result<(AbsentSet, SpecialFiles), GitError> {
+    let mut open: HashSet<ObjectId> = ids.iter().copied().collect();
+    let mut found = Vec::new();
+    let mut special = SpecialFiles::new();
+    if open.is_empty() || commits.is_empty() {
+        return Ok((AbsentSet::default(), special));
+    }
+    let line = |id: &ObjectId| format!("{id}\n");
+    let tips: Vec<_> = commits.iter().map(line).collect();
+    let mut history = Vec::new();
+    let args = ["rev-list", "--topo-order", "--stdin"];
+    git_records(
+        git_dir,
+        &args,
+        tips.concat().as_bytes(),
+        b'\n',
+        stop,
+        |record| {
+            history.push(parse_id(Some(record), "rev-list")?);
+            Ok(())
+        },
+    )?;
+    let candidates = open.clone();
+    let (mut rest, mut size) = (&history[..], FIRST_BLOCK);
+    while !rest.is_empty() && !open.is_empty() {
+        let (block, older) = rest.split_at(size.min(rest.len()));
+        (rest, size) = (older, size.saturating_mul(10));
+        let input: Vec<_> = block.iter().map(line).collect();
+        changed_contents(
+            git_dir,
+            input.concat().as_bytes(),
+            stop,
+            &mut |mode, id, path| {
+                if !candidates.contains(&id) {
+                    return;
+                }
+                if mode != b"120000" {
+                    special_files::note(&mut special, id, path);
+                }
+                if paths.allows(path.as_bstr()) && open.remove(&id) {
+                    found.push(id);
+                }
+            },
+        )?;
+    }
+    Ok((AbsentSet::from_unsorted(found), special))
+}
+
 /// The input of `diff-tree`: one line for each commit of the range, and a second
 /// line that compares with `content_from` where the parents do not lead to it. A
 /// side branch that forked earlier, or a tip that is not in the range, otherwise
