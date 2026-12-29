@@ -365,13 +365,15 @@ impl Scratch {
     }
 
     /// [`FetchError::FilterUnsupported`] if a pack of the last `fetch_history` call has
-    /// a blob: the remote ignored the filter.
-    pub async fn check_no_contents(&self) -> Result<(), FetchError> {
+    /// a blob that is not in `named`: the remote ignored the filter. It always sends a blob
+    /// that a tip names, for example a tag of a blob.
+    pub async fn check_no_contents(&self, named: &AbsentSet) -> Result<(), FetchError> {
         let packs = self.history_packs().clone();
         for pack in &packs {
             let ids = self.pack_ids(pack).await?;
             let found = self.find(&self.fetch_dir(), &ids).await?;
-            if found.iter().any(|(_, state)| *state == Found::Blob) {
+            let other = |id: &ObjectId, state: Found| state == Found::Blob && !named.contains(id);
+            if found.iter().any(|(id, state)| other(id, *state)) {
                 return Err(FetchError::FilterUnsupported);
             }
         }

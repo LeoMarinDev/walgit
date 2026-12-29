@@ -147,6 +147,8 @@ message ContentRange {
   string fetched = 3;
   // URL of that fetch, never with a credential.
   string remote = 4;
+  // The ref needs no contents. `content_from` is then empty.
+  bool no_contents = 5;
 }
 
 message AbsentBlobsRef {

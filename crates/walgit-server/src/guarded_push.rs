@@ -472,7 +472,8 @@ impl<'a> Push<'a> {
 
         // A range needs the contents of all its commits, also of those that are not new.
         for u in txn.updates.iter().filter(|u| !u.new_oid.is_empty()) {
-            let Some(range) = record.ranges.iter().find(|r| r.name == u.name) else {
+            let range = record.ranges.iter().find(|r| r.name == u.name);
+            let Some(range) = range.filter(|range| !range.no_contents) else {
                 continue;
             };
             let view = &received.view;
@@ -648,6 +649,7 @@ impl<'a> Push<'a> {
             }
             let old = object_id(&u.old_oid)?;
             let range = after.record.ranges.iter().find(|r| r.name == u.name);
+            let range = range.filter(|range| !range.no_contents);
             let from = range.map_or(Ok(old), |range| object_id(&range.content_from))?;
             let git_dir = received.view.path().to_path_buf();
             let (directory, paths) = (Arc::clone(scratch), after.paths.clone());

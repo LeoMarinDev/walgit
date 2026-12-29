@@ -8,6 +8,7 @@ ROOT=$(cd "$HERE/../.." && pwd)
 P=wgproto
 BASE=80e9a20b29e29aefd16a4dae6f8e274cce85cca5 # the last commit without the content rule
 RETURN=bb32a555da650c8a997c09d2928b6de4ef582f47 # the last commit without the contents rule
+BARE=2a76b3f84a627ee910f45fc7b517304fee34c286 # the last commit that does not know a ref without contents
 LABEL=content-rule-test=1
 BUILDKIT=moby/buildkit:buildx-stable-1
 
@@ -34,6 +35,7 @@ down() {
 	docker buildx rm "$P-patched" >/dev/null 2>&1 || true
 	docker buildx rm "$P-base" >/dev/null 2>&1 || true
 	docker buildx rm "$P-return" >/dev/null 2>&1 || true
+	docker buildx rm "$P-bare" >/dev/null 2>&1 || true
 	docker image ls -aq --filter "label=$LABEL" | sort -u | xargs -r docker image rm -f >/dev/null 2>&1 || true
 	# This tag exists only if build() pulled the image of the builders.
 	if docker image inspect "$P/builder:pulled" >/dev/null 2>&1; then
@@ -93,6 +95,7 @@ else:
     n = 32 if one(m, 2) == b"sha256" else 20; o = one(m, 3, b"")
     out = {"oids": [o[i:i + n].hex() for i in range(0, len(o), n)], "paths": [t(v) for k, v in m if k == 5],
         "ranges": [[t(one(list(fields(v)), f, b"")) for f in (1, 2, 3, 4)] for k, v in m if k == 4]}
+    out["bare"] = [t(one(r, 1)) for r in (list(fields(v)) for k, v in m if k == 4) if one(r, 5)]
     out["version"] = one(m, 1); out["refused"] = {}
     for r in (list(fields(v)) for k, v in m if k == 6):
         out["refused"][out["oids"][one(r, 1)]] = [["", "too_large", "binary"][one(r, 2)], one(r, 3)]
@@ -121,7 +124,7 @@ keys() {
 	done
 }
 
-# Memory in GiB and disk in GB that must be free: five containers with 4 GiB, three builds.
+# Memory in GiB and disk in GB that must be free: five containers with 4 GiB, four builds.
 room() {
 	local m d
 	m=$(awk '/^MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
@@ -134,12 +137,12 @@ room() {
 build() {
 	[ -z "$(git -C "$ROOT" status --porcelain -- . ':!tests' ':!AGENTS.md')" ] || fail "build: uncommitted changes"
 	local i commit
-	local -A from=([patched]=HEAD [base]=$BASE [return]=$RETURN)
+	local -A from=([patched]=HEAD [base]=$BASE [return]=$RETURN [bare]=$BARE)
 	room
 	if ! docker image inspect "$BUILDKIT" >/dev/null 2>&1; then
 		docker pull -q "$BUILDKIT" >/dev/null; docker tag "$BUILDKIT" "$P/builder:pulled"
 	fi
-	for i in patched base return; do
+	for i in patched base return bare; do
 		commit=$(git -C "$ROOT" rev-parse "${from[$i]}")
 		docker buildx inspect "$P-$i" >/dev/null 2>&1 || docker buildx create --name "$P-$i" \
 			--driver docker-container --driver-opt "image=$BUILDKIT,cpuset-cpus=${RULE_BUILD_CPUS:-0-3},memory=4g" >/dev/null
@@ -203,11 +206,13 @@ if n == "http": s, _, m = t.partition(" ")
 print(s, m.split(":")[0].strip())'; }
 
 # body <url> <ref> <sha> <old> <start> [rewrite] [paths as JSON]; CRED has a credential as JSON.
+# The start "-" is a ref without contents.
 body() {
 	CRED=${CRED:-} python3 -c '
 import json, os, sys
 a = sys.argv[1:] + [""] * 7
-r = dict(name=a[1], sha=a[2], expected_old=a[3], content_from=a[4])
+r = dict(name=a[1], sha=a[2], expected_old=a[3])
+r.update(dict(contents=False) if a[4] == "-" else dict(content_from=a[4]))
 if a[5]: r["rewrite"] = a[5]
 b = dict(remote=a[0], refs=[r])
 if a[6]: b["paths"] = json.loads(a[6])
@@ -419,11 +424,11 @@ set_rule() {
 		AS=RULE_ADMIN_TOKEN call PUT "/$1/api/settings" --data-binary @- | tail -n 1)" 200
 }
 refusals() { record "$1" | json '(d["version"], sorted(d["refused"].items()))'; }
-# expect_refusals <ID>:<reason>:<size>...: the same form as refusals.
-expect_refusals() { python3 -c '
-import sys
+# expect_refusals <ID>:<reason>:<size>...: the same form as refusals. VERSION is the version of the record.
+expect_refusals() { VERSION=${VERSION:-2} python3 -c '
+import os, sys
 rows = (a.split(":") for a in sys.argv[1:])
-print((2, sorted((i, [r, int(s)]) for i, r, s in rows)))' "$@"; }
+print((int(os.environ["VERSION"]), sorted((i, [r, int(s)]) for i, r, s in rows)))' "$@"; }
 # shown <repository> <commit> <path>: the fields of the blob API without the contents.
 shown() { get "/$1/api/blob/$2/$3" | sed '$d' | json '(d["size"], d.get("too_large"), d.get("binary"), "contents" in d)'; }
 
@@ -489,10 +494,12 @@ push_each() {
 		done' "$@"
 }
 # The command has its own cache, because the server uses the other one.
-drop_refusals() {
+wal_command() {
 	in_service walgit sh -c 'WALGIT__CACHE__DIR=$(mktemp -d); export WALGIT__CACHE__DIR RUST_LOG=off
-		trap "rm -rf $WALGIT__CACHE__DIR" EXIT; walgit wal drop-refusals "$@" 2>&1' drop "$@"
+		trap "rm -rf $WALGIT__CACHE__DIR" EXIT; walgit wal "$@" 2>&1' wal "$@"
 }
+drop_refusals() { wal_command drop-refusals "$@"; }
+downgrade_record() { wal_command downgrade-record "$@"; }
 
 # The return to an image that cannot read version 2 of the record. The second repository has only tags.
 return_refusals() {
@@ -594,6 +601,67 @@ return_refusals() {
 		audit $r
 	done
 	clean_cache
+}
+
+# The return to an image that cannot read version 3 of the record. The rule and the range of main stay.
+return_bare() {
+	local r=o/return-bare url=$TLS/git/plain.git old=walgit-bare main=refs/heads/main other=refs/heads/other
+	local data refused range names listed before out tip
+	create $r; set_rule $r
+	check "bare: fetch main" "$(body $url $main "${ID[c3]}" "" "${ID[c3]}" | fetch $r | pick "$result")" updated
+	check "bare: fetch other" "$(body $url $other "${ID[c5]}" "" - | fetch $r | pick '(v["refs"][0]["result"], v["blobs_fetched"])')" "('updated', 0)"
+	client 'rm -rf /tmp/o/return-bare' # the work tree of an earlier run
+	push_each $r 'printf "b\0\n" >data.bin' refs/heads/ws >/dev/null
+	data=$(printf 'b\0\n' | git hash-object --stdin); refused=$data:binary:3
+	range="[['$main', '${ID[c3]}', '${ID[c3]}', '$url']]"
+	check "bare: record" "$(refusals $r)" "$(VERSION=3 expect_refusals "$refused")"
+	check "bare: entries without contents" "$(record $r | json 'd["bare"]')" "['$other']"
+	contains "bare: absent contents" "$(absent $r)" "$(ids =a1 =a2 =old1 =a1-edited)"
+	audit $r
+
+	# A clone of the remote, on the commit of the ref without contents.
+	client 'rm -rf /tmp/bare; git clone -q "$1" /tmp/bare; cd /tmp/bare; git fetch -q origin "$2"; git checkout -q FETCH_HEAD
+		echo new >new.txt; git add .; git commit -qm new' $HTTP/git/plain.git "${ID[c5]}"
+	tip=$(client 'git -C /tmp/bare rev-parse HEAD')
+	cold $old cache-bare
+	before=$(digest $r)
+	out=$(SERVER=$old op $r fsck)
+	[[ $out = error* && $out = *"unsupported version 3"* ]] || fail "bare: audit of the older image: $out"
+	out=$(SERVER=$old client '! git -C /tmp/bare push "http://$SERVER:8080/$1.git" "HEAD:$2" 2>&1' $r $other) ||
+		fail "bare: the older image accepted a push"
+	[[ $out = *"unsupported version 3"* ]] || fail "bare: push to the older image: $out"
+	check "bare: the older image changes nothing" "$(digest $r)" "$before"
+	compose rm -sf $old >/dev/null 2>&1
+
+	listed=$(refs $r); names=$(absent $r)
+	contains "bare: list" "$(downgrade_record $r | xargs)" "$other ${ID[c5]} $url"
+	check "bare: no change without --apply" "$(digest $r)" "$before"
+	out=$(downgrade_record $r --apply) || fail "bare: --apply: $out"
+	check "bare: record after the command" "$(refusals $r)" "$(expect_refusals "$refused")"
+	check "bare: ranges after the command" "$(record $r | json 'd["ranges"]')" "$range"
+	check "bare: absent contents after the command" "$(absent $r)" "$names"
+	check "bare: refs after the command" "$(refs $r)" "$listed"
+	before=$(digest $r)
+	out=$(downgrade_record $r --apply) || fail "bare: second run: $out"
+	[[ $out = *"nothing to do"* ]] || fail "bare: second run: $out"
+	check "bare: no change in the second run" "$(digest $r)" "$before"
+
+	compose stop walgit >/dev/null 2>&1
+	cold $old cache-bare
+	SERVER=$old audit $r; SERVER=$old compact $r >/dev/null; SERVER=$old audit $r
+	SERVER=$old client 'git -C /tmp/bare push -q "http://$SERVER:8080/$1.git" "HEAD:$2"' $r $other
+	contains "bare: push to the older image" "$(SERVER=$old refs $r | tr '\t\n' '= ')" "$tip=$other"
+	check "bare: absent contents after the push" "$(absent $r)" "$names"
+	SERVER=$old audit $r
+
+	compose rm -sf $old >/dev/null 2>&1
+	cold walgit cache
+	audit $r
+	check "bare: fetch other again" "$(body $url $other "${ID[c5]}" "$tip" - accept | fetch $r | pick "$result")" updated
+	check "bare: record after the new fetch" "$(refusals $r)" "$(VERSION=3 expect_refusals "$refused")"
+	check "bare: entries after the new fetch" "$(record $r | json 'd["bare"]')" "['$other']"
+	check "bare: absent contents after the new fetch" "$(absent $r)" "$names"
+	audit $r; clean_cache
 }
 
 # list <url> [seconds]: "<status> <code>: <text>" of the list of refs, or "200 " and the JSON text.
@@ -766,7 +834,7 @@ git_behavior() { compose exec -T client bash -s <"$HERE/git-behavior.sh"; }
 
 run_tests() {
 	fixture; git_behavior
-	first_fetch; maintenance; new_server; filtered_push; remote_refs; credential_fetch; rewritten_ref; contents_rule; return_refusals
+	first_fetch; maintenance; new_server; filtered_push; remote_refs; credential_fetch; rewritten_ref; contents_rule; return_refusals; return_bare
 	echo "ok   all tests"
 }
 

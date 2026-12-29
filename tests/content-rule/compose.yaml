@@ -95,6 +95,17 @@ services:
       - cache-return:/var/lib/walgit
       - trust:/trust:ro
 
+  # The last commit that does not know version 3 of the absent-blob record.
+  walgit-bare:
+    <<: *server
+    image: wgproto/walgit:bare
+    pull_policy: never
+    profiles: [base]
+    volumes:
+      - ./walgit.toml:/etc/walgit/walgit.toml:ro
+      - cache-bare:/var/lib/walgit
+      - trust:/trust:ro
+
   client:
     <<: *limits
     image: wgproto/walgit:patched
@@ -118,4 +129,5 @@ volumes:
   cache:
   cache-base:
   cache-return:
+  cache-bare:
   client-cache:

@@ -26,6 +26,8 @@ use crate::{RepoHandle, Reporter, WalError};
 const RECORD_VERSION: u32 = 1;
 /// Only for a record with a refused blob, so an older reader can read each other one.
 const RECORD_VERSION_REFUSED: u32 = 2;
+/// Only for a record with a range without contents: an older reader would lose this value.
+const RECORD_VERSION_NO_CONTENTS: u32 = 3;
 /// About 13 million SHA-1 IDs.
 const MAX_RECORD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_REMOTE_BYTES: usize = 2048;
@@ -129,7 +131,9 @@ impl AbsentRecord {
         }
         let refused = encode_refused(&record.blobs, &record.refused).map_err(invalid)?;
         let message = AbsentBlobs {
-            version: if refused.is_empty() {
+            version: if record.ranges.iter().any(|range| range.no_contents) {
+                RECORD_VERSION_NO_CONTENTS
+            } else if refused.is_empty() {
                 RECORD_VERSION
             } else {
                 RECORD_VERSION_REFUSED
@@ -164,13 +168,15 @@ impl AbsentRecord {
             return Err("the content does not give the key".into());
         }
         let message = AbsentBlobs::decode(bytes).map_err(|e| e.to_string())?;
+        let no_contents = message.ranges.iter().any(|range| range.no_contents);
         let version = match message.version {
-            RECORD_VERSION => message.refused.is_empty(),
-            RECORD_VERSION_REFUSED => !message.refused.is_empty(),
+            RECORD_VERSION => message.refused.is_empty() && !no_contents,
+            RECORD_VERSION_REFUSED => !message.refused.is_empty() && !no_contents,
+            RECORD_VERSION_NO_CONTENTS => no_contents,
             other => return Err(format!("unsupported version {other}")),
         };
         if !version {
-            return Err("the version does not agree with the refused blobs".into());
+            return Err("the version does not agree with the content".into());
         }
         if message.object_format != object_format {
             return Err("another object format".into());
@@ -213,7 +219,9 @@ impl AbsentRecord {
             return Err("the ranges are not sorted and unique".into());
         }
         for (n, range) in (1..).zip(&self.ranges) {
-            let reason = if !is_id(&range.content_from) {
+            let reason = if range.no_contents && !range.content_from.is_empty() {
+                "`content_from` of a range without contents"
+            } else if !range.no_contents && !is_id(&range.content_from) {
                 "`content_from` is not an object ID"
             } else if range.fetched.is_empty() != range.remote.is_empty() {
                 "only one of `fetched` and `remote`"
@@ -588,6 +596,45 @@ mod tests {
         AbsentRecord::decode(&bytes, &descriptor, "sha1")
     }
 
+    /// The keys are from the version without `no_contents`.
+    #[test]
+    fn a_record_without_the_new_field_keeps_its_key() {
+        let plain = "87a0cad316281e2ce5586fd733fd27760cb232df9b922b96def41126eaf07aa2";
+        let refused = "6cde386eba00dea1ae625c12f80916365306bdd843e84af26ffe98a3f54fc951";
+        for (record, hash) in [(record(), plain), (refused_record(), refused)] {
+            let encoded = record.encode().unwrap();
+            assert_eq!(encoded.key, format!("absent/{hash}.pb"));
+        }
+    }
+
+    #[test]
+    fn only_a_range_without_contents_needs_the_third_version() {
+        for mut record in [record(), refused_record()] {
+            record.ranges[0].no_contents = true;
+            assert!(record.encode().is_err());
+            record.ranges[0].content_from.clear();
+            record.ranges.sort_by(|a, b| a.name.cmp(&b.name));
+            let encoded = record.encode().unwrap();
+            let good = AbsentBlobs::decode(encoded.bytes.as_slice()).unwrap();
+            assert_eq!(good.version, 3);
+            assert_eq!(decode(&good).unwrap(), record);
+            for version in [1, 2] {
+                let error = decode(&AbsentBlobs {
+                    version,
+                    ..good.clone()
+                })
+                .unwrap_err();
+                assert!(error.contains("does not agree"), "{error}");
+            }
+        }
+        let error = decode(&AbsentBlobs {
+            version: 3,
+            ..message()
+        })
+        .unwrap_err();
+        assert!(error.contains("does not agree"), "{error}");
+    }
+
     #[test]
     fn equal_content_has_one_key() {
         let encoded = record().encode().unwrap();
@@ -631,7 +678,7 @@ mod tests {
         let cases: [(&str, Change); 9] = [
             ("does not agree", |m| m.version = 1),
             ("does not agree", |m| m.refused.clear()),
-            ("unsupported version 3", |m| m.version = 3),
+            ("unsupported version 4", |m| m.version = 4),
             ("after the last", |m| m.refused[1].index = 4),
             ("after the last", |m| m.refused[1].index = u32::MAX),
             ("not sorted and unique", |m| m.refused.reverse()),
@@ -680,7 +727,7 @@ mod tests {
         type Change = fn(&mut AbsentBlobs);
         assert!(decode(&message()).is_ok());
         let cases: [(&str, Change); 14] = [
-            ("unsupported version 3", |m| m.version = 3),
+            ("unsupported version 4", |m| m.version = 4),
             ("another object format", |m| {
                 m.object_format = "sha256".into();
             }),

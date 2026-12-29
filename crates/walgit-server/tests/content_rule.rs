@@ -2232,6 +2232,7 @@ async fn a_fetch_does_not_read_the_history_of_the_present_refs() {
             content_from: src.c3.clone(),
             fetched: src.c3.clone(),
             remote: url.clone(),
+            no_contents: false,
         }],
         paths: Vec::new(),
     };
@@ -2507,7 +2508,7 @@ fn fetch_ref(name: &str, sha: &str, expected_old: &str, content_from: &str) -> F
         name: name.into(),
         sha: oid(sha),
         expected_old: (!expected_old.is_empty()).then(|| oid(expected_old)),
-        content_from: oid(content_from),
+        content_from: Some(oid(content_from)),
         rewrite: Rewrite::Stage,
     }
 }
@@ -2892,6 +2893,7 @@ async fn an_absent_commit_in_the_record_does_not_stop_a_fetch() {
             content_from,
             fetched,
             remote,
+            no_contents: false,
         }],
         blobs: Arc::default(),
         refused: Arc::default(),
@@ -2978,13 +2980,13 @@ async fn a_request_that_does_not_agree_with_the_history_changes_nothing() {
     let cases = [
         (
             "a tag of a blob",
-            entry("refs/tags/t", &blob_tag, "", &src.c3),
-            "refs/tags/t: sha is not a commit",
+            entry(new, &blob_tag, "", &src.c3),
+            "refs/heads/new: sha is not a commit",
         ),
         (
             "a blob that is not here",
-            entry("refs/tags/t", &blob(&src, &src.c5, "a.txt"), "", &src.c3),
-            "refs/tags/t: sha is not a commit",
+            entry(new, &blob(&src, &src.c5, "a.txt"), "", &src.c3),
+            "refs/heads/new: sha is not a commit",
         ),
         (
             "a start on another branch",
@@ -4518,7 +4520,10 @@ async fn stored_ids(handle: &RepoHandle) -> Vec<String> {
         let mut index = tempfile::tempfile().unwrap();
         index.write_all(&bytes).unwrap();
         index.rewind().unwrap();
-        let shown = Command::new("git").arg("show-index").stdin(index).output();
+        // The repository gives the object format.
+        let mut show = Command::new("git");
+        show.current_dir(handle.local().path()).arg("show-index");
+        let shown = show.stdin(index).output();
         let shown = String::from_utf8(shown.unwrap().stdout).unwrap();
         let shown = shown
             .lines()
@@ -9407,13 +9412,186 @@ async fn concurrent_pushes_each_bring_an_absent_content() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tag_without_a_commit_does_not_stop_the_other_refs() {
+    let src = source();
+    let work = src.dir.path();
+    let tree = git(work, &["rev-parse", &format!("{}^{{tree}}", src.c4)], "");
+    git(work, &["tag", "-a", "-m", "blob", "blob", &src.a3], "");
+    git(work, &["tag", "-a", "-m", "tree", "tree", &tree], "");
+    git(work, &["tag", "light", &src.a2], "");
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    git(work, &["push", "-q", &url, "blob", "tree", "light"], "");
+    let (server, handle) = empty_front(|_| {}).await;
+    let tag = |name: &str| git(work, &["rev-parse", &format!("refs/tags/{name}")], "");
+    let ids: Vec<String> = ["blob", "tree", "light"].map(tag).into();
+    let mut old = String::new();
+    // The second and the third fetch find the tag objects of the first one.
+    for tip in [&src.c3, &src.c4, &src.c4] {
+        let refs = [
+            entry(MAIN, tip, &old, &src.c3),
+            entry("refs/tags/blob", &ids[0], "", &src.c3),
+            entry("refs/tags/tree", &ids[1], "", &src.c3),
+            entry("refs/tags/light", &ids[2], "", &src.c3),
+        ];
+        let value = fetch(&server, "r", &request(&url, &refs)).await.unwrap();
+        eprintln!("ANSWER {value}");
+        for n in 1..4 {
+            assert_eq!(value["refs"][n]["result"], "skipped");
+        }
+        assert_eq!(ref_at(&handle, MAIN), Some(tip.clone()));
+        assert_eq!(ref_at(&handle, "refs/tags/blob"), None);
+        let stored = objects(&handle);
+        assert!(!stored.iter().any(|line| line.starts_with(src.a2.as_str())));
+        old.clone_from(tip);
+    }
+}
+
+fn bare(name: &str, sha: &str, expected_old: &str) -> Value {
+    json!({ "name": name, "sha": sha, "expected_old": expected_old, "contents": false })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ref_without_contents_moves_and_gets_its_contents_later() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let other = "refs/heads/other";
+
+    // `MAIN` gets contents, `other` gets none.
+    let refs = [entry(MAIN, &src.c3, "", &src.c3), bare(other, &src.c4, "")];
+    let value = fetch(&server, "r", &request(&url, &refs)).await.unwrap();
+    eprintln!("MIXED {value}");
+    assert_eq!(ref_at(&handle, other), Some(src.c4.clone()));
+    let only = blob(&src, &src.c4, "a.txt");
+    assert!(!has(&stored_ids(&handle).await, &only));
+    assert!(has(&stored_ids(&handle).await, &src.a3));
+    let (report, _) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(report.problems, 0);
+
+    // The known history does not come again.
+    let same = request(&url, &[bare(other, &src.c4, &src.c4)]);
+    let value = fetch(&server, "r", &same).await.unwrap();
+    eprintln!("SAME {value}");
+    assert_eq!((&value["seq"], &value["bytes"]), (&json!(0), &json!(0)));
+
+    // A fast-forward of a ref with contents: the old contents stay, the new ones do not come.
+    let next = request(&url, &[bare(MAIN, &src.c4, &src.c3)]);
+    let value = fetch(&server, "r", &next).await.unwrap();
+    eprintln!("FORWARD {value}");
+    assert_eq!(value["blobs_fetched"], 0);
+    assert_eq!(ref_at(&handle, MAIN), Some(src.c4.clone()));
+    let stored = stored_ids(&handle).await;
+    assert!(has(&stored, &src.a3) && !has(&stored, &only));
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+
+    // The same commit with contents.
+    let full = request(&url, &[entry(other, &src.c4, &src.c4, &src.c4)]);
+    let value = fetch(&server, "r", &full).await.unwrap();
+    eprintln!("LATER {value}");
+    assert_eq!(value["blobs_fetched"], 1);
+    assert!(has(&stored_ids(&handle).await, &only));
+    assert!(!record(&handle).await.absent.contains(&only));
+
+    for (wrong, text) in [
+        (
+            json!({ "name": other, "sha": src.c4, "expected_old": src.c4 }),
+            "content_from is missing",
+        ),
+        (
+            json!({ "name": other, "sha": src.c4, "expected_old": src.c4, "contents": false, "content_from": src.c4 }),
+            "content_from does not agree with contents",
+        ),
+    ] {
+        let (status, got) = fetch(&server, "r", &request(&url, &[wrong]))
+            .await
+            .unwrap_err();
+        assert!(status == 400 && got.contains(text), "{got}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_on_a_ref_without_contents_keeps_what_it_sends() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let other = "refs/heads/other";
+    fetch(&server, "r", &request(&url, &[bare(other, &src.c4, "")]))
+        .await
+        .unwrap();
+    let child = commit_on(&src, &src.c4, "new.txt", "new");
+    let only = blob(&src, &src.c4, "a.txt");
+    // A push that does not send the contents, then the same ref with all of them.
+    let ids = [
+        &*child,
+        &tree_of(&src, &child),
+        &blob(&src, &child, "new.txt"),
+    ];
+    let body = push_body(&[(other, &src.c4, &child)], &pack_of(&src, &ids));
+    assert_ok(&send_push(&server.base_url, "r", body).await, other);
+    assert!(record(&handle).await.absent.contains(&only));
+    let all = git(
+        src.dir.path(),
+        &["rev-list", "--objects", "--no-object-names", &child],
+        "",
+    );
+    let all: Vec<&str> = all.lines().collect();
+    let body = push_body(&[(other, &child, &child)], &pack_of(&src, &all));
+    assert_ok(&send_push(&server.base_url, "r", body).await, other);
+    assert!(has(&stored_ids(&handle).await, &only));
+    assert!(record(&handle).await.absent.is_empty());
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_and_a_moved_tag_need_no_contents() {
+    let src = source();
+    let work = src.dir.path();
+    for (name, tip) in [("one", &src.c3), ("two", &src.c4)] {
+        git(work, &["tag", "-a", "-m", name, name, tip], "");
+    }
+    let tag = |name: &str| git(work, &["rev-parse", &format!("refs/tags/{name}")], "");
+    let (one, two) = (tag("one"), tag("two"));
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    git(work, &["push", "-q", &url, "one", "two"], "");
+    let (server, handle) = empty_front(|_| {}).await;
+    let refs = [bare(MAIN, &src.c3, ""), bare("refs/tags/v", &one, "")];
+    fetch(&server, "r", &request(&url, &refs)).await.unwrap();
+    let refs = [
+        accept(bare(MAIN, &src.r1, &src.c3)),
+        accept(bare("refs/tags/v", &two, &one)),
+    ];
+    let value = fetch(&server, "r", &request(&url, &refs)).await.unwrap();
+    assert_eq!(value["blobs_fetched"], 0);
+    assert_eq!(ref_at(&handle, MAIN), Some(src.r1.clone()));
+    assert_eq!(ref_at(&handle, "refs/tags/v"), Some(two));
+    assert_eq!(ref_at(&handle, "refs/staging/heads/main"), None);
+    let all = git(
+        work,
+        &[
+            "rev-list",
+            "--objects",
+            "--filter=object:type=blob",
+            "--no-object-names",
+            "--filter-provided-objects",
+            &src.r1,
+            &src.c4,
+        ],
+        "",
+    );
+    let stored = stored_ids(&handle).await;
+    assert!(all.lines().count() > 3 && all.lines().all(|id| !has(&stored, id)));
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_push_brings_a_refused_content_only_under_a_wider_rule() {
     let src = source();
     let (_remote, url) = remote_with(&src, |_| {}).await;
     let long = "long\n".repeat(30);
-    let tip = commit_files(&src, &src.c3, &[("long.txt", Some(&*long))]);
+    let files = [("long.txt", Some(&*long)), ("unsent.txt", Some("unsent\n"))];
+    let tip = commit_files(&src, &src.c3, &files);
     add_to_remote(&src, &url, &[&tip]);
-    let id = blob(&src, &tip, "long.txt");
+    let (id, unsent) = (blob(&src, &tip, "long.txt"), blob(&src, &tip, "unsent.txt"));
     let child = commit_files(&src, &tip, &[("new.txt", Some("new\n"))]);
     let sent = [
         &*child,
@@ -9445,4 +9623,260 @@ async fn a_push_brings_a_refused_content_only_under_a_wider_rule() {
         assert!(has(&stored_ids(&handle).await, &id));
         assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
     }
+
+    // A content that the client does not send stays absent.
+    let (server, handle) = empty_front(|_| {}).await;
+    let none = request(&url, &[bare(MAIN, &tip, "")]);
+    fetch(&server, "r", &none).await.unwrap();
+    let body = push_body(&[(WS, "", &child)], &pack_of(&src, &sent));
+    assert_ok(&send_push(&server.base_url, "r", body).await, WS);
+    assert!(has(&stored_ids(&handle).await, &id));
+    assert!(record(&handle).await.absent.contains(&unsent));
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thousand_refs_without_contents_fit_in_one_request() {
+    let src = source();
+    let work = src.dir.path();
+    let per_ref: usize = std::env::var("BLOBS").map_or(3, |n| n.parse().unwrap());
+    let mut lines = Vec::new();
+    for n in 0..1000 {
+        let who = "committer a <a@example.org> 1 +0000";
+        lines.push(format!("commit refs/heads/many/{n}\n{who}\ndata 1\nx"));
+        for k in 0..per_ref {
+            let data = format!("{n} {k}");
+            lines.push(format!("M 100644 inline f{k}\ndata {}\n{data}", data.len()));
+        }
+    }
+    let text = lines.join("\n") + "\n";
+    git(work, &["fast-import", "--quiet"], &text);
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    git(
+        work,
+        &["push", "-q", &url, "refs/heads/many/*:refs/heads/many/*"],
+        "",
+    );
+    let list = git(
+        work,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads/many",
+        ],
+        "",
+    );
+    let refs: Vec<(&str, &str)> = list.lines().map(|l| l.split_once(' ').unwrap()).collect();
+    let (server, handle) = empty_front(|_| {}).await;
+    for old in [false, true] {
+        let entries: Vec<Value> = refs
+            .iter()
+            .map(|(name, sha)| bare(name, sha, if old { sha } else { "" }))
+            .collect();
+        let start = std::time::Instant::now();
+        let value = fetch(&server, "r", &request(&url, &entries)).await.unwrap();
+        let named = handle.manifest().absent_blobs.clone().unwrap();
+        eprintln!(
+            "MANY again={old} seconds={:.2} absent={} bytes={} record={named:?}",
+            start.elapsed().as_secs_f64(),
+            value["absent_count"],
+            value["bytes"]
+        );
+        assert_eq!(value["absent_count"], 1000 * per_ref);
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let peak = status.lines().find(|l| l.starts_with("VmHWM")).unwrap();
+    eprintln!("AUDIT {:.2} {peak}", start.elapsed().as_secs_f64());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_that_moves_an_unsent_absent_content_is_refused() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let none = request(&url, &[bare(MAIN, &src.c4, "")]);
+    fetch(&server, "r", &none).await.unwrap();
+    let only = blob(&src, &src.c4, "a.txt");
+    let text = git(src.dir.path(), &["cat-file", "blob", &only], "");
+    let text = format!("{text}\n");
+    let moved = commit_files(
+        &src,
+        &src.c4,
+        &[("a.txt", None), ("moved.txt", Some(&text))],
+    );
+    let same = blob(&src, &moved, "moved.txt") == only;
+    let tree = tree_of(&src, &moved);
+    let body = push_body(&[(WS, "", &moved)], &pack_of(&src, &[&*moved, &tree]));
+    let report = send_push(&server.base_url, "r", body).await;
+    eprintln!("RENAME same={same} {report:?}");
+    assert_eq!(ref_at(&handle, WS), None);
+    // The present commit of this ref already needs the content.
+    let body = push_body(
+        &[(MAIN, &src.c4, &moved)],
+        &pack_of(&src, &[&*moved, &tree]),
+    );
+    assert_ok(&send_push(&server.base_url, "r", body).await, MAIN);
+    assert!(record(&handle).await.absent.contains(&only));
+    let body = push_body(
+        &[(WS, "", &moved)],
+        &pack_of(&src, &[&*moved, &tree, &only]),
+    );
+    assert_ok(&send_push(&server.base_url, "r", body).await, WS);
+    assert!(has(&stored_ids(&handle).await, &only));
+}
+
+/// The ranges of the record, sorted by name.
+async fn ranges(handle: &RepoHandle) -> Vec<ContentRange> {
+    drop(step("sync", handle.sync()).await.unwrap());
+    let loaded = step("load record", handle.load_absent(&handle.manifest())).await;
+    let mut ranges = loaded.unwrap().unwrap().ranges.clone();
+    ranges.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    ranges
+}
+
+/// The push publishes while the fetch waits directly before its CAS, so the fetch starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_brings_an_absent_content_during_a_fetch_without_contents() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let first = request(&url, &[bare(MAIN, &src.c3, "")]);
+    fetch(&server, "r", &first).await.unwrap();
+    let (_state, link, base, _cache) = counted(&server).await;
+
+    let gate = link.gate_next("put", keys::MANIFEST);
+    let push = async {
+        step("publish", gate.entered()).await;
+        let body = push_body(&[(WS, "", &src.c3)], &pack_of(&src, &[&*src.c3, &src.a3]));
+        assert_ok(&send_push(&server.base_url, "r", body).await, WS);
+        gate.release();
+    };
+    let next = request(&url, &[bare(MAIN, &src.c5, &src.c3)]);
+    let (value, ()) = tokio::join!(fetch_at(&base, "r", &next), push);
+    assert_eq!(value.unwrap()["refs"][0]["result"], "updated");
+
+    let (saved, stored) = (record(&handle).await, stored_ids(&handle).await);
+    assert_eq!(ref_at(&handle, MAIN), Some(src.c5.clone()));
+    assert_eq!(ref_at(&handle, WS), Some(src.c3.clone()));
+    assert!(has(&stored, &src.a3) && !saved.absent.contains(&src.a3));
+    let absent = [
+        &*src.a1,
+        &src.a2,
+        &src.b3,
+        &src.old1,
+        &src.x1,
+        &blob(&src, &src.c5, "a.txt"),
+    ];
+    assert_eq!(saved.absent, sorted(&absent));
+    assert!(ranges(&handle).await[0].no_contents);
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+/// Compaction, base rebuild, audit and repair, with a ref of each kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_keeps_a_ref_without_contents() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let upstream = url.clone();
+    let (server, handle) = empty_front(|c| {
+        c.upstream.git = Some(upstream);
+        c.maintenance.checkpoints = false;
+    })
+    .await;
+    let other = "refs/heads/other";
+    let refs = [entry(MAIN, &src.c3, "", &src.c3), bare(other, &src.c4, "")];
+    fetch(&server, "r", &request(&url, &refs)).await.unwrap();
+    let next = request(&url, &[bare(other, &src.c5, &src.c4)]);
+    fetch(&server, "r", &next).await.unwrap();
+    let edited = blob(&src, &src.c5, "a.txt");
+    let absent = sorted(&[&src.a1, &src.a2, &src.old1, &edited]);
+    let kinds = ranges(&handle).await;
+    assert_eq!(kinds.len(), 2);
+    assert!(!kinds[0].no_contents && kinds[1].no_contents, "{kinds:?}");
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+
+    let listed = objects(&handle);
+    let fold = CompactRequest {
+        force: true,
+        rebuild_base: false,
+    };
+    let outcome = compact(&handle, fold).await;
+    assert!(
+        matches!(outcome, Ok(CompactOutcome::Published { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(record(&handle).await.absent, absent);
+    assert_eq!(objects(&handle), listed);
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+
+    // A ref with a lost content: the repair gets this content and no absent one.
+    let tip = commit_files(&src, &src.c3, &[("lost.txt", Some("lost\n"))]);
+    add_to_remote(&src, &url, &[&tip]);
+    let lost = blob(&src, &tip, "lost.txt");
+    add_ids(&handle, &src, &[&tip, &tree_of(&src, &tip)]).await;
+    point(&handle, WS, &tip).await;
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.missing, std::slice::from_ref(&lost));
+    let (value, log) = op(&server.state, "r", "repair", &[]).await;
+    assert_eq!(value.unwrap()["objects"], 1, "{log:#?}");
+    assert!(has(&stored_ids(&handle).await, &lost));
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+
+    drop(step("sync", handle.sync()).await.unwrap());
+    let listed = objects(&handle);
+    let outcome = compact(&handle, FULL).await;
+    assert!(
+        matches!(outcome, Ok(CompactOutcome::Published { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(record(&handle).await.absent, absent);
+    assert_eq!(ranges(&handle).await, kinds);
+    assert_eq!(objects(&handle), listed);
+    let stored = stored_ids(&handle).await;
+    for id in [&src.a3, &src.b3, &src.x1, &lost] {
+        assert!(has(&stored, id), "{id} got lost");
+    }
+    for id in &absent {
+        assert!(!has(&stored, id), "{id} came back");
+    }
+    for flags in BOTH_MODES {
+        let (found, log) = audit(&server.state, &handle, flags).await;
+        assert_eq!(found.problems, 0, "{log:#?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repository_with_sha256_can_have_a_ref_without_contents() {
+    let src = source_in("sha256");
+    let sha256 = |c: &mut Config| c.git.object_format = walgit_config::ObjectFormat::Sha256;
+    let (_remote, url) = remote_with(&src, sha256).await;
+    let (server, handle) = empty_front(sha256).await;
+    let other = "refs/heads/other";
+    let none = [bare(MAIN, &src.c3, ""), bare(other, &src.c3, "")];
+    let value = fetch(&server, "r", &request(&url, &none)).await.unwrap();
+    assert_eq!(value["blobs_fetched"], 0);
+    let all = sorted(&[&src.a1, &src.a2, &src.a3, &src.b3, &src.old1, &src.x1]);
+    assert_eq!(record(&handle).await.absent, all);
+    assert!(ranges(&handle).await.iter().all(|range| range.no_contents));
+
+    // The push brings one absent content of a known commit.
+    let caps = "\0report-status object-format=sha256 agent=raw/1";
+    let pack = pack_of(&src, &[&*src.c3, &src.b3]);
+    let body = push_body_with(caps, &[(other, &src.c3, &src.c3)], &pack);
+    assert_ok(&send_push(&server.base_url, "r", body).await, other);
+    let rest = sorted(&[&src.a1, &src.a2, &src.a3, &src.old1, &src.x1]);
+    assert_eq!(record(&handle).await.absent, rest);
+    assert!(has(&stored_ids(&handle).await, &src.b3));
+
+    // The later fetch gets only the contents that are still absent.
+    let full = request(&url, &[entry(MAIN, &src.c3, &src.c3, &src.c3)]);
+    let value = fetch(&server, "r", &full).await.unwrap();
+    assert_eq!(value["blobs_fetched"], 2);
+    let old = [&*src.a1, &src.a2, &src.old1];
+    assert_eq!(record(&handle).await.absent, sorted(&old));
+    drop(step("sync", handle.sync()).await.unwrap());
+    assert_eq!(objects(&handle), reachable(&src, &[&src.c3], &old));
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
 }

@@ -626,8 +626,11 @@ for it, because the body can have a credential.
   `refs/staging/` are errors.
   - `sha`: the new commit. The remote must have it, or it must be here already.
   - `expected_old`: the present commit of the ref. `""`: the ref must not exist.
+  - `contents`: `true` (default) or `false`. With `false`, the ref gets its
+    commits and trees, but no contents.
   - `content_from`: the first commit with contents. It is `sha` or an ancestor
-    of `sha`. The contents of older commits can be absent.
+    of `sha`. The contents of older commits can be absent. It is necessary,
+    but with `contents: false` it is an error.
   - `rewrite`: what to do with a move that is not a fast-forward. Each move of a
     tag is such a move. `stage` (default) or `accept`, see below.
 - `paths`: which files get their contents. Without the field, the saved list of
@@ -653,8 +656,10 @@ and the record of the absent contents, so an error changes nothing. `result`:
 }
 ```
 
-`result` of a ref is `updated`, `staged` or `unchanged`. `bytes` is the size of
-the new pack, `absent_count` is the number of absent contents in the repository.
+`result` of a ref is `updated`, `staged`, `unchanged` or `skipped`. `skipped` is
+a tag that does not lead to a commit: the fetch changes nothing for it. `bytes` is
+the size of the new pack, `absent_count` is the number of absent contents in the
+repository.
 It includes the contents that `[contents]` of the settings refused. They are no
 error, and a later fetch asks for them again only if the rule changed.
 
@@ -671,13 +676,17 @@ A move that is not a fast-forward replaces history:
 - The ref policy treats a move with `accept` as a force push. It also applies to
   the name of the staging ref. A protected branch does not stop a `stage`.
 
+A ref can change between the two kinds. With `contents: false`, the stored
+contents stay, and only new ones are absent. A later entry with `content_from`
+gets the missing ones, also at the same commit.
+
 An error before the start of the task is plain text with the status. A later
 error is the `error` packet with the same status and text, `<code>: <reason>`.
 It never has a credential or text from the remote.
 
 | Status | Code | When |
 |---|---|---|
-| 400 | `invalid_request` | The body, a ref, a path pattern or a limit is not valid; `sha` is not a commit; `content_from` is not in the history of `sha` |
+| 400 | `invalid_request` | The body, a ref, a path pattern or a limit is not valid; `contents` and `content_from` do not agree; `sha` is not a commit (a tag gets `skipped`); `content_from` is not in the history of `sha` |
 | 403 | | No write permission |
 | 403 | `policy_refused` | The ref policy refuses the named refs |
 | 404 | | The repository does not exist |

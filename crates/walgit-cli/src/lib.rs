@@ -374,6 +374,19 @@ enum WalAction {
         #[arg(long)]
         apply: bool,
     },
+    /// Remove the entries of refs without contents from the absent-blob record, so that a version
+    /// that does not know them can open the repository again. The refs, their commits and all
+    /// other entries stay, and the contents stay absent. The next fetch of such a ref gets its
+    /// known history again.
+    ///
+    /// Before you run it, stop each fetch with `contents: false`: it can add an entry again.
+    DowngradeRecord {
+        /// `owner/name`.
+        repo: String,
+        /// Change the record. Without this flag, the command only lists the entries.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Derive a pack's reverse index (`.rev`) from its `.idx` alone — seconds for
     /// a 32 GB pack (`git index-pack --rev-index` re-reads the whole pack: hours).
     /// Byte-identical to git's. Feed the result to `annotate-pack --rev`.

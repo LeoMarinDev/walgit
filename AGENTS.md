@@ -833,6 +833,7 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     `walgit wal drop-refusals <owner>/<name> --apply`: it writes the record as version 1, without the reasons.
     The contents stay absent. Keep the output, because it is the only copy of the reasons. The command refuses a
     record with content ranges, because the older audit would report their refused contents as lost.
+    A record with a ref without contents first needs `walgit wal downgrade-record` (D76).
   - **Limits.** A pack whose upload started before the rule can stay in the bucket, but no manifest names it. An LFS
     write that already runs when the rule arrives can leave one object. So set the rule before the first push.
   - **Older images.** An older image does not know the section `[contents]`: it ignores the settings of the repository
@@ -861,6 +862,16 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - The search reads the newest commits first and stops when it has each content. A content without a permitted path
     costs the complete history, up to the deadline of the push. A push without an absent content starts no search.
   - **Rejected.** Hide fewer refs: each push then walks known history.
+- **D76 (2026-12-29): A ref can have no contents.** `contents: false` in a content fetch stores the commits and trees of
+  a ref. Its entry in the absent-blob record keeps the known commits, so the next fetch is small. The audit does not
+  need the contents of such a ref, and a content that another ref needs stays necessary.
+  - **Record.** Version 3 exists only for a record with such an entry, because an older version would lose the entry.
+    Each other record has the same bytes as before. Deploy the new version on each host before the first such fetch.
+  - **Return to an older version.** Run `walgit wal downgrade-record <owner>/<name> --apply` with the new version. It
+    removes these entries and keeps the refs, the other entries, the absent IDs and the refused contents. The next
+    fetch of such a ref downloads its history again.
+  - A fetch skips a tag that does not lead to a commit, so such a tag does not stop the other refs.
+  - **Rejected.** No entry for such a ref: each fetch then downloads the history again.
 
 ## 5. Working rules
 

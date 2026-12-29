@@ -77,7 +77,11 @@ struct RefBody {
     sha: String,
     /// Empty: the ref must not exist.
     expected_old: String,
-    content_from: String,
+    #[serde(default)]
+    content_from: Option<String>,
+    /// `false`: the ref gets no contents. Absent: `true`.
+    #[serde(default)]
+    contents: Option<bool>,
     #[serde(default)]
     rewrite: Rewrite,
 }
@@ -119,8 +123,8 @@ pub struct FetchRef {
     pub name: String,
     pub sha: ObjectId,
     pub expected_old: Option<ObjectId>,
-    /// The first commit with contents.
-    pub content_from: ObjectId,
+    /// The first commit with contents. `None`: the ref gets no contents.
+    pub content_from: Option<ObjectId>,
     pub rewrite: Rewrite,
 }
 
@@ -417,7 +421,10 @@ impl FetchRequest {
     }
 
     fn ids(&self) -> impl Iterator<Item = &ObjectId> {
-        let new = self.refs.iter().flat_map(|r| [&r.sha, &r.content_from]);
+        let new = self
+            .refs
+            .iter()
+            .flat_map(|r| std::iter::once(&r.sha).chain(&r.content_from));
         new.chain(self.refs.iter().filter_map(|r| r.expected_old.as_ref()))
     }
 
@@ -426,7 +433,7 @@ impl FetchRequest {
     fn digest(&self) -> String {
         let entry = |r: &FetchRef| {
             let old = r.expected_old.map(|id| id.to_string());
-            let (sha, from) = (r.sha.to_string(), r.content_from.to_string());
+            let (sha, from) = (r.sha.to_string(), r.content_from.map(|id| id.to_string()));
             json!([r.name, sha, old, from, r.rewrite == Rewrite::Accept])
         };
         let refs: Vec<_> = self.refs.iter().map(entry).collect();
@@ -448,6 +455,7 @@ impl FetchRef {
             sha,
             expected_old,
             content_from,
+            contents,
             rewrite,
         } = body;
         // `HEAD` is a valid name for `validate_ref_name`, but it is not an own ref.
@@ -466,11 +474,17 @@ impl FetchRef {
         } else {
             Some(id(&expected_old, "expected_old is not an object ID")?)
         };
+        let content_from = match (contents.unwrap_or(true), content_from) {
+            (true, Some(from)) => Some(id(&from, "content_from is not an object ID")?),
+            (true, None) => return Err("content_from is missing"),
+            (false, None) => None,
+            (false, Some(_)) => return Err("content_from does not agree with contents"),
+        };
         Ok(Self {
             name,
             sha: id(&sha, "sha is not an object ID")?,
             expected_old,
-            content_from: id(&content_from, "content_from is not an object ID")?,
+            content_from,
             rewrite,
         })
     }
@@ -492,6 +506,8 @@ enum Move {
     Rewrite,
     /// The ref stays, and its staging ref gets the commit.
     Stage,
+    /// A tag that leads to no commit: the fetch changes nothing for it.
+    Skip,
 }
 
 impl Move {
@@ -500,6 +516,7 @@ impl Move {
             Move::None => "unchanged",
             Move::Forward | Move::Rewrite => "updated",
             Move::Stage => "staged",
+            Move::Skip => "skipped",
         }
     }
 }
@@ -795,6 +812,16 @@ impl Fetch<'_> {
         Ok(found.collect())
     }
 
+    /// The blobs to which these IDs lead. A blob that is not here is not in the result.
+    async fn named_blobs(&self, ids: &[ObjectId]) -> Result<AbsentSet, Stop> {
+        let lines: Vec<_> = ids.iter().map(|id| format!("{id}^{{}}\n")).collect();
+        let args = ["cat-file", "--batch-check=%(objecttype) %(objectname)"];
+        let text = self.git_ok(&args, lines.concat()).await?;
+        let blobs = text.lines().filter_map(|line| line.strip_prefix("blob "));
+        let blobs = blobs.filter_map(|hex| ObjectId::from_hex(hex.as_bytes()).ok());
+        Ok(AbsentSet::from_unsorted(blobs.collect()))
+    }
+
     /// An error of `git` counts as "no", as for a push.
     async fn is_ancestor(&self, old: &ObjectId, new: &ObjectId) -> Result<bool, Stop> {
         let (old, new) = (old.to_string(), new.to_string());
@@ -849,7 +876,10 @@ impl Fetch<'_> {
         commits: &HashMap<ObjectId, ObjectId>,
     ) -> Result<(), Stop> {
         for r in refs {
-            let inside = match (commits.get(&r.content_from), commits.get(&r.sha)) {
+            let Some(from) = &r.content_from else {
+                continue;
+            };
+            let inside = match (commits.get(from), commits.get(&r.sha)) {
                 (Some(from), Some(tip)) => from == tip || self.is_ancestor(from, tip).await?,
                 _ => false,
             };
@@ -875,6 +905,7 @@ impl Fetch<'_> {
                 Move::None => (sha, None),
                 Move::Forward | Move::Rewrite => (sha, present.map(|old| (old, String::new()))),
                 Move::Stage => (old.clone(), Some((present.unwrap_or_default(), sha))),
+                Move::Skip => continue,
             };
             updates.push(RefUpdate {
                 name: r.name.clone(),
@@ -925,22 +956,34 @@ impl Fetch<'_> {
             .req
             .refs
             .iter()
-            .flat_map(|r| [r.sha, r.content_from])
+            .flat_map(|r| std::iter::once(r.sha).chain(r.content_from))
             .collect();
         let commits = self.commits(&ids.into_iter().collect::<Vec<_>>()).await?;
         // Before the check for contents, because a tag of a blob gives a blob.
-        if let Some(r) = self.req.refs.iter().find(|r| !commits.contains_key(&r.sha)) {
+        let skipped = self.req.refs.iter();
+        let skipped: Vec<_> = skipped.filter(|r| !commits.contains_key(&r.sha)).collect();
+        if let Some(r) = skipped.iter().find(|r| !r.name.starts_with("refs/tags/")) {
             let text = format!("{}: sha is not a commit", r.name);
             return Err(FetchFailure::invalid(text).into());
         }
-        self.scratch.check_no_contents().await?;
+        let named = if skipped.is_empty() {
+            AbsentSet::default()
+        } else {
+            let ids: Vec<_> = skipped.iter().map(|r| r.sha).collect();
+            self.named_blobs(&ids).await?
+        };
+        self.scratch.check_no_contents(&named).await?;
         let mut moves = Vec::with_capacity(self.req.refs.len());
         for r in &self.req.refs {
-            moves.push(self.movement(r).await?);
+            moves.push(if commits.contains_key(&r.sha) {
+                self.movement(r).await?
+            } else {
+                Move::Skip
+            });
         }
         // A staged ref keeps its present range, so it is here a ref without a change.
         let set = self.req.refs.iter().zip(&moves);
-        let set = set.filter(|(_, kind)| **kind != Move::Stage);
+        let set = set.filter(|(_, kind)| !matches!(kind, Move::Stage | Move::Skip));
         let set: Vec<&FetchRef> = set.map(|(r, _)| r).collect();
         self.check_starts(&set, &commits).await?;
         let mut txn = RefTransaction {
@@ -961,14 +1004,15 @@ impl Fetch<'_> {
         let wider = base.refused.values().any(|r| !rule.still_refuses(r));
 
         let named: HashSet<&str> = set.iter().map(|r| r.name.as_str()).collect();
-        let wanted: Vec<Span> = set.iter().map(|r| (r.content_from, r.sha)).collect();
+        let wanted = set.iter().filter_map(|r| Some((r.content_from?, r.sha)));
+        let wanted: Vec<Span> = wanted.collect();
         let mut checked = wanted.clone();
         // Only a new path list makes the contents of a range that stays necessary: another
         // remote can have them.
         let mut examined: Vec<Span> = Vec::new();
         let mut others: Vec<[Span; 2]> = Vec::new();
         let stay = base.ranges.iter();
-        let stay = stay.filter(|r| !named.contains(r.name.as_str()));
+        let stay = stay.filter(|r| !r.no_contents && !named.contains(r.name.as_str()));
         for range in stay.filter(|_| new_list || wider) {
             let Some(tip) = base.tips.get(&range.name) else {
                 continue;
@@ -1027,6 +1071,10 @@ impl Fetch<'_> {
             .scratch
             .join(&required, &base.refs, fsck, watch)
             .await?;
+        let tips = tips
+            .into_iter()
+            .filter(|id| commits.contains_key(id))
+            .collect();
         let mode = AbsentMode::Collect;
         let walk = result.check_connectivity_with_async(tips, true, mode, deadline);
         let collected = walk.await.map_err(|e| match e {
@@ -1145,7 +1193,8 @@ impl Fetch<'_> {
             let old = ranges.iter().position(|range| range.name == r.name);
             let mut range = old.map(|n| ranges.swap_remove(n)).unwrap_or_default();
             range.name.clone_from(&r.name);
-            range.content_from = r.content_from.to_string();
+            range.no_contents = r.content_from.is_none();
+            range.content_from = r.content_from.map(|id| id.to_string()).unwrap_or_default();
             if from_remote(&r.sha) || known.contains(&r.sha) {
                 range.fetched = r.sha.to_string();
                 self.req.remote.as_str().clone_into(&mut range.remote);
@@ -1238,6 +1287,24 @@ mod tests {
         assert_eq!(answer(GitError::TimeLimit), ("limit_exceeded", 504));
         let other = GitError::Protocol("defect".into());
         assert_eq!(answer(other).1, 500);
+    }
+
+    /// Requests with an equal digest join one task.
+    #[test]
+    fn a_request_without_contents_has_its_own_digest() {
+        let digest = |entry: &str| {
+            let id = "1".repeat(40);
+            let body = format!(
+                r#"{{"remote":"https://git.example/r.git","refs":[{{"name":"refs/heads/a","sha":"{id}","expected_old":"",{entry}}}]}}"#
+            );
+            let body = serde_json::from_str(&body).unwrap();
+            let req = FetchRequest::check(body, &ContentFetchConfig::default(), "p".into());
+            req.ok().unwrap().digest()
+        };
+        let full = format!(r#""content_from":"{}""#, "1".repeat(40));
+        let same = format!(r#"{full},"contents":true"#);
+        assert_eq!(digest(&full), digest(&same));
+        assert_ne!(digest(&full), digest(r#""contents":false"#));
     }
 
     /// Another host can have the pack.

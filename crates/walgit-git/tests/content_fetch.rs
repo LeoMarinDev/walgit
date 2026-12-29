@@ -285,7 +285,10 @@ async fn the_first_step_gets_the_history_without_contents() {
             let pack = std::fs::read(&packs[0]).unwrap();
             assert_eq!(pack_object_types(&pack), (0, 2, 2, 0));
         }
-        scratch.check_no_contents().await.unwrap();
+        scratch
+            .check_no_contents(&AbsentSet::default())
+            .await
+            .unwrap();
 
         // The contents of an earlier attempt are not an answer to the first step.
         let edited = f.h.src.rev(&format!("{}:a.txt", f.c5));
@@ -296,7 +299,10 @@ async fn the_first_step_gets_the_history_without_contents() {
             history(&scratch, &access, &haves, &tips).await.unwrap(),
             Vec::<ObjectId>::new()
         );
-        scratch.check_no_contents().await.unwrap();
+        scratch
+            .check_no_contents(&AbsentSet::default())
+            .await
+            .unwrap();
     }
 }
 
@@ -308,7 +314,7 @@ async fn a_remote_that_ignores_the_filter_is_found() {
     let access = f.access().await;
     let tips = [oid(&f.h.c3)];
     assert_eq!(history(&scratch, &access, &[], &tips).await.unwrap(), tips);
-    let found = scratch.check_no_contents().await;
+    let found = scratch.check_no_contents(&AbsentSet::default()).await;
     assert!(
         matches!(found, Err(FetchError::FilterUnsupported)),
         "{found:?}"

@@ -297,7 +297,8 @@ impl ContentCheck {
             gix_hash::ObjectId::from_hex(hex.as_bytes()).map_err(|e| GitError::Gix(Box::new(e)))
         };
         let mut required = Vec::new();
-        for range in &record.ranges {
+        // Each content of a range without contents can be absent.
+        for range in record.ranges.iter().filter(|range| !range.no_contents) {
             let Some(tip) = refs.get(&range.name) else {
                 continue;
             };
