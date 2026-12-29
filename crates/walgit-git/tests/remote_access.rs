@@ -685,6 +685,8 @@ async fn ssh_gets_the_checked_address_and_private_key_files() {
         assert_eq!(option("batchmode"), Some("yes"));
         assert_eq!(option("globalknownhostsfile"), Some("/dev/null"));
         assert_eq!(option("connecttimeout"), Some("15"));
+        // A higher level prints text that the host sends before the login.
+        assert_eq!(option("loglevel"), Some("ERROR"));
         let known = option("userknownhostsfile").unwrap();
         assert!(
             known.starts_with(host.parent().to_str().unwrap()),

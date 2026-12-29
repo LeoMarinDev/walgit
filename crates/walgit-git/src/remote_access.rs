@@ -892,6 +892,8 @@ const HTTP_CAUSES: &[(&str, Failure)] = &[
     ("Failed to connect to ", Failure::Connect),
     ("Connection timed out", Failure::Connect),
     ("Recv failure: Connection reset", Failure::Connect),
+    ("Send failure: Connection reset", Failure::Connect),
+    ("Empty reply from server", Failure::Connect),
     ("server verification failed", Failure::Tls),
     ("SSL certificate", Failure::Tls),
     ("SSL: ", Failure::Tls),
@@ -1339,6 +1341,12 @@ mod tests {
                 Failure::Connect,
             ),
             ("Recv failure: Connection reset by peer", Failure::Connect),
+            ("Send failure: Connection reset by peer", Failure::Connect),
+            ("Empty reply from server", Failure::Connect),
+            (
+                "Connection timed out after 300000 milliseconds",
+                Failure::Connect,
+            ),
             (
                 "server verification failed: certificate signer not trusted. (CAfile: /ca CRLfile: none)",
                 Failure::Tls,
@@ -1501,6 +1509,14 @@ mod tests {
             ),
             (
                 "kex_exchange_identification: read: Connection reset by peer\r\n",
+                Failure::Connect,
+            ),
+            (
+                "kex_exchange_identification: Connection closed by remote host\r\n",
+                Failure::Connect,
+            ),
+            (
+                "Connection reset by 192.0.2.1 port 22\r\n",
                 Failure::Connect,
             ),
             // The first line counts.

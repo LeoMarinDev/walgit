@@ -343,9 +343,10 @@ A code does not prove more than the remote shows:
   Git protocol. The code is then `remote_failed`.
 - An SSH host that accepts the connection and sends nothing gives
   `remote_unreachable` after 15 s, or 504 if `timeout_seconds` is shorter.
-- A connection that the host resets during its start gives `remote_unreachable`.
-  An SSH host that closes the connection or sends a disconnect message gives
-  `remote_failed`.
+- A host that closes or resets the connection during its start gives
+  `remote_unreachable`, `remote_tls_failed` (only HTTPS) or `remote_failed`. The
+  code depends on the timing, so do not tell these cases apart.
+- An SSH host that sends a disconnect message gives `remote_failed`.
 
 ### `GET /{owner}/{repo}/api`
 
