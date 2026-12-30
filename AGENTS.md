@@ -876,7 +876,7 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
        the entries without contents, the marks and the content state number. A range with more starts gets the present
        commit of its ref as its one start. The refs, the absent IDs and the refused contents stay.
     2. Wait until no retired pack waits for its delete. The same command shows the number.
-    3. Stop all hosts, and run the command again. It must print `nothing to do`.
+    3. Stop all hosts, and run the command again. It must print `nothing to do`, without packs that wait.
     4. Remove the keys that the older version does not know from the file of each host, and start the older version.
   - The next fetch of a ref without an entry downloads its history again. Without step 2, the bytes of deleted contents
     can stay in the bucket.

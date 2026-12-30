@@ -310,24 +310,29 @@ async fn downgrade_record(
             .as_ref()
             .map_or(0, |marks| marks.count);
         let state = manifest.content_state;
+        let retired = manifest.retired_packs.iter();
+        let waiting = retired.filter(|r| r.delete_after.is_some() && !r.purged);
+        let waiting = waiting.count();
         if attempt == 0 {
-            let retired = manifest.retired_packs.iter();
-            let waiting = retired.filter(|r| r.delete_after.is_some() && !r.purged);
-            writeln!(
-                out,
-                "retired packs that wait for their delete: {}",
-                waiting.count()
-            )?;
+            writeln!(out, "retired packs that wait for their delete: {waiting}")?;
         }
         let rule = handle.contents_for(&manifest)?;
         let record = handle.load_absent(&manifest).await?;
         let new = |range: &ContentRange| range.no_contents || !range.more_starts.is_empty();
         let record = record.filter(|record| record.ranges.iter().any(new));
         if record.is_none() && marks == 0 && state == 0 {
-            writeln!(
+            write!(
                 out,
                 "{id} has nothing that is new in this version: nothing to do"
             )?;
+            if waiting > 0 {
+                write!(
+                    out,
+                    ", but {waiting} retired packs wait for their delete; wait for them before you \
+                     start the older version"
+                )?;
+            }
+            writeln!(out)?;
             return Ok(());
         }
         if marks > 0 || state > 0 {
@@ -1570,6 +1575,32 @@ mod tests {
         let after = host.open().await.manifest();
         assert_eq!((&after.unused_blobs, after.content_state), (&None, 0));
         assert_eq!(after.head_seq, manifest.head_seq);
+
+        // The older version drops the end time of a pack, so the last line must say it.
+        let retire = |purged| {
+            handle.change_manifest(move |m| {
+                m.retired_packs = vec![walgit_proto::v1::RetiredPack {
+                    checksum: "ab".repeat(20),
+                    delete_after: Some(walgit_proto::time::now()),
+                    purged,
+                    ..Default::default()
+                }];
+                true
+            })
+        };
+        retire(false).await.unwrap();
+        let out = run(true).await;
+        let last = out.lines().last().unwrap();
+        assert!(
+            last.contains("nothing to do") && last.contains("wait for"),
+            "{out}"
+        );
+        retire(true).await.unwrap();
+        let out = run(true).await;
+        assert!(
+            out.contains("nothing to do") && !out.contains("wait for them"),
+            "{out}"
+        );
     }
 
     #[tokio::test]
