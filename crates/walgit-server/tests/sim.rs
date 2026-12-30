@@ -4941,3 +4941,293 @@ async fn two_first_pushes_to_a_deleted_name_both_land() -> Result<()> {
     delete.abort();
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// The delete of unused contents under faults
+// ---------------------------------------------------------------------------
+
+const FETCHED: &str = "refs/heads/fetched";
+const HTTP_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// A host with its HTTP server, for the work that needs an `AppState`.
+struct Host {
+    base: String,
+    link: Arc<FaultStore>,
+    state: Arc<walgit_server::AppState>,
+    _cache: tempfile::TempDir,
+}
+
+impl Host {
+    async fn new(truth: &DynStore, name: &str, seed: u64) -> Result<Self> {
+        let cache = tempfile::tempdir()?;
+        let mut cfg = sim_config(cache.path());
+        cfg.wal.check_connectivity = true;
+        cfg.maintenance.unused_contents_delay = Duration::from_millis(1);
+        cfg.maintenance.deleted_contents_retention = Duration::from_millis(1);
+        cfg.content_fetch.private_hosts = vec!["127.0.0.1".into()];
+        let link = FaultStore::new(truth.clone(), name, seed);
+        let state = walgit_server::AppState::new(Arc::new(cfg), link.clone()).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = walgit_server::router(state.clone());
+        let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Ok(Host {
+            base,
+            link,
+            state,
+            _cache: cache,
+        })
+    }
+
+    fn url(&self, id: &RepoId) -> String {
+        format!("{}/{id}.git", self.base)
+    }
+
+    async fn push(&self, id: &RepoId, work: &Path, specs: Vec<String>) -> Result<()> {
+        let mut git = tokio::process::Command::new("git");
+        git.args(["push", "-q", "-f", &self.url(id)])
+            .args(specs)
+            .current_dir(work)
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(HTTP_TIMEOUT, git.output()).await??;
+        let text = String::from_utf8_lossy(&out.stderr);
+        ensure!(out.status.success(), "push: {text}");
+        Ok(())
+    }
+
+    async fn post(&self, id: &RepoId, route: &str, body: serde_json::Value) -> Result<()> {
+        let request = reqwest::Client::new()
+            .post(format!("{}/{id}/api/{route}", self.base))
+            .timeout(HTTP_TIMEOUT)
+            .body(body.to_string());
+        let text = request.send().await?.text().await?;
+        ensure!(text.contains("event: result"), "{route}: {text}");
+        Ok(())
+    }
+
+    async fn op(&self, id: &RepoId, op: &'static str, flags: &[&str]) -> Result<serde_json::Value> {
+        let flags = flags.iter().map(|f| ((*f).to_owned(), "1".to_owned()));
+        let started =
+            walgit_server::ops::start(self.state.clone(), id.clone(), op, flags.collect());
+        let Ok(task) = started.await else {
+            bail!("{op} did not start");
+        };
+        ensure!(task.wait_done(HTTP_TIMEOUT).await, "{op} did not end");
+        let done = task.outcome().context("no outcome")?;
+        let done = done.map_err(|e| anyhow!("{op}: {e:?}"))?;
+        done.value.context("no value")
+    }
+
+    /// The number and the refs, in this order, as a caller of the request reads them.
+    async fn read(&self, id: &RepoId) -> Result<(u64, BTreeMap<String, String>)> {
+        let handle = self.state.registry.open(id).await?;
+        drop(handle.sync_refs().await?);
+        let state = handle.manifest().content_state;
+        drop(handle.sync_refs().await?);
+        let refs = handle.local().refs()?.refs.into_iter();
+        Ok((state, refs.map(|r| (r.name, r.oid)).collect()))
+    }
+}
+
+/// The remote, the hosts and the work repositories. `works[0]` is the history of the remote.
+struct Unused {
+    id: RepoId,
+    truth: DynStore,
+    remote: Host,
+    hosts: Vec<Host>,
+    works: Vec<WorkRepo>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Work {
+    Push,
+    Rewrite,
+    Back,
+    DeleteRef,
+    Fetch,
+    Mark,
+    Batch,
+    Expire,
+    Compact,
+}
+
+const ALL_WORK: [Work; 9] = [
+    Work::Push,
+    Work::Rewrite,
+    Work::Back,
+    Work::DeleteRef,
+    Work::Fetch,
+    Work::Mark,
+    Work::Batch,
+    Work::Expire,
+    Work::Compact,
+];
+
+impl Unused {
+    async fn new(seed: u64) -> Result<Self> {
+        let (truth, id) = (MemoryStore::shared() as DynStore, RepoId::new("sim", "r")?);
+        let remote = Host::new(&(MemoryStore::shared() as DynStore), "remote", seed).await?;
+        let mut hosts = Vec::new();
+        for i in 0..3 {
+            hosts.push(Host::new(&truth, &format!("h{i}"), seed + i + 1).await?);
+        }
+        for host in [&remote, &hosts[0]] {
+            let created = host.state.registry.create(&id, ObjectFormat::Sha1);
+            created.await?;
+        }
+        Ok(Unused {
+            id,
+            truth,
+            remote,
+            hosts,
+            works: (0..3).map(|_| WorkRepo::new()).collect(),
+        })
+    }
+
+    /// One new commit in the work repository `w`. The file of a commit replaces an older one.
+    fn commit(&self, w: usize, n: u64) -> String {
+        self.works[w].commit(n % 3, &format!("w{w}-{n}"))
+    }
+
+    /// One operation on a random host. An error is an answer that a caller can get.
+    async fn work(&self, work: Work, n: u64, dice: u64) -> Result<bool> {
+        let host = &self.hosts[usize::try_from(dice % 3)?];
+        let w = 1 + usize::try_from(n % 2)?;
+        let (dir, name) = (self.works[w].path(), format!("refs/heads/w{w}"));
+        match work {
+            Work::Push | Work::Rewrite | Work::Back => {
+                let mut tip = String::from("HEAD@{2}");
+                if !matches!(work, Work::Back) {
+                    if matches!(work, Work::Rewrite) {
+                        try_line(dir, &["reset", "-q", "--hard", "HEAD~1"])?;
+                    }
+                    tip = self.commit(w, n);
+                }
+                let tip = try_line(dir, &["rev-parse", &tip])?;
+                let spec = format!("{tip}:{name}");
+                host.push(&self.id, dir, vec![spec]).await?;
+            }
+            Work::DeleteRef => host.push(&self.id, dir, vec![format!(":{name}")]).await?,
+            Work::Fetch => {
+                let tip = self.commit(0, n);
+                let spec = format!("{tip}:{FETCHED}");
+                let source = self.works[0].path();
+                self.remote.push(&self.id, source, vec![spec]).await?;
+                let old = host.read(&self.id).await?.1.remove(FETCHED);
+                let start = try_line(source, &["rev-parse", &format!("HEAD~{}", dice % 2)])?;
+                let entry = serde_json::json!({"name": FETCHED, "sha": tip,
+                    "expected_old": old.unwrap_or_default(), "content_from": start});
+                let body =
+                    serde_json::json!({"remote": self.remote.url(&self.id), "refs": [entry]});
+                host.post(&self.id, "content-fetch", body).await?;
+            }
+            Work::Mark => {
+                let (state, refs) = host.read(&self.id).await?;
+                let refs: Vec<_> = refs
+                    .get(FETCHED)
+                    .map(|tip| serde_json::json!({"name": FETCHED, "sha": tip, "starts": [tip]}))
+                    .into_iter()
+                    .collect();
+                let body = serde_json::json!({"state": state, "dry_run": false, "refs": refs});
+                host.post(&self.id, "unused-contents", body).await?;
+            }
+            Work::Batch => {
+                let done = host.op(&self.id, "delete-unused", &[]).await?;
+                return Ok(done["result"] == "deleted");
+            }
+            Work::Expire => drop(host.op(&self.id, "expire-packs", &[]).await?),
+            Work::Compact => drop(host.op(&self.id, "compact", &["force"]).await?),
+        }
+        Ok(true)
+    }
+
+    /// A new host reads each content that a ref needs: all objects of a pushed ref, and the
+    /// tree of the fetched one. The audit tests the older commits of the fetched ref.
+    async fn check(&self) -> Result<()> {
+        let new = Host::new(&self.truth, "observer", 0).await?;
+        let handle = new.state.registry.open(&self.id).await?;
+        let _guard = handle.sync_full().await?;
+        let dir = handle.local().path();
+        for (name, tip) in new.read(&self.id).await?.1 {
+            let range = if name == FETCHED {
+                format!("{tip}^{{tree}}")
+            } else {
+                tip
+            };
+            let args = ["rev-list", "--objects", "--missing=print", &range];
+            let objects = try_line(dir, &args)?;
+            let mut lines = objects.lines();
+            ensure!(lines.all(|l| !l.starts_with('?')), "{name}: {objects}");
+        }
+        let audit = new.op(&self.id, "fsck", &[]).await?;
+        ensure!(audit["ok"] == true && audit["missing"] == 0, "{audit}");
+        Ok(())
+    }
+}
+
+fn try_line(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut git = Command::new("git");
+    git.args(args)
+        .current_dir(dir)
+        .env("GIT_NO_LAZY_FETCH", "1");
+    let out = git.output()?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "git {args:?}: {text}");
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+/// Two random operations run together in each round, on hosts with faults.
+async fn run_unused_contents(seed: u64) -> Result<()> {
+    let sim = Unused::new(seed).await?;
+    let mut rng = Lcg(seed);
+    let mut done: BTreeMap<String, [u64; 2]> = BTreeMap::new();
+    for w in 0..sim.works.len() {
+        for n in 0..4 {
+            sim.commit(w, n);
+        }
+    }
+    let mut n = 4;
+    let (mut batches, mut last) = (0, String::new());
+    for round in 0..pushes_per_pusher() * 4 {
+        let rate = if round % 2 == 0 { 0.0 } else { 0.02 };
+        for host in &sim.hosts {
+            host.link.set(FaultPlan::chaos(rate));
+        }
+        // A mark before each second pair, so that a batch often has work.
+        let mut first = ALL_WORK[rng.below_usize(ALL_WORK.len())];
+        if round % 3 == 2 {
+            first = Work::Batch;
+            let _ = sim.work(Work::Mark, n, rng.next()).await;
+        }
+        let second = ALL_WORK[rng.below_usize(ALL_WORK.len())];
+        let (a, b) = (rng.next(), rng.next());
+        // `n` and `n + 1` are different work repositories.
+        let results = tokio::join!(sim.work(first, n, a), sim.work(second, n + 1, b));
+        n += 2;
+        for (work, result) in [(first, results.0), (second, results.1)] {
+            let count = done.entry(format!("{work:?}")).or_default();
+            count[usize::from(result.is_err())] += 1;
+            batches += u64::from(matches!(work, Work::Batch) && matches!(result, Ok(true)));
+            if let Err(e) = result {
+                last = format!("{work:?}: {e:#}");
+            }
+        }
+        for host in &sim.hosts {
+            host.link.heal();
+        }
+        let checked = sim.check().await;
+        checked.with_context(|| format!("round {round}: {first:?} beside {second:?}"))?;
+    }
+    eprintln!("[seed {seed}] {batches} batches, [ok, error]: {done:?}, last error: {last}");
+    ensure!(batches > 0, "no batch deleted a content");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sim_the_delete_of_unused_contents_loses_no_needed_content() {
+    for seed in seeds() {
+        let run = run_unused_contents(seed).await;
+        run.unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
+    }
+}

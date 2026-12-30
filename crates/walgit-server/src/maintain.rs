@@ -111,6 +111,8 @@ pub enum Unit {
     VerifyPacks(usize),
     /// The number of retired packs whose bytes must leave the store now.
     ExpirePacks(usize),
+    /// Contents that no ref needs have an old mark.
+    DeleteUnused,
     /// Nothing to do.
     Idle,
     /// Not this host's repository (placement).
@@ -190,6 +192,12 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
     let yields = compact && crate::pack_lifecycle::rebuild_yields(&handle, &cfg).await;
     if compact && !yields {
         return Ok(Unit::Compact);
+    }
+    if state.cfg.has_role(walgit_config::Role::Compact)
+        && handle.packs_fit()
+        && crate::delete_unused::due(&handle, &cfg, SystemTime::now()).await?
+    {
+        return Ok(Unit::DeleteUnused);
     }
     let unit = match low_priority_unit(state, &handle, &cfg, fsck.as_ref()) {
         Unit::Idle => verify_unit(&handle, &cfg).await,
@@ -358,6 +366,7 @@ async fn run_unit(
         Unit::Fsck(_) => "fsck",
         Unit::VerifyPacks(_) => "verify-packs",
         Unit::ExpirePacks(_) => "expire-packs",
+        Unit::DeleteUnused => "delete-unused",
         Unit::Idle | Unit::NotAssigned => unreachable!(),
     };
     let unit_span =
@@ -398,6 +407,7 @@ async fn run_unit(
                 run_op(state, id, "verify-packs", params).await
             }
             Unit::ExpirePacks(_) => run_op(state, id, "expire-packs", HashMap::new()).await,
+            Unit::DeleteUnused => run_op(state, id, "delete-unused", HashMap::new()).await,
             Unit::Idle | Unit::NotAssigned => false,
         }
     }

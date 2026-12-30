@@ -32,7 +32,12 @@ pub struct Remote {
     pub local: walgit_git::LocalRepo,
     pub reporter: Reporter,
     faulted: parking_lot::Mutex<HashSet<ObjectId>>,
+    /// Keeps the loose files that this reader writes until it ends.
+    _pin: Pin,
 }
+
+/// A read lock of the serving copy that all readers of one request share.
+pub type Pin = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
 
 fn not_found(m: impl Into<String>) -> ApiError {
     ApiError::NotFound(m.into())
@@ -64,12 +69,18 @@ pub struct TreeEntryRef {
 }
 
 impl Remote {
-    pub fn new(packs: Arc<RemotePacks>, local: walgit_git::LocalRepo, reporter: Reporter) -> Self {
+    pub fn new(
+        packs: Arc<RemotePacks>,
+        local: walgit_git::LocalRepo,
+        reporter: Reporter,
+        pin: Pin,
+    ) -> Self {
         Remote {
             packs,
             local,
             reporter,
             faulted: parking_lot::Mutex::new(HashSet::new()),
+            _pin: pin,
         }
     }
 

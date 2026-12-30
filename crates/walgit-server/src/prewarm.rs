@@ -132,6 +132,8 @@ async fn warm(st: &Arc<AppState>, repo: &str) -> Result<String, String> {
         }
         reporter.notice("Objects (packs when they fit, remote pack indexes otherwise)");
         let (guard, access) = handle.sync_objects().await.map_err(|e| e.to_string())?;
+        // Before the guard of the sync goes, as in the web API.
+        let pin = Arc::new(handle.pin_local_objects().await);
         drop(guard);
         let mode = match &access {
             walgit_wal::ObjectAccess::Local => "local packs",
@@ -150,6 +152,7 @@ async fn warm(st: &Arc<AppState>, repo: &str) -> Result<String, String> {
                 packs.clone(),
                 handle.local().clone(),
                 reporter.clone(),
+                pin,
             );
             let (_c, tree, _m) = remote.fault_path(&oid, "").await.map_err(|e| e.message())?;
             let _ = remote.tree_entries(&tree).await;

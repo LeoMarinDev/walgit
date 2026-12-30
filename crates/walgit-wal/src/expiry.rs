@@ -1,14 +1,17 @@
 //! The end of the bytes of a retired pack: first in the store, then in each cache.
 use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures::TryStreamExt;
+use walgit_git::AbsentSet;
 use walgit_git::stop::task_failed;
 use walgit_proto::keys;
-use walgit_proto::v1::Manifest;
+use walgit_proto::v1::{Manifest, PackRef};
 use walgit_store::ObjectStore;
 
+use crate::content_delete::end_unnamed_packs;
 use crate::publish::delete_pack_objects;
 use crate::store_proto::get_message;
 use crate::sync::SyncLevel;
@@ -21,6 +24,9 @@ pub struct ExpiryReport {
     /// Packs that still have an object after the delete. The next pass tries again.
     pub remaining: usize,
 }
+
+/// The loose files that one write lock deletes at most.
+const LOOSE_FILES_PER_LOCK: usize = 1000;
 
 /// A retired pack whose bytes no reader can use any more.
 fn ended_packs(manifest: &Manifest, now: SystemTime) -> impl Iterator<Item = &str> {
@@ -60,6 +66,7 @@ impl RepoHandle {
 
         let manifest = self.manifest();
         self.delete_late_uploads(&manifest).await?;
+        self.end_new_uploads(&manifest, now).await?;
         let mut report = ExpiryReport::default();
         let mut gone = BTreeSet::new();
         for pack in manifest
@@ -87,6 +94,93 @@ impl RepoHandle {
         })
         .await?;
         Ok(report)
+    }
+
+    /// The packs of the store that need an end time, because they have a blob of `absent` or
+    /// no usable index: retired packs without an end time, and packs that `manifest` does not
+    /// name. An upload in progress can be one of them; its publish removes the end time.
+    pub async fn packs_to_expire(
+        &self,
+        manifest: &Manifest,
+        absent: &AbsentSet,
+    ) -> Result<BTreeSet<String>, WalError> {
+        let mut packs = self.unnamed_packs(manifest).await?;
+        let retired = manifest.retired_packs.iter();
+        let retired = retired.filter(|p| !p.deleted && p.delete_after.is_none());
+        packs.extend(retired.map(|p| p.checksum.clone()));
+        packs.retain(|checksum| !manifest.has_live_pack(checksum));
+        self.with_absent_blob(packs, absent).await
+    }
+
+    async fn unnamed_packs(&self, manifest: &Manifest) -> Result<BTreeSet<String>, WalError> {
+        let live = manifest.packs.iter().map(|p| p.checksum.as_str());
+        let retired = manifest.retired_packs.iter().map(|p| p.checksum.as_str());
+        let named: HashSet<&str> = live.chain(retired).collect();
+        let mut unnamed = BTreeSet::new();
+        let mut objects = self.store.list(keys::WAL_DIR, None);
+        while let Some(object) = objects.try_next().await? {
+            let name = object.key.strip_prefix(keys::WAL_DIR);
+            let name = name.and_then(|name| name.split_once('.'));
+            if let Some((checksum, _)) = name
+                && !named.contains(checksum)
+                && gix_hash::ObjectId::from_hex(checksum.as_bytes()).is_ok()
+            {
+                unnamed.insert(checksum.to_owned());
+            }
+        }
+        Ok(unnamed)
+    }
+
+    async fn with_absent_blob(
+        &self,
+        packs: BTreeSet<String>,
+        absent: &AbsentSet,
+    ) -> Result<BTreeSet<String>, WalError> {
+        let mut found = BTreeSet::new();
+        for checksum in packs {
+            // Only an absent object proves an absent index. Each other error ends the work.
+            let key = keys::idx_key(&checksum);
+            let Some(meta) = self.store.head(&key).await? else {
+                found.insert(checksum);
+                continue;
+            };
+            let dir = tokio::task::spawn_blocking(tempfile::tempdir);
+            let dir = dir.await.map_err(task_failed)??;
+            let path = dir.path().join("pack.idx");
+            crate::sync::download_object(&self.store, &key, &path, Some(meta.size), None).await?;
+            let (hash, ids) = (self.local.object_format().kind(), absent.clone());
+            let pack = PackRef {
+                checksum: checksum.clone(),
+                ..Default::default()
+            };
+            let has = tokio::task::spawn_blocking(move || {
+                let _dir = dir;
+                walgit_git::object_links::verified_index(&path, &pack, hash)
+                    .map_or(true, |index| index.iter().any(|e| ids.contains(&e.oid)))
+            });
+            if has.await.map_err(task_failed)? {
+                found.insert(checksum);
+            }
+        }
+        Ok(found)
+    }
+
+    /// A stopped unit can upload a pack with an absent content after the last delete. It gets
+    /// its own complete period.
+    async fn end_new_uploads(&self, manifest: &Manifest, now: SystemTime) -> Result<(), WalError> {
+        let Some(record) = self.load_absent(manifest).await? else {
+            return Ok(());
+        };
+        let packs = self.unnamed_packs(manifest).await?;
+        let packs = self.with_absent_blob(packs, &record.blobs).await?;
+        if packs.is_empty() {
+            return Ok(());
+        }
+        let end = now + self.cfg.maintenance.deleted_contents_retention;
+        let end = walgit_proto::time::from_system(end);
+        self.change_manifest(|manifest| end_unnamed_packs(manifest, &packs, end))
+            .await?;
+        Ok(())
     }
 
     async fn has_pack_object(&self, checksum: &str) -> Result<bool, WalError> {
@@ -143,11 +237,54 @@ impl RepoHandle {
         removed.and(refreshed)?;
         Ok(true)
     }
+
+    /// Delete the loose files of `ids`. A read from the store can have written them.
+    /// Returns false if a reader is active. Blocks.
+    fn remove_loose_files(&self, ids: &[gix_hash::ObjectId]) -> Result<bool, WalError> {
+        for ids in ids.chunks(LOOSE_FILES_PER_LOCK) {
+            // Only tried, as in `remove_ended_files`.
+            let Ok(_write) = self.rw.try_write() else {
+                return Ok(false);
+            };
+            for id in ids {
+                match std::fs::remove_file(loose_path(self.local.path(), id)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn loose_path(repo: &Path, id: &gix_hash::ObjectId) -> PathBuf {
+    let hex = id.to_string();
+    let (dir, file) = hex.split_at(2);
+    repo.join("objects").join(dir).join(file)
+}
+
+/// The loose objects of the repository at `repo`. Blocks.
+fn loose_objects(repo: &Path) -> std::io::Result<Vec<gix_hash::ObjectId>> {
+    let mut found = Vec::new();
+    for prefix in 0..=u8::MAX {
+        let prefix = format!("{prefix:02x}");
+        let files = match std::fs::read_dir(repo.join("objects").join(&prefix)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            files => files?,
+        };
+        for file in files {
+            let name = file?.file_name();
+            let hex = format!("{prefix}{}", name.to_string_lossy());
+            // Also a temporary file can be here.
+            found.extend(gix_hash::ObjectId::from_hex(hex.as_bytes()));
+        }
+    }
+    Ok(found)
 }
 
 impl Registry {
     /// Remove the ended packs of each cached repository from the disk and from the memory,
-    /// also if no request uses the repository. Returns the number of repositories whose
+    /// and the loose objects that the record of absent blobs names, also if no request uses the repository. Returns the number of repositories whose
     /// files stay until the next pass.
     pub async fn remove_ended_packs(self: &Arc<Self>) -> Result<usize, WalError> {
         let registry = Arc::clone(self);
@@ -199,14 +336,24 @@ impl Registry {
                 files.push(id);
             }
         }
-        if files.is_empty() {
+        let mut loose = Vec::new();
+        if manifest.absent_blobs.is_some() {
+            let listed = tokio::task::spawn_blocking(move || loose_objects(&dir));
+            loose = listed.await.map_err(task_failed)??;
+        }
+        if files.is_empty() && loose.is_empty() {
             return Ok(true);
         }
         let handle = self.open(id).await?;
         // The applied manifest can still name such a pack as live.
         drop(handle.sync_level(SyncLevel::Refs).await?);
-        tokio::task::spawn_blocking(move || handle.remove_ended_files(&files))
-            .await
-            .map_err(task_failed)?
+        let record = handle.load_absent(&handle.manifest()).await?;
+        loose.retain(|id| record.as_ref().is_some_and(|r| r.blobs.contains(id)));
+        tokio::task::spawn_blocking(move || {
+            let packs = files.is_empty() || handle.remove_ended_files(&files)?;
+            Ok(handle.remove_loose_files(&loose)? && packs)
+        })
+        .await
+        .map_err(task_failed)?
     }
 }

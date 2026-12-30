@@ -15,13 +15,15 @@ use walgit_git::stop::{StopSignal, stoppable, task_failed};
 use walgit_git::stored_contents::{all_in_history, commits_of, objects_of_tips};
 use walgit_git::{AbsentSet, GitError, ObjectId};
 use walgit_proto::v1::{ContentRange, Manifest};
-use walgit_wal::{AbsentRecord, Needs, RepoHandle, WalError};
+use walgit_wal::{AbsentRecord, Needs, PublicationView, RepoHandle, WalError};
 
 use crate::AppState;
 
 /// The refs, the record and the live packs of one manifest. `git` sees only these packs.
 pub(crate) struct ContentsView {
     pub manifest: Arc<Manifest>,
+    /// The same manifest with its refs, for a seal.
+    pub publication: PublicationView,
     /// Name and value of each ref.
     pub refs: Vec<(String, ObjectId)>,
     pub record: Option<Arc<AbsentRecord>>,
@@ -40,7 +42,7 @@ impl ContentsView {
         // The pin starts before the guard ends, so no pack goes before its link exists.
         let pin = handle.pin_local_objects().await;
         drop(synced);
-        let manifest = view.manifest;
+        let manifest = Arc::clone(&view.manifest);
         let record = handle.load_absent(&manifest).await?;
         let config = handle.contents_for(&manifest)?;
         let own = record.as_ref().map(|record| record.paths.as_slice());
@@ -62,6 +64,7 @@ impl ContentsView {
         let refs = refs.collect::<Result<_, GitError>>()?;
         Ok(Self {
             manifest,
+            publication: view,
             refs,
             record,
             config,

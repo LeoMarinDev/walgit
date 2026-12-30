@@ -34,7 +34,7 @@ use walgit_store::{GetOptions, ObjectStore, Prefixed, PutBody, PutMode};
 use walgit_wal::{ObjectAccess, RepoHandle, Reporter};
 
 use crate::sse::Rendered;
-use crate::web::objects::{CommitMeta, Remote};
+use crate::web::objects::{CommitMeta, Pin, Remote};
 use crate::{
     AppState,
     auth::AuthError,
@@ -247,6 +247,8 @@ pub struct Repo {
     pub(crate) index: RefIndex,
     handle: Arc<RepoHandle>,
     access: ObjectAccess,
+    /// Set if `access` reads the store.
+    pin: Option<Pin>,
     /// Whether objects are readable (`Need::Objects` satisfied).
     objects: bool,
     reporter: Reporter,
@@ -255,11 +257,12 @@ pub struct Repo {
 }
 impl Repo {
     fn remote(&self) -> Option<Remote> {
-        match &self.access {
-            ObjectAccess::Remote(r) if self.objects => Some(Remote::new(
+        match (&self.access, &self.pin) {
+            (ObjectAccess::Remote(r), Some(pin)) if self.objects => Some(Remote::new(
                 r.clone(),
                 self.local.clone(),
                 self.reporter.clone(),
+                pin.clone(),
             )),
             _ => None,
         }
@@ -274,6 +277,7 @@ impl Repo {
             .sync_objects()
             .await
             .map_err(crate::smart::wal_err)?;
+        self.pin = pin(&self.handle, &access).await;
         drop(guard);
         self.objects = true;
         self.access = access;
@@ -288,6 +292,16 @@ impl Repo {
 pub(crate) enum Need {
     Refs,
     Objects,
+}
+
+/// The lock of a request that reads objects from the store. Take it before the guard of the
+/// sync goes, so that no file of the serving copy goes between the two.
+async fn pin(handle: &RepoHandle, access: &ObjectAccess) -> Option<Pin> {
+    if access.is_remote() {
+        Some(Arc::new(handle.pin_local_objects().await))
+    } else {
+        None
+    }
 }
 
 fn shared_cache(st: &AppState, handle: &RepoHandle, access: &ObjectAccess) -> Option<Prefixed> {
@@ -331,6 +345,7 @@ async fn view(
     let local = handle.local().clone();
     let refs = handle.read_refs(walgit_git::LocalRepo::refs_arc).await;
     let index = RefIndex::new(refs.map_err(internal)?);
+    let pin = pin(&handle, &access).await;
     drop(guard);
     let shared = shared_cache(st, &handle, &access);
     Ok(Repo {
@@ -338,6 +353,7 @@ async fn view(
         index,
         handle,
         access,
+        pin,
         objects,
         reporter,
         shared,

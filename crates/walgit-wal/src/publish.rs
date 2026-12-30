@@ -1317,11 +1317,47 @@ pub(crate) async fn publish_compact_impl(
     supersedes: Vec<gix_hash::ObjectId>,
     tier: u32,
 ) -> Result<u64, WalError> {
-    publish_compact_classified(handle, new_pack, supersedes, tier, None, &[], None).await
+    publish_compact_classified(
+        handle,
+        new_pack,
+        supersedes,
+        tier,
+        None,
+        &[],
+        PackContents::Live,
+    )
+    .await
 }
 
-/// `rule` is the contents rule with which the caller tested a pack that brings new
-/// contents. `None`: the contents of the pack are already in live packs.
+/// Where the contents of a new pack come from.
+#[derive(Clone, Copy)]
+pub(crate) enum PackContents<'a> {
+    /// They are already in live packs.
+    Live,
+    /// They come from these packs. Each must still be live, or the new pack could bring back
+    /// a content that a delete removed.
+    Inputs(&'a [String]),
+    /// They are new, and the caller tested them with this rule.
+    New(&'a ContentsConfig),
+}
+
+impl PackContents<'_> {
+    fn check(self, handle: &RepoHandle, manifest: &Manifest) -> Result<(), WalError> {
+        match self {
+            Self::Live => Ok(()),
+            Self::Inputs(inputs) => {
+                let live = |id: &String| manifest.packs.iter().any(|p| p.checksum == *id);
+                if inputs.iter().all(live) {
+                    return Ok(());
+                }
+                let reason = "replacement input retired during work";
+                Err(WalError::Invalid(reason.into()))
+            }
+            Self::New(rule) => check_tested(handle, manifest, rule),
+        }
+    }
+}
+
 pub(crate) async fn publish_compact_classified(
     handle: &RepoHandle,
     new_pack: PackInfo,
@@ -1329,7 +1365,7 @@ pub(crate) async fn publish_compact_classified(
     tier: u32,
     classification: Option<&crate::PackClassification>,
     candidates: &[crate::CoverageSnapshot],
-    rule: Option<&ContentsConfig>,
+    contents: PackContents<'_>,
 ) -> Result<u64, WalError> {
     let writer = crate::handle::instance_id();
     let max_retries = handle.cfg.wal.cas_max_retries;
@@ -1389,9 +1425,7 @@ pub(crate) async fn publish_compact_classified(
         }
 
         let (manifest, known_version) = handle.manifest_pair();
-        if let Some(rule) = rule {
-            check_tested(handle, &manifest, rule)?;
-        }
+        contents.check(handle, &manifest)?;
         if manifest.is_deleted_pack(&checksum) {
             return Err(deleted_pack(&checksum));
         }
@@ -1753,7 +1787,16 @@ pub(crate) async fn add_pack_impl(
         .into_iter()
         .find(|p| p.checksum == checksum)
         .ok_or_else(|| WalError::Corrupt(format!("pack {hex} not visible after install")))?;
-    publish_compact_classified(handle, info, Vec::new(), tier, None, &[], Some(rule)).await
+    publish_compact_classified(
+        handle,
+        info,
+        Vec::new(),
+        tier,
+        None,
+        &[],
+        PackContents::New(rule),
+    )
+    .await
 }
 
 /// D24: publish a settings document — one SETTINGS log entry (history) and the

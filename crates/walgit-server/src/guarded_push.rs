@@ -201,6 +201,7 @@ impl<'a> Push<'a> {
         let mut first = Some(guard);
         let mut last = None;
         let mut tested = Tested::default();
+        let mut start: Option<(u64, Arc<AbsentSet>)> = None;
         for attempt in 1..=MAX_ATTEMPTS {
             let guard = if let Some(guard) = first.take() {
                 guard
@@ -232,6 +233,10 @@ impl<'a> Push<'a> {
                 })
             });
             let record = without_stale_ranges(record, self.txn, &present);
+            let (base, known) =
+                start.get_or_insert_with(|| (manifest.revision, Arc::clone(&record.blobs)));
+            let deleted = manifest.absent_blobs.as_ref();
+            let deleted = deleted.is_some_and(|record| record.deleted_revision > *base);
             let config = self.handle.contents_for(&manifest).map_err(wal_err)?;
             if tested.config != config {
                 tested = Tested {
@@ -275,11 +280,34 @@ impl<'a> Push<'a> {
                 txn: &txn,
                 deadline,
             };
+            // The contents that went away after the first attempt, not by this push.
+            let mut lost = Vec::new();
+            if deleted {
+                let own = |id: &ObjectId| {
+                    known.contains(id)
+                        || after.refused.contains_key(id)
+                        || selected.excluded.contains(id)
+                };
+                let absent = record.blobs.as_slice().iter();
+                lost.extend(absent.filter(|id| !own(id)).copied());
+            }
             let next = self.next_record(&scratch, &received, checksums, after);
             let next = next.await?;
-            let needs = if manifest.unused_blobs.is_some() {
+            let needs = if deleted || manifest.unused_blobs.is_some() {
                 let needs = self.needs(&scratch, &received, &next, &selected, &paths, &txn);
-                needs.await?
+                let needs = needs.await?;
+                // The client can rely on a content that it did not send.
+                lost.retain(|id| next.blobs.contains(id));
+                match &needs {
+                    Needs::Ids(ids) => lost.retain(|id| ids.contains(id)),
+                    _ if lost.is_empty() => {}
+                    _ => return Err(Stop::Refused("absent_conflict", CHANGED.into())),
+                }
+                if !lost.is_empty() {
+                    let lost: Vec<_> = lost.iter().collect();
+                    return Err(Stop::Refused("absent_content", missing_text(&lost)));
+                }
+                needs
             } else {
                 // A mark after this manifest is a conflict.
                 Needs::Ids(Arc::default())

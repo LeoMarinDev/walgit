@@ -37,6 +37,7 @@ pub mod base_request;
 pub mod bridge;
 pub mod cache;
 pub mod content_fetch;
+pub mod delete_unused;
 pub mod error;
 pub mod events;
 pub mod follow;

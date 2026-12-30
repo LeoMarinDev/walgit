@@ -6,6 +6,7 @@ mod base_rebuild;
 mod checkpoint;
 mod classification;
 mod closure;
+mod content_delete;
 mod error;
 mod expiry;
 mod handle;
@@ -30,13 +31,14 @@ pub use base_rebuild::{
 };
 pub use checkpoint::{CheckpointTrigger, checkpoint_due};
 pub use classification::{MAX_REPLACEMENT_PACKS, PackClassification};
+pub use content_delete::{ContentDelete, NeedsView};
 pub use error::{CoordError, RefError, WalError};
 pub use expiry::ExpiryReport;
 pub use handle::{ObjectAccess, RepoHandle, config_with_settings, contents_of};
 pub use progress::{Progress, Reporter};
 pub use publish::PublishResult;
 pub use registry::{
-    EVICTED_PREFIX, EvictReport, FailedRead, Registry, evicted_dir, follow_scratch_dir,
+    EVICTED_PREFIX, EvictReport, FailedRead, Registry, evicted_dir, follow_scratch_dir, free_space,
     remove_deleted_objects,
 };
 pub use remote::{BlockCache, RemotePacks};

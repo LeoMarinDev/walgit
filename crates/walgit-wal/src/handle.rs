@@ -1630,7 +1630,7 @@ impl RepoHandle {
             tier,
             Some(classification),
             snapshots,
-            None,
+            crate::publish::PackContents::Live,
         )
         .await
     }
@@ -1762,12 +1762,14 @@ impl RepoHandle {
 
     /// Publish a verified maintenance output additively. Its descriptor is
     /// explicit: local directory scans may include rejected or concurrent work.
-    /// The caller retains the isolated input until the final replacement seal.
+    /// The caller retains the isolated input until the final replacement seal. The packs of
+    /// `inputs` must be live at the commit.
     pub async fn publish_prepared_pack(
         &self,
         path: &std::path::Path,
         descriptor: &walgit_proto::v1::PackRef,
         classification: crate::PackClassification,
+        inputs: &[String],
     ) -> Result<u64, WalError> {
         let checksum = gix_hash::ObjectId::from_hex(descriptor.checksum.as_bytes())
             .map_err(|e| WalError::Invalid(format!("output checksum: {e}")))?;
@@ -1823,8 +1825,16 @@ impl RepoHandle {
             history_of: (!descriptor.derived_from.is_empty())
                 .then(|| descriptor.derived_from.clone()),
         };
-        self.publish_compact_covering(info, Vec::new(), descriptor.tier, &classification, &[])
-            .await
+        crate::publish::publish_compact_classified(
+            self,
+            info,
+            Vec::new(),
+            descriptor.tier,
+            Some(&classification),
+            &[],
+            crate::publish::PackContents::Inputs(inputs),
+        )
+        .await
     }
 
     /// Whether the last known manifest wants a checkpoint, and why.

@@ -45,7 +45,7 @@ pub struct SegmentOutput {
 pub struct SegmentedInput {
     pub input: MaintenanceInput,
     pub outputs: Vec<SegmentOutput>,
-    /// Disk-backed exact input object inventory, useful for final seal checks.
+    /// Disk-backed exact object inventory of the outputs, useful for final seal checks.
     pub inventory: PathBuf,
 }
 
@@ -134,8 +134,11 @@ fn plan_blocking(
         append_index(&path, &input, &mut indexed)?;
     }
     indexed.flush()?;
-    let inventory = work.join("indexed.sorted");
+    let mut inventory = work.join("indexed.sorted");
     sort(&raw, &inventory, &work, resources)?;
+    if !input.deleted.is_empty() {
+        inventory = without_deleted(&inventory, &input.deleted, &work)?;
+    }
     let all_raw = work.join("all-indexed.raw");
     let mut all = BufWriter::new(File::create(&all_raw)?);
     for descriptor in &input.packs {
@@ -622,6 +625,29 @@ fn drop_permitted(printed: &Path, raw: &Path, absent: &AbsentSet) -> Result<(), 
     }
     out.flush()?;
     Ok(())
+}
+
+/// The inventory without the deleted blobs. `finish` compares the outputs with it, so exactly
+/// these blobs are absent from them.
+fn without_deleted(
+    inventory: &Path,
+    deleted: &AbsentSet,
+    work: &Path,
+) -> Result<PathBuf, GitError> {
+    let list = work.join("deleted.sorted");
+    let mut out = BufWriter::new(File::create(&list)?);
+    for id in deleted.as_slice() {
+        writeln!(out, "{id}")?;
+    }
+    out.flush()?;
+    let unknown = work.join("deleted.unknown");
+    difference(&list, inventory, &unknown, work)?;
+    if std::fs::metadata(unknown)?.len() != 0 {
+        return Err(invalid("a deleted object is not in the selected inputs"));
+    }
+    let kept = work.join("kept.sorted");
+    difference(inventory, &list, &kept, work)?;
+    Ok(kept)
 }
 
 /// Merge a sorted path-hint inventory with sorted selected OIDs, keeping one

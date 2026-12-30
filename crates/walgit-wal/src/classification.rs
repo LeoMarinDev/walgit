@@ -398,6 +398,9 @@ impl RepoHandle {
     /// one time, because packs are immutable and each attempt compares the
     /// descriptors of the inputs and outputs. Before each CAS attempt, it checks
     /// all current tips against the packs that this attempt leaves live.
+    ///
+    /// With `delete`, the outputs lose exactly its blobs. Each attempt then also tests the
+    /// marks and the needs. `WalError::StateChanged` means that the plan is too old.
     pub async fn seal_pack_replacement(
         &self,
         captured: &crate::PublicationView,
@@ -405,6 +408,7 @@ impl RepoHandle {
         outputs: &[PackRef],
         snapshots: &[CoverageSnapshot],
         lease: &tokio::sync::Mutex<walgit_store::coord::LeaseGuard>,
+        delete: Option<&crate::ContentDelete>,
     ) -> Result<u64, WalError> {
         use crate::publish::{
             ClaimOutcome, claim_log_slot, drop_own_slot, resolve_refused_cas, sweep_burned,
@@ -434,7 +438,11 @@ impl RepoHandle {
             .filter(|id| !output_ids.contains(id))
             .cloned()
             .collect();
-        let mut inventory = crate::closure::ReplacementInventory::new(inputs, outputs);
+        let mut inventory = crate::closure::ReplacementInventory::new(
+            inputs,
+            outputs,
+            delete.map(crate::ContentDelete::ids).unwrap_or_default(),
+        );
         for attempt in 0..self.cfg.wal.cas_max_retries {
             lease
                 .lock()
@@ -443,7 +451,8 @@ impl RepoHandle {
                 .await?;
             // From here to the claim, one push of this host is sufficient to
             // lose the attempt. The guard goes away at the end of each attempt.
-            let gate = if attempt + 1 >= FIRST_GATED_ATTEMPT {
+            // A delete can wait for the next pass, so no push waits for it.
+            let gate = if delete.is_none() && attempt + 1 >= FIRST_GATED_ATTEMPT {
                 Some(self.publish_gate.lock().await)
             } else {
                 None
@@ -521,6 +530,13 @@ impl RepoHandle {
             inventory = inventory
                 .verify(self, &current, &updated, &view.refs)
                 .await?;
+            let files = match delete {
+                Some(delete) => {
+                    delete.expire(&mut updated, &inventory.holders()?);
+                    Some(delete.prepare(self, &current, &view.refs).await?)
+                }
+                None => None,
+            };
             let at = time::now();
             let slot =
                 match claim_log_slot(&self.store, &self.storage_id, current.head_seq, |seq| {
@@ -552,6 +568,9 @@ impl RepoHandle {
             }
             updated.head_seq = seq;
             updated.revision += 1;
+            if let Some(files) = &files {
+                files.name_in(&mut updated, seq);
+            }
             updated.updated_at = Some(at);
             updated.writer = crate::handle::instance_id();
             updated.log_segments.push(LogSegmentRef {
@@ -590,6 +609,9 @@ impl RepoHandle {
                 },
             };
             if let Some((committed, version)) = committed {
+                if let Some(files) = &files {
+                    files.published(self, seq);
+                }
                 let guard = self.lock_sync().await;
                 let applied = self.state.lock().applied_seq;
                 if committed.head_seq > seq

@@ -37,7 +37,7 @@ Maintenance safety models do not prove eventual scheduling, repair deadlines or 
 | C6c | Granted filters preserve on-demand access to reachable omitted objects. |
 | C7/C8 | Uncommitted candidates confer no serving authority; receipts distinguish committed, rejected and unknown outcomes. |
 | C9 | Ambiguous forwarding never causes local replay; duplicate no-op requests publish no new entry. |
-| C10a/C10b | Maintenance preserves objects and active historical reads. Issued URI records and bytes have no arbitrary expiry or cap. |
+| C10a/C10b | Maintenance preserves objects and active historical reads, except contents that `delete-unused` deletes (D80). Issued URI records and bytes have no arbitrary expiry or cap; only a pack with a deleted content has an end time (D78). |
 | C15/C16 | Conditional termination and eventual folding require the stated fairness and finite-workload assumptions. |
 | B2 | Each CAS retry derives evidence from its newly captured basis. |
 | B5/B6 | Immutable identity is exact; multi-read operations never combine generations. |
@@ -52,7 +52,8 @@ within a bounded deadline; this control does not demonstrate a new Rust defect.
 WALCheckpoint assumes contiguous segments. Its `SegAtMin` equality is stronger than the concrete rules for
 burned sequence gaps and genesis and must not be copied into runtime validation. Segmented packs also invalidate
 an at-most-one-base invariant. ClosureProvenance and PackReplacement include hypothetical pruning mutations;
-public maintenance is conserving and exposes no pruning mode.
+public maintenance is conserving, except for the unit `delete-unused` (D80). No model covers this unit; its evidence is
+`crates/walgit-server/tests/unused_contents.rs` and the simulation in `crates/walgit-server/tests/sim.rs`.
 
 ## Model-to-code map
 

@@ -1,10 +1,11 @@
 //! Exact indexed inventory checks. Local readability and retired membership are
 //! not publication evidence. Callers bind these mappings to their CAS snapshot.
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use gix_hash::ObjectId;
+use walgit_git::AbsentSet;
 use walgit_git::stop::task_failed;
 use walgit_proto::v1::{Manifest, PackRef, RefSnapshot};
 
@@ -68,18 +69,21 @@ pub(crate) struct ReplacementInventory {
     outputs: Vec<String>,
     /// The validated indexes of the live packs of the last attempt.
     indexes: Vec<(PackRef, gix_pack::index::File)>,
-    /// The outputs have each object of the inputs.
+    /// The blobs that the outputs must not have. Empty for a replacement that loses nothing.
+    deleted: AbsentSet,
+    /// The outputs have each object of the inputs, without `deleted`.
     conserved: bool,
     /// The checksum of a pack that has the tip. It is evidence only while the result has this pack.
     covering: HashMap<ObjectId, String>,
 }
 
 impl ReplacementInventory {
-    pub(crate) fn new(inputs: &[String], outputs: &[PackRef]) -> Self {
+    pub(crate) fn new(inputs: &[String], outputs: &[PackRef], deleted: AbsentSet) -> Self {
         Self {
             inputs: inputs.to_vec(),
             outputs: outputs.iter().map(|p| p.checksum.clone()).collect(),
             indexes: Vec::new(),
+            deleted,
             conserved: false,
             covering: HashMap::new(),
         }
@@ -154,10 +158,28 @@ impl ReplacementInventory {
             .collect()
     }
 
-    /// Each object of the inputs must be in an output.
+    /// The packs of the last attempt that have a deleted blob. Another live pack with one is
+    /// newer than the plan, and the delete would not remove its blob.
+    pub(crate) fn holders(&self) -> Result<BTreeSet<String>, WalError> {
+        let mut holders = BTreeSet::new();
+        for (pack, index) in &self.indexes {
+            let ids = self.deleted.as_slice();
+            if !ids.iter().any(|id| index.lookup(id).is_some()) {
+                continue;
+            }
+            if !self.inputs.contains(&pack.checksum) {
+                return Err(WalError::StateChanged);
+            }
+            holders.insert(pack.checksum.clone());
+        }
+        Ok(holders)
+    }
+
+    /// Each object of the inputs must be in an output, or a deleted blob in none.
     fn check_conservation(&self, reporter: &Reporter) -> Result<(), WalError> {
         let mut output_objects = IndexUnion::new(self.indexes_of(&self.outputs)).peekable();
         let mut checked = 0u64;
+        let mut lost = 0;
         for oid in IndexUnion::new(self.indexes_of(&self.inputs)) {
             checked += 1;
             if checked.is_multiple_of(262_144) {
@@ -171,11 +193,24 @@ impl ReplacementInventory {
             while output_objects.peek().is_some_and(|next| *next < oid) {
                 output_objects.next();
             }
-            if output_objects.peek() != Some(&oid) {
+            let kept = output_objects.peek() == Some(&oid);
+            if self.deleted.contains(&oid) {
+                if kept {
+                    return Err(WalError::Invalid(format!(
+                        "replacement keeps deleted object {oid}"
+                    )));
+                }
+                lost += 1;
+            } else if !kept {
                 return Err(WalError::Invalid(format!(
                     "replacement loses indexed object {oid}"
                 )));
             }
+        }
+        if lost != self.deleted.len() {
+            return Err(WalError::Invalid(
+                "a deleted object is not in the replacement inputs".into(),
+            ));
         }
         reporter.bar(
             "Verifying replacement conservation",

@@ -20,8 +20,8 @@ use walgit_config::Config;
 use walgit_git::RepoId;
 use walgit_proto::keys;
 use walgit_server::{AppState, ops};
-use walgit_store::ObjectStoreExt;
 use walgit_store::fault::FaultStore;
+use walgit_store::{ObjectStore, ObjectStoreExt, PutMode};
 use walgit_wal::RepoHandle;
 
 const MAIN: &str = "refs/heads/main";
@@ -87,7 +87,7 @@ fn commit_on(dir: &Path, parent: &str, files: &[(&str, &str)]) -> String {
         std::fs::write(dir.join(name), format!("{text}\n")).unwrap();
     }
     git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", files[0].1]);
+    git(dir, &["commit", "-q", "-m", files[0].0]);
     git(dir, &["rev-parse", "HEAD"])
 }
 
@@ -132,6 +132,8 @@ fn tweak(c: &mut Config) {
     c.cache.mode = walgit_config::CacheMode::Disk;
     c.packs.frozen_coverage_target = 0.0;
     c.git.allow_any_sha1_in_want = true;
+    // No loop runs in these servers, so only `delete` uses this delay.
+    c.maintenance.unused_contents_delay = Duration::from_millis(1);
     c.content_fetch.private_hosts = vec!["127.0.0.1".into(), "localhost".into()];
 }
 
@@ -570,9 +572,14 @@ struct Host {
 }
 
 async fn second_host(front: &Front) -> Host {
+    second_host_with(front, |_| {}).await
+}
+
+async fn second_host_with(front: &Front, tweak: impl FnOnce(&mut Config)) -> Host {
     let cache = tempfile::tempdir().unwrap();
     let mut cfg = (*front.server.state.cfg).clone();
     cfg.cache.dir = cache.path().to_owned();
+    tweak(&mut cfg);
     let link = FaultStore::new(front.server.store.clone(), "second", 1);
     let state = step("state", AppState::new(Arc::new(cfg), link.clone())).await;
     let state = state.unwrap();
@@ -596,9 +603,19 @@ fn in_pair<A, B>(
     second: impl Future<Output = A>,
     first: impl Future<Output = B>,
 ) -> impl Future<Output = (A, B)> {
+    held_at(host, keys::MANIFEST, second, first)
+}
+
+/// `second` waits before its next write of a key with the text `key`.
+fn held_at<A, B>(
+    host: &Host,
+    key: &str,
+    second: impl Future<Output = A>,
+    first: impl Future<Output = B>,
+) -> impl Future<Output = (A, B)> {
     // The futures of a request are too large for the stack of a test.
     let (second, first) = (Box::pin(second), Box::pin(first));
-    let gate = host.link.gate_next("put", keys::MANIFEST);
+    let gate = host.link.gate_next("put", key);
     async move {
         let first = async {
             step("second writer at its CAS", gate.entered()).await;
@@ -986,4 +1003,663 @@ async fn the_marks_need_few_requests() {
         ("equal fetch", 6),
     ];
     assert_eq!(counts, expected);
+}
+
+/// Runs one batch, as the maintenance unit does.
+async fn delete(state: &Arc<AppState>) -> Result<Value, String> {
+    let id = RepoId::new("o", "r").unwrap();
+    let task = ops::start(state.clone(), id, "delete-unused", [].into()).await;
+    let task = task.ok().unwrap();
+    assert!(task.wait_done(Duration::from_mins(1)).await);
+    let done = task.outcome().unwrap();
+    done.map(|done| done.value.unwrap())
+        .map_err(|e| format!("{e:?}"))
+}
+
+impl Front {
+    /// The IDs in the packs of the store, by their index files.
+    async fn stored(&self, live_only: bool) -> BTreeSet<String> {
+        let store = self.handle.store();
+        let list = store.list("wal/", None);
+        let objects: Vec<_> = step("list", futures::TryStreamExt::try_collect(list))
+            .await
+            .unwrap();
+        self.sync().await;
+        let manifest = self.handle.manifest();
+        let mut stored = BTreeSet::new();
+        for object in objects {
+            let is_live = |p: &walgit_proto::v1::PackRef| object.key.contains(&p.checksum);
+            let left_out = live_only && !manifest.packs.iter().any(is_live);
+            if object.key.strip_suffix(".idx").is_none() || left_out {
+                continue;
+            }
+            let (_, bytes) = store.get_bytes(&object.key).await.unwrap().unwrap();
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&bytes).unwrap();
+            std::io::Seek::rewind(&mut file).unwrap();
+            let list = Command::new("git").arg("show-index").stdin(file).output();
+            let list = String::from_utf8(list.unwrap().stdout).unwrap();
+            let ids = list.lines().map(|line| line.split(' ').nth(1).unwrap());
+            stored.extend(ids.map(ToOwned::to_owned));
+        }
+        stored
+    }
+
+    /// The IDs of the record.
+    async fn absent(&self) -> BTreeSet<String> {
+        self.sync().await;
+        let record = self.handle.load_absent(&self.handle.manifest()).await;
+        let record = record.unwrap();
+        let ids = record.iter().flat_map(|r| r.blobs.as_slice());
+        ids.map(ToString::to_string).collect()
+    }
+
+    /// `main` needs only the contents of `c3`, and the others have a mark.
+    async fn with_marks(src: &Source) -> Self {
+        let front = Self::with_state(src).await;
+        front.mark(&[starts(MAIN, &src.c3, &[&src.c3])]).await;
+        assert_eq!(front.marks().await, unused(src));
+        front
+    }
+
+    /// Exactly `deleted` is absent, and no mark is left for it.
+    async fn check_deleted(&self, deleted: &BTreeSet<String>) {
+        assert_eq!(&self.absent().await, deleted);
+        assert!(self.stored(true).await.is_disjoint(deleted));
+        assert!(self.marks().await.is_disjoint(deleted));
+        self.check().await;
+    }
+}
+
+fn unused(src: &Source) -> BTreeSet<String> {
+    ids(&[&src.a1, &src.a2, &src.old1])
+}
+
+/// T1: a batch deletes the marked contents from the live packs. The commits and the trees
+/// stay, and no later maintenance brings a content back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_deletes_the_marked_contents() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let before = front.stored(true).await;
+    let done = delete(&front.server.state).await.unwrap();
+    assert_eq!(
+        (&done["result"], &done["objects"]),
+        (&json!("deleted"), &json!(3))
+    );
+    front.check_deleted(&unused(&src)).await;
+    let after = front.stored(true).await;
+    assert_eq!(&before - &after, unused(&src));
+    assert!(front.stored(false).await.is_superset(&unused(&src)));
+    assert!(!front.has(&src.a1) && front.has(&src.c1));
+
+    compact(&front.server.state).await;
+    front.check_deleted(&unused(&src)).await;
+    assert_eq!(front.stored(true).await, after);
+    // A second batch has no work.
+    let done = delete(&front.server.state).await.unwrap();
+    assert_eq!(done["result"], "not_due");
+}
+
+/// T10: a fetch and a push bring a deleted content back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_content_can_come_back() {
+    let src = source();
+    for by_fetch in [true, false] {
+        let front = Front::with_marks(&src).await;
+        delete(&front.server.state).await.unwrap();
+        if by_fetch {
+            front.fetch(OTHER, &src.c2, "", &src.c1).await.unwrap();
+        } else {
+            // Without a common commit, the client sends each content.
+            let tip = root(&src, &src.c1);
+            push(&src, &front.url(), &[&format!("{tip}:{OTHER}")])
+                .await
+                .unwrap();
+        }
+        let back = if by_fetch {
+            unused(&src)
+        } else {
+            ids(&[&src.a1, &src.old1])
+        };
+        assert_eq!(
+            front.absent().await,
+            &unused(&src) - &back,
+            "fetch: {by_fetch}"
+        );
+        assert!(front.stored(true).await.is_superset(&back));
+        front.check().await;
+    }
+}
+
+/// A commit without a parent that has the tree of `commit`.
+fn root(src: &Source, commit: &str) -> String {
+    let tree = format!("{commit}^{{tree}}");
+    git(src.dir.path(), &["commit-tree", &tree, "-m", "root"])
+}
+
+/// A batch of the second host that waits between its tests and its CAS. Its outputs are
+/// live before that.
+async fn batch_after<B>(host: &Host, first: impl Future<Output = B>) -> (Value, B) {
+    let batch = delete(&host.state);
+    let (done, first) = held_at(host, keys::ABSENT_DIR, batch, first).await;
+    (done.unwrap(), first)
+}
+
+/// C7: the push needs contents that the held batch would delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_before_the_seal_keeps_its_contents() {
+    let src = source();
+    let new = commit_on(src.dir.path(), &src.c2, &[("new.txt", "new")]);
+    for tip in [&src.c2, &new] {
+        let front = Front::with_marks(&src).await;
+        let host = second_host(&front).await;
+        let (url, spec) = (front.url(), format!("{tip}:{OTHER}"));
+        let (done, pushed) = batch_after(&host, push(&src, &url, &[&spec])).await;
+        pushed.unwrap();
+        assert_eq!(done["result"], "not_due", "{done}");
+        front.check_deleted(&ids(&[])).await;
+        assert!(front.stored(true).await.is_superset(&unused(&src)));
+    }
+}
+
+/// C8: the held push relies on contents that a batch deletes. It sends no object, or one
+/// commit without these contents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_after_the_seal_does_not_lose_a_content() {
+    let src = source();
+    let new = commit_on(src.dir.path(), &src.c2, &[("new.txt", "new")]);
+    for tip in [&src.c2, &new] {
+        let front = Front::with_marks(&src).await;
+        let host = second_host(&front).await;
+        let url = format!("{}/o/r.git", host.base);
+        let spec = format!("{tip}:{OTHER}");
+        let specs = [spec.as_str()];
+        let pushed = push(&src, &url, &specs);
+        let (pushed, done) = in_pair(&host, pushed, delete(&front.server.state)).await;
+        assert_eq!(done.unwrap()["objects"], 3);
+        let text = pushed.unwrap_err();
+        assert!(
+            text.contains("missing content for permitted paths"),
+            "{text}"
+        );
+        front.sync().await;
+        assert_eq!(front.ref_at(OTHER), None);
+        front.check_deleted(&unused(&src)).await;
+    }
+}
+
+/// C9: the held push sends contents that a batch deletes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_after_the_seal_brings_its_contents_back() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let host = second_host(&front).await;
+    let url = format!("{}/o/r.git", host.base);
+    let tip = root(&src, &src.c1);
+    let spec = format!("{tip}:{OTHER}");
+    let specs = [spec.as_str()];
+    let pushed = push(&src, &url, &specs);
+    let (pushed, done) = in_pair(&host, pushed, delete(&front.server.state)).await;
+    assert_eq!(done.unwrap()["objects"], 3);
+    pushed.unwrap();
+    front.check_deleted(&ids(&[&src.a2])).await;
+    assert_eq!(front.ref_at(OTHER), Some(tip));
+}
+
+/// C10: the fetch needs one of the contents that the held batch would delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_before_the_seal_keeps_its_contents() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let host = second_host(&front).await;
+    let fetched = front.fetch(OTHER, &src.c2, "", &src.c2);
+    let (done, fetched) = batch_after(&host, fetched).await;
+    fetched.unwrap();
+    assert_eq!(done["objects"], 2, "{done}");
+    front.check_deleted(&ids(&[&src.a1, &src.old1])).await;
+}
+
+/// C11: the held fetch relies on contents that a batch deletes, so it gets them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_after_the_seal_gets_its_contents() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let host = second_host(&front).await;
+    let body = fetch_body(&front, OTHER, &src.c2, "", &src.c1);
+    let fetched = post(&host.base, "content-fetch", &body);
+    let (fetched, done) = in_pair(&host, fetched, delete(&front.server.state)).await;
+    assert_eq!(done.unwrap()["objects"], 3);
+    fetched.unwrap();
+    front.check_deleted(&ids(&[])).await;
+}
+
+/// C12 and C15: only one batch or compaction runs, and a second batch has no work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_and_a_compaction_do_not_run_together() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let host = second_host(&front).await;
+    let others = async {
+        let second = delete(&front.server.state).await.unwrap();
+        let packs = front.handle.manifest().packs.clone();
+        // With `base`, a compaction waits for the lease.
+        let flags = [("force".to_owned(), "1".to_owned())];
+        let state = front.server.state.clone();
+        let id = RepoId::new("o", "r").unwrap();
+        let task = ops::start(state, id, "compact", flags.into()).await;
+        let task = task.ok().unwrap();
+        assert!(task.wait_done(Duration::from_mins(1)).await);
+        let refused = task.outcome().unwrap().unwrap();
+        assert!(format!("{refused:?}").contains("lease held"), "{refused:?}");
+        front.sync().await;
+        assert_eq!(front.handle.manifest().packs, packs, "no compaction ran");
+        second
+    };
+    let (done, second) = batch_after(&host, others).await;
+    assert_eq!(
+        (&done["objects"], &second["result"]),
+        (&json!(3), &json!("lease_held"))
+    );
+    let second = delete(&front.server.state).await.unwrap();
+    assert_eq!(second["result"], "not_due");
+    front.check_deleted(&unused(&src)).await;
+}
+
+/// C13: a request changes the range of `main`, so it needs one of the contents again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_before_the_seal_changes_the_batch() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let host = second_host(&front).await;
+    let refs = [starts(MAIN, &src.c3, &[&src.c2])];
+    let (done, _) = batch_after(&host, front.mark(&refs)).await;
+    assert_eq!(done["objects"], 2, "{done}");
+    front.check_deleted(&ids(&[&src.a1, &src.old1])).await;
+}
+
+/// C14: the held request found contents that a batch deletes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_after_the_seal_marks_no_absent_content() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let host = second_host(&front).await;
+    let body = mark_body(front.state().await, &[starts(MAIN, &src.c3, &[&src.c3])]);
+    let request = post(&host.base, "unused-contents", &body);
+    let (marked, done) = in_pair(&host, request, delete(&front.server.state)).await;
+    assert_eq!(done.unwrap()["objects"], 3);
+    assert_eq!(marked.unwrap()["marked"]["objects"], 0);
+    front.check_deleted(&unused(&src)).await;
+}
+
+/// C16: each of two pushes removes only its marks, and none comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_pushes_remove_the_marks_of_both() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let host = second_host(&front).await;
+    let (own, other) = (format!("{}/o/r.git", host.base), front.url());
+    let specs = [&src.c1, &src.c2].map(|c| root(&src, c));
+    let specs = [
+        format!("{}:{OTHER}", specs[0]),
+        format!("{}:{SIDE}", specs[1]),
+    ];
+    let (first, second) = ([specs[0].as_str()], [specs[1].as_str()]);
+    let pushes = (push(&src, &own, &first), push(&src, &other, &second));
+    let (first, second) = in_pair(&host, pushes.0, pushes.1).await;
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(front.marks().await, ids(&[]));
+    front.check().await;
+}
+
+/// C19: a change of a ref that needs no deleted content does not stop the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_continues_after_a_change_of_another_ref() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let kept = root(&src, &src.c3);
+    let url = front.url();
+    push(&src, &url, &[&format!("{kept}:{OTHER}")])
+        .await
+        .unwrap();
+    let host = second_host(&front).await;
+    let removed = format!(":{OTHER}");
+    let (done, pushed) = batch_after(&host, push(&src, &url, &[&removed])).await;
+    pushed.unwrap();
+    assert_eq!(done["objects"], 3, "{done}");
+    front.check_deleted(&unused(&src)).await;
+}
+
+/// C22: the held request keeps a range whose contents a batch deletes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_after_the_seal_cannot_keep_an_absent_content() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let host = second_host(&front).await;
+    let body = mark_body(front.state().await, &[starts(MAIN, &src.c3, &[&src.c1])]);
+    let request = post(&host.base, "unused-contents", &body);
+    let (marked, done) = in_pair(&host, request, delete(&front.server.state)).await;
+    assert_eq!(done.unwrap()["objects"], 3);
+    let (status, text) = marked.unwrap_err();
+    assert_eq!((status, code(&text)), (409, "content_absent"), "{text}");
+    front.check_deleted(&unused(&src)).await;
+}
+
+/// T9: a batch keeps the reason and the size of a content that was refused before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_keeps_the_refusals_of_the_record() {
+    let src = source();
+    let front = Front::with_state(&src).await;
+    let binary = commit_on(src.dir.path(), &src.c3, &[("b.bin", "\0binary")]);
+    push(&src, &front.remote, &[&format!("{binary}:{SIDE}")])
+        .await
+        .unwrap();
+    let host = second_host_with(&front, |c| c.contents.text_only = true).await;
+    let body = fetch_body(&front, SIDE, &binary, "", &binary);
+    post(&host.base, "content-fetch", &body).await.unwrap();
+    let refused = async || {
+        front.sync().await;
+        let record = front.handle.load_absent(&front.handle.manifest()).await;
+        record.unwrap().unwrap().refused.clone()
+    };
+    let before = refused().await;
+    assert_eq!(before.len(), 1);
+    let refs = [
+        starts(MAIN, &src.c3, &[&src.c3]),
+        starts(SIDE, &binary, &[&binary]),
+    ];
+    front.mark(&refs).await;
+    assert_eq!(delete(&host.state).await.unwrap()["objects"], 3);
+    assert_eq!(refused().await, before);
+    let absent = blob(src.dir.path(), &binary, "b.bin");
+    assert_eq!(front.absent().await, &unused(&src) | &ids(&[&absent]));
+}
+
+/// T13: after the second period, no object of the store and no cache has a deleted content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bytes_leave_the_store_and_an_idle_host() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let idle = second_host(&front).await;
+    let batch = second_host_with(&front, |c| {
+        c.maintenance.deleted_contents_retention = Duration::from_millis(1);
+    });
+    delete(&batch.await.state).await.unwrap();
+    let copy = open_quiet(&idle.state).await;
+    let has = |id: &str| {
+        let out = try_git(copy.local().path(), &["cat-file", "-e", id], "");
+        out.status.success()
+    };
+    assert!(has(&src.a1), "the idle host still has its old packs");
+    front.sync().await;
+    let report = front.handle.expire_packs().await.unwrap();
+    assert!(report.purged > 0 && report.remaining == 0);
+    assert!(front.stored(false).await.is_disjoint(&unused(&src)));
+    let waiting = step("pass", idle.state.registry.remove_ended_packs()).await;
+    assert_eq!(waiting.unwrap(), 0);
+    assert!(unused(&src).iter().all(|id| !has(id)));
+    front.check_deleted(&unused(&src)).await;
+}
+
+/// The handle without a sync.
+async fn open_quiet(state: &Arc<AppState>) -> Arc<RepoHandle> {
+    let id = RepoId::new("o", "r").unwrap();
+    step("open", state.registry.open(&id)).await.unwrap()
+}
+
+/// T14: a killed `git` ends the batch without a change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_git_process_deletes_nothing() {
+    let Some(hook) = git_script("a_stopped_git_process_deletes_nothing") else {
+        return;
+    };
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let before = front.manifest_bytes().await;
+    for arg in ["rev-list", "pack-objects"] {
+        for action in ["kill -KILL $$", "exit 1"] {
+            std::fs::write(&hook, on(arg, action)).unwrap();
+            let done = delete(&front.server.state).await;
+            std::fs::write(&hook, ":").unwrap();
+            assert!(done.is_err(), "{arg}: {done:?}");
+            assert_eq!(front.manifest_bytes().await, before, "{arg}");
+        }
+    }
+    delete(&front.server.state).await.unwrap();
+    front.check_deleted(&unused(&src)).await;
+}
+
+/// T15: more marks than one batch can delete need more batches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn several_batches_delete_all_marked_contents() {
+    let src = source();
+    let front = Front::with_state(&src).await;
+    front.fetch(SIDE, &src.s1, "", &src.s1).await.unwrap();
+    front.mark(&[starts(MAIN, &src.c3, &[&src.c3])]).await;
+    let all = &unused(&src) | &ids(&[&src.side1]);
+    assert_eq!(front.marks().await, all);
+    let host = second_host_with(&front, |c| {
+        c.maintenance.unused_batch_bytes = bytesize::ByteSize::b(1);
+    });
+    let host = host.await;
+    let mut batches = 0;
+    while delete(&host.state).await.unwrap()["result"] == "deleted" {
+        batches += 1;
+        let (marks, absent) = (front.marks().await, front.absent().await);
+        assert_eq!(&marks | &absent, all);
+        assert!(marks.is_disjoint(&absent));
+    }
+    assert!(batches > 1, "{batches}");
+    front.check_deleted(&all).await;
+}
+
+/// T24: a reader keeps a loose object that the record names, and a new reader never waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loose_object_goes_without_a_wait_for_a_reader() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    delete(&front.server.state).await.unwrap();
+    front.sync().await;
+    let text = src.dir.path().join("loose");
+    std::fs::write(&text, "a1\n").unwrap();
+    let args = ["hash-object", "-w", text.to_str().unwrap()];
+    assert_eq!(git(front.handle.local().path(), &args), src.a1);
+    let registry = &front.server.state.registry;
+
+    let reader = front.handle.sync_full().await.unwrap();
+    let pass = step("pass", registry.remove_ended_packs()).await;
+    assert_eq!(pass.unwrap(), 1);
+    assert!(front.has(&src.a1));
+    drop(step("new reader", front.handle.sync_full()).await.unwrap());
+    drop(reader);
+    let pass = step("pass", registry.remove_ended_packs()).await;
+    assert_eq!(pass.unwrap(), 0);
+    assert!(!front.has(&src.a1));
+}
+
+/// C18: an upstream has a ref that needs contents with a mark. The follow round is held, or
+/// it runs before the seal of a held batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_beside_a_batch_loses_no_content() {
+    let src = source();
+    for batch_first in [true, false] {
+        // A follow needs a repository without a record, so all refs come from pushes.
+        let front = front(&src).await;
+        for tip in [&src.c3, &root(&src, &src.c3)] {
+            let spec = format!("{tip}:{MAIN}");
+            push(&src, &front.url(), &[&spec]).await.unwrap();
+        }
+        front.mark(&[]).await;
+        assert_eq!(front.marks().await, unused(&src));
+        assert_eq!(front.handle.manifest().absent_blobs, None);
+        let spec = format!("{}:{OTHER}", src.c2);
+        push(&src, &front.remote, &[&spec]).await.unwrap();
+        let follows = second_host_with(&front, |c| {
+            c.server.roles = vec![walgit_config::Role::Serve, walgit_config::Role::Maintain];
+            c.upstream.git = Some(front.remote.clone());
+            c.upstream.follow = vec![OTHER.into()];
+        });
+        let follows = follows.await;
+        let round = walgit_server::follow::run_pass(&follows.state);
+        if batch_first {
+            let (round, done) = in_pair(&follows, round, delete(&front.server.state)).await;
+            assert_eq!(done.unwrap()["objects"], 3);
+            assert_eq!(round.unwrap().failed, 1);
+            front.sync().await;
+            assert_eq!(front.ref_at(OTHER), None);
+            front.check_deleted(&unused(&src)).await;
+        } else {
+            let host = second_host(&front).await;
+            let (done, round) = batch_after(&host, round).await;
+            assert_eq!(round.unwrap().published, 1);
+            assert_eq!(done["result"], "not_due", "{done}");
+            front.sync().await;
+            assert_eq!(front.ref_at(OTHER).as_ref(), Some(&src.c2));
+            front.check_deleted(&ids(&[])).await;
+        }
+    }
+}
+
+/// A batch that stops before each of its writes, or whose CAS gets no answer, gives the
+/// same result as a batch without a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_host_completes_a_stopped_batch() {
+    let src = source();
+    let whole = Front::with_marks(&src).await;
+    delete(&whole.server.state).await.unwrap();
+    let expected = whole.stored(true).await;
+    // The output, its publish, the record and the seal.
+    for writes in [
+        &["wal/"][..],
+        &[keys::MANIFEST],
+        &[keys::ABSENT_DIR],
+        &[keys::ABSENT_DIR, "log/"],
+        &[keys::ABSENT_DIR, keys::MANIFEST],
+    ] {
+        let front = Front::with_marks(&src).await;
+        let host = second_host(&front).await;
+        let mut gate = host.link.gate_next("put", writes[0]);
+        let id = RepoId::new("o", "r").unwrap();
+        let task = ops::start(host.state.clone(), id, "delete-unused", [].into()).await;
+        let task = task.ok().unwrap();
+        for (n, key) in writes.iter().enumerate() {
+            step(key, gate.entered()).await;
+            if let Some(next) = writes.get(n + 1) {
+                let next = host.link.gate_next("put", next);
+                gate.release();
+                gate = next;
+            }
+        }
+        assert!(task.interrupt());
+        assert!(task.wait_done(Duration::from_mins(1)).await);
+        assert_eq!(front.marks().await, unused(&src), "{writes:?}");
+        // The lease of a stopped host ends after its time.
+        let lease = keys::lease_key("compact");
+        front.handle.store().delete(&lease, None).await.unwrap();
+        delete(&front.server.state).await.unwrap();
+        front.check_deleted(&unused(&src)).await;
+        assert_eq!(front.stored(true).await, expected, "{writes:?}");
+    }
+}
+
+/// T9: a present content that the rule refuses later has no reason. A batch deletes it and
+/// keeps the reason of another content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_deletes_a_refused_content() {
+    let src = source();
+    let dir = src.dir.path();
+    let front = Front::with_state(&src).await;
+    let old = commit_on(dir, &src.c3, &[("b.bin", "\0binary")]);
+    let new = commit_on(dir, &old, &[("c.bin", "\0other")]);
+    let (present, absent) = (blob(dir, &old, "b.bin"), blob(dir, &new, "c.bin"));
+    let specs = [format!("{old}:{SIDE}"), format!("{new}:{OTHER}")];
+    push(&src, &front.remote, &[&specs[0], &specs[1]])
+        .await
+        .unwrap();
+    front.fetch(SIDE, &old, "", &old).await.unwrap();
+    let host = second_host_with(&front, |c| c.contents.text_only = true).await;
+    let body = fetch_body(&front, OTHER, &new, "", &new);
+    post(&host.base, "content-fetch", &body).await.unwrap();
+    assert!(front.stored(true).await.contains(&present));
+    let refused = async || {
+        front.sync().await;
+        let record = front.handle.load_absent(&front.handle.manifest()).await;
+        record.unwrap().unwrap().refused.clone()
+    };
+    let before = refused().await;
+    let names: Vec<_> = before.keys().map(ToString::to_string).collect();
+    assert_eq!(names, [absent.as_str()]);
+    let specs = [format!(":{SIDE}"), format!(":{OTHER}")];
+    push(&src, &front.url(), &[&specs[0], &specs[1]])
+        .await
+        .unwrap();
+    front.mark(&[starts(MAIN, &src.c3, &[&src.c1])]).await;
+    assert_eq!(front.marks().await, ids(&[&present]));
+    assert_eq!(delete(&host.state).await.unwrap()["objects"], 1);
+    assert_eq!(refused().await, before);
+    front.check_deleted(&ids(&[&present, &absent])).await;
+}
+
+/// T15: without space for the new packs, a batch changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_without_space_changes_nothing() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let changed = front.handle.change_manifest(|m| {
+        m.packs[0].pack_size = 1 << 60;
+        true
+    });
+    assert!(changed.await.unwrap());
+    let before = front.manifest_bytes().await;
+    let error = delete(&front.server.state).await.unwrap_err();
+    assert!(error.contains("no space for new packs"), "{error}");
+    assert_eq!(front.manifest_bytes().await, before);
+}
+
+/// A new local copy after a batch has no deleted content, and no error follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_local_copy_has_no_deleted_content() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    delete(&front.server.state).await.unwrap();
+    let id = RepoId::new("o", "r").unwrap();
+    let state = front.server.state.clone();
+    let task = ops::start(state, id, "rematerialize", [].into()).await;
+    let task = task.ok().unwrap();
+    assert!(task.wait_done(Duration::from_mins(1)).await);
+    task.outcome().unwrap().unwrap();
+    front.check_deleted(&unused(&src)).await;
+    assert!(unused(&src).iter().all(|id| !front.has(id)));
+}
+
+/// A batch does not start with a record or marks that it cannot read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_file_deletes_nothing() {
+    let src = source();
+    for of_marks in [true, false] {
+        let front = Front::with_marks(&src).await;
+        if !of_marks {
+            // The first batch writes a record. Then `a3` gets a mark.
+            delete(&front.server.state).await.unwrap();
+            let spec = format!("+{}:{MAIN}", root(&src, &src.s1));
+            push(&src, &front.url(), &[&spec]).await.unwrap();
+            front.mark(&[]).await;
+            assert!(!front.marks().await.is_empty());
+        }
+        let manifest = front.handle.manifest();
+        let key = if of_marks {
+            manifest.unused_blobs.as_ref().unwrap().key.clone()
+        } else {
+            manifest.absent_blobs.as_ref().unwrap().key.clone()
+        };
+        let store = front.handle.store();
+        let put = store.put_bytes(&key, b"damaged".to_vec(), PutMode::Overwrite);
+        step("damage", put).await.unwrap();
+        let before = front.manifest_bytes().await;
+        // The first host has the decoded files in memory.
+        let host = second_host(&front).await;
+        delete(&host.state).await.unwrap_err();
+        assert_eq!(front.manifest_bytes().await, before, "{of_marks}");
+    }
 }

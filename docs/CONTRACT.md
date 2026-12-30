@@ -389,6 +389,15 @@ impl RepoHandle {
   pub async fn change_manifest(&self, change: impl FnMut(&mut Manifest) -> bool) -> Result<bool, WalError>;
   /// A present `content_state` becomes the new revision. Returns false without a number. `base_revision` as above.
   pub async fn touch_content_state(&self, base_revision: u64) -> Result<bool, WalError>;
+  /// Removes the marks of `ids` from the marks that `captured` names. Returns false if the marks changed since then.
+  pub async fn drop_marks(&self, captured: &Manifest, ids: &AbsentSet) -> Result<bool, WalError>;
+  /// Replaces live packs with packs that have the same objects. With `delete`, the outputs lose exactly its blobs,
+  /// and the same CAS writes them into the record and removes their marks. StateChanged: the plan is too old.
+  pub async fn seal_pack_replacement(&self, captured: &PublicationView, inputs: &[String], outputs: &[PackRef],
+      snapshots: &[CoverageSnapshot], lease: &tokio::sync::Mutex<LeaseGuard>, delete: Option<&ContentDelete>)
+      -> Result<u64, WalError>;
+  /// The packs without a live entry and without an end time that have a blob of `absent` or no usable index.
+  pub async fn packs_to_expire(&self, manifest: &Manifest, absent: &AbsentSet) -> Result<BTreeSet<String>, WalError>;
   /// COMPACT entry: new pack (already local, e.g. from LocalRepo::repack) superseding `supersedes`.
   pub async fn publish_compact(&self, new_pack: PackInfo, supersedes: Vec<gix_hash::ObjectId>, tier: u32)
       -> Result<u64, WalError>;
@@ -413,6 +422,13 @@ pub struct AbsentUpdate; impl AbsentUpdate { pub fn new(base: &Manifest, record:
 pub struct MarkedSet;
 /// All blobs that no ref needs at the content state number `state`. An old mark keeps its time.
 pub struct MarkRequest { pub state: u64, pub unused: Arc<AbsentSet> }
+/// All that decides which contents the refs need: refs, ranges, paths and rule. `refs` are the refs of `manifest`.
+pub struct NeedsView; impl NeedsView {
+  pub async fn of(handle: &RepoHandle, manifest: &Manifest, refs: &Arc<RefSnapshot>) -> Result<Self, WalError>; }
+/// The blobs that a replacement loses, each with the time of its mark. `tested`: the state for which the caller
+/// proved that no ref needs them. `expire`: other packs that get the end time `delete_after`.
+pub struct ContentDelete { pub deleted: Arc<MarkedSet>, pub tested: Arc<NeedsView>, pub expire: BTreeSet<String>,
+                           pub delete_after: Timestamp }
 /// The marked contents that the changed refs of a publish need. The publisher removes these marks in its CAS.
 pub enum Needs { None, Ids(Arc<AbsentSet>), Unknown /* removes all marks */ }
 /// AbsentConflict: the record changed since that manifest. Nothing landed: sync, load, calculate again, retry.

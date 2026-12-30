@@ -154,7 +154,7 @@ impl EncodedRecord {
 
 impl AbsentRecord {
     /// Equal content gives equal bytes and thus an equal key.
-    fn encode(&self) -> Result<EncodedRecord, WalError> {
+    pub(crate) fn encode(&self) -> Result<EncodedRecord, WalError> {
         let invalid = |reason: String| WalError::Invalid(format!("absent-blob record: {reason}"));
         let mut record = self.clone();
         record.ranges.sort_by(|a, b| a.name.cmp(&b.name));

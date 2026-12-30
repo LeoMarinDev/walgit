@@ -19,6 +19,8 @@ pub struct MaintenanceInput {
     pub refs: RefSnapshot,
     /// Blobs that the captured view permits to be absent; empty unless the caller sets it.
     pub absent: Arc<AbsentSet>,
+    /// Blobs of the selected packs that no output gets; empty unless the caller sets it.
+    pub deleted: Arc<AbsentSet>,
     // Drop the repository handles before removing its attempt directory.
     attempt_dir: Option<tempfile::TempDir>,
     root: PathBuf,
@@ -119,6 +121,7 @@ pub async fn reopen(
             packs,
             refs,
             absent: Arc::default(),
+            deleted: Arc::default(),
             root,
             attempt_dir: None,
             lock,
@@ -321,6 +324,7 @@ fn prepare_blocking(
         packs,
         refs,
         absent: Arc::default(),
+        deleted: Arc::default(),
         root: attempt.path().to_path_buf(),
         attempt_dir: Some(attempt),
         lock,

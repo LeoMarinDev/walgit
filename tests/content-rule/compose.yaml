@@ -60,6 +60,9 @@ services:
     environment:
       <<: *server-env
       WALGIT__CONTENT_FETCH__PRIVATE_HOSTS: '["remote"]'
+      # Only the test starts a delete, so these times only have to be short.
+      WALGIT__MAINTENANCE__UNUSED_CONTENTS_DELAY: 1s
+      WALGIT__MAINTENANCE__DELETED_CONTENTS_RETENTION: 1s
     # Two names with a public and a private address, and a control with only a public
     # one. Compose sorts the addresses of a name as text, so 1.1.1.1 comes before
     # 10.255.255.1, and 8.8.8.8 after it. This network has no route to any of them.

@@ -7,14 +7,16 @@ use walgit_config::{Config, PackGroupConfig, PackGroupKind};
 use walgit_git::{ObjectFormat, RepoId};
 use walgit_proto::v1::{
     Checkpoint, CheckpointRef, Manifest, PackAudience, PackGroupCoverage, PackKind, PackRef, Ref,
-    RefSnapshot, RefTransaction, RefUpdate,
+    RefSnapshot, RefTransaction, RefUpdate, UnusedBlobs, UnusedBlobsRef, UnusedGroup,
 };
 use walgit_store::{
     ObjectStoreExt, PutMode,
     fault::{FaultPlan, FaultStore},
     memory::MemoryStore,
 };
-use walgit_wal::{CoverageSnapshot, PackClassification, Registry, RepoHandle};
+use walgit_wal::{
+    ContentDelete, CoverageSnapshot, MarkedSet, NeedsView, PackClassification, Registry, RepoHandle,
+};
 
 fn config(dir: &std::path::Path) -> Config {
     let mut cfg = Config::default();
@@ -221,7 +223,7 @@ async fn replacement_seal_requires_exact_outputs_and_keeps_inputs_until_success(
     let mut wrong = output.clone();
     wrong.idx_size += 1;
     let error = h
-        .seal_pack_replacement(&captured, &inputs, &[wrong], &[], &lease)
+        .seal_pack_replacement(&captured, &inputs, &[wrong], &[], &lease, None)
         .await
         .unwrap_err();
     assert!(
@@ -248,6 +250,7 @@ async fn replacement_seal_requires_exact_outputs_and_keeps_inputs_until_success(
             std::slice::from_ref(&lossy),
             &[],
             &lease,
+            None,
         )
         .await
         .unwrap_err();
@@ -267,7 +270,7 @@ async fn replacement_seal_requires_exact_outputs_and_keeps_inputs_until_success(
     )
     .await;
     let error = h
-        .seal_pack_replacement(&captured, &inputs, &[output.clone()], &[], &lease)
+        .seal_pack_replacement(&captured, &inputs, &[output.clone()], &[], &lease, None)
         .await
         .unwrap_err();
     assert!(
@@ -277,7 +280,7 @@ async fn replacement_seal_requires_exact_outputs_and_keeps_inputs_until_success(
     assert!(h.manifest().retired_packs.is_empty());
     seed_next_refs(&store, &h, vec![]).await;
     let seq = h
-        .seal_pack_replacement(&captured, &inputs, &[output.clone()], &[], &lease)
+        .seal_pack_replacement(&captured, &inputs, &[output.clone()], &[], &lease, None)
         .await
         .unwrap();
     assert_eq!(h.manifest().packs, vec![output.clone(), lossy]);
@@ -288,7 +291,7 @@ async fn replacement_seal_requires_exact_outputs_and_keeps_inputs_until_success(
             .any(|p| p.checksum == input.checksum)
     );
     assert_eq!(
-        h.seal_pack_replacement(&captured, &inputs, &[output], &[], &lease)
+        h.seal_pack_replacement(&captured, &inputs, &[output], &[], &lease, None)
             .await
             .unwrap(),
         seq
@@ -352,6 +355,7 @@ async fn seal_under(
             std::slice::from_ref(&output),
             &[],
             &lease,
+            None,
         )
     );
     link.heal();
@@ -658,8 +662,17 @@ async fn land(
     tips: &[(&str, &str)],
     change: impl FnOnce(&mut Vec<PackRef>),
 ) {
+    land_manifest(store, tips, |manifest| change(&mut manifest.packs)).await;
+}
+
+/// As [`land`], but `change` edits the complete manifest.
+async fn land_manifest(
+    store: &Arc<MemoryStore>,
+    tips: &[(&str, &str)],
+    change: impl FnOnce(&mut Manifest),
+) {
     let mut manifest = committed_manifest(store).await;
-    change(&mut manifest.packs);
+    change(&mut manifest);
     // Without this object, a seal could claim the slot of this commit.
     let segment = walgit_proto::keys::log_segment_key(manifest.head_seq + 1);
     store
@@ -1250,4 +1263,351 @@ fn stored_ref_snapshots_do_not_block_a_worker() {
         assert_eq!(again.unwrap().key(), snapshot.key());
         assert_eq!([read, encode], [true; 2], "read, encode");
     });
+}
+
+/// Store marks for `ids`, each with its time in seconds, and return their descriptor.
+async fn put_marks(store: &Arc<MemoryStore>, ids: &[(&str, i64)]) -> UnusedBlobsRef {
+    let groups = ids.iter().map(|(id, seconds)| UnusedGroup {
+        unused_at: Some(at(*seconds)),
+        oids: oid(id).as_slice().to_vec().into(),
+    });
+    let marks = UnusedBlobs {
+        version: 1,
+        object_format: "sha1".into(),
+        groups: groups.collect(),
+    };
+    let bytes = marks.encode_to_vec();
+    let descriptor = UnusedBlobsRef {
+        key: walgit_proto::keys::unused_blobs_key(&bytes),
+        count: ids.len() as u64,
+        size: bytes.len() as u64,
+        marked_revision: 1,
+    };
+    let key = format!("{}{}", folder(store).await, descriptor.key);
+    store
+        .put_bytes(&key, bytes, PutMode::Overwrite)
+        .await
+        .unwrap();
+    descriptor
+}
+
+fn oid(id: &str) -> gix_hash::ObjectId {
+    id.parse().unwrap()
+}
+
+fn at(seconds: i64) -> prost_types::Timestamp {
+    prost_types::Timestamp { seconds, nanos: 0 }
+}
+
+/// The blob "conserved" of [`real_pack`].
+const CONSERVED: &str = "36bd89f6b9eaa8f9ac71d4793ad78a353c540695";
+
+/// The blob "new" of [`real_pack`].
+const NEW: &str = "3e5126c4e761fd09582fc517918a1601b218dff0";
+
+/// What [`delete_under`] leaves behind.
+struct Deleted {
+    store: Arc<MemoryStore>,
+    handle: Arc<RepoHandle>,
+    result: Result<u64, walgit_wal::WalError>,
+    /// The manifest directly before the last attempt.
+    foreign: Manifest,
+    input: String,
+    _cache: tempfile::TempDir,
+}
+
+/// Replace a pack with the blobs "conserved" and "tip" by a pack with `kept`, and delete `ids`.
+/// The marks of "tip" and "new" have the times 1 and 2. `during` takes the slot of the first
+/// attempt.
+async fn delete_under(
+    kept: &[&str],
+    ids: &[(&str, i64)],
+    during: Option<impl AsyncFnOnce(&Arc<MemoryStore>)>,
+) -> Deleted {
+    let limit = std::time::Duration::from_secs(20);
+    let store = MemoryStore::shared();
+    let dir = tempfile::tempdir().unwrap();
+    let link = FaultStore::new(store.clone(), "delete", 1);
+    let registry = Registry::new(link.clone(), Arc::new(config(dir.path())));
+    let h = registry.create(&id(), ObjectFormat::Sha1).await.unwrap();
+    h.publish_settings("", "test", "generation").await.unwrap();
+    let mut manifest = (*h.manifest()).clone();
+    let input = real_pack(&store, &["conserved", "tip"]).await;
+    let mut output = real_pack(&store, kept).await;
+    output.published_at = Some(walgit_proto::time::now());
+    output.pack_groups = vec!["_retained".into()];
+    output.audience = PackAudience::Retained as i32;
+    output.ref_policy = h.effective_config().refs.policy_identity();
+    manifest.packs = vec![input.clone()];
+    manifest.unused_blobs = Some(put_marks(&store, &[(TIP, 1), (NEW, 2)]).await);
+    manifest.revision += 1;
+    seed(&store, &manifest).await;
+    let captured = h.publication_view().await.unwrap();
+    let tested = NeedsView::of(&h, &captured.manifest, &captured.refs)
+        .await
+        .unwrap();
+    manifest.packs.push(output.clone());
+    manifest.revision += 1;
+    seed(&store, &manifest).await;
+    let lease = walgit_store::coord::try_acquire(
+        link.clone(),
+        "test-seal-lease",
+        "test",
+        "seal",
+        std::time::Duration::from_mins(1),
+    );
+    let lease = tokio::sync::Mutex::new(lease.await.unwrap().unwrap());
+    let delete = ContentDelete {
+        deleted: Arc::new(MarkedSet::new(
+            ids.iter().map(|(id, seconds)| (oid(id), at(*seconds))),
+        )),
+        tested: Arc::new(tested),
+        expire: std::collections::BTreeSet::new(),
+        delete_after: at(100),
+    };
+    let claim = during.is_some().then(|| link.gate_next("put", "/log/"));
+    let contend = async {
+        if let (Some(claim), Some(during)) = (claim, during) {
+            tokio::time::timeout(limit, claim.entered()).await.unwrap();
+            during(&store).await;
+            claim.release();
+        }
+        committed_manifest(&store).await
+    };
+    let inputs = std::slice::from_ref(&input.checksum);
+    let outputs = std::slice::from_ref(&output);
+    let (foreign, result) = futures::join!(
+        contend,
+        h.seal_pack_replacement(&captured, inputs, outputs, &[], &lease, Some(&delete)),
+    );
+    Deleted {
+        store,
+        handle: h,
+        result,
+        foreign,
+        input: input.checksum,
+        _cache: dir,
+    }
+}
+
+type NoRival = fn(&Arc<MemoryStore>) -> std::future::Ready<()>;
+
+/// One CAS retires the pack with its end time, names the blob in the record and removes its mark.
+/// Another commit without an effect on the needs only costs one attempt.
+#[tokio::test]
+async fn a_delete_commits_the_packs_the_record_and_the_marks() {
+    let deleted = delete_under(
+        &["conserved"],
+        &[(TIP, 1)],
+        Some(async |store: &Arc<MemoryStore>| {
+            let pack = real_pack(store, &["other"]).await;
+            land(store, &[], |packs| packs.push(pack)).await;
+        }),
+    )
+    .await;
+    let seq = deleted.result.unwrap();
+    let committed = committed_manifest(&deleted.store).await;
+    assert_eq!(committed.head_seq, seq);
+    let retired = &committed.retired_packs;
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].checksum, deleted.input);
+    assert_eq!(retired[0].delete_after, Some(at(100)));
+    let record = committed.absent_blobs.as_ref().unwrap();
+    assert_eq!(record.deleted_revision, committed.revision);
+    let record = deleted.handle.load_absent(&committed).await.unwrap();
+    assert_eq!(record.unwrap().blobs.as_slice(), [oid(TIP)]);
+    let marks = deleted.handle.load_unused(&committed).await.unwrap();
+    assert_eq!(marks.unwrap().ids().collect::<Vec<_>>(), [oid(NEW)]);
+    assert_eq!(committed.unused_blobs.unwrap().marked_revision, 1);
+}
+
+/// The outputs lose exactly the blobs of the delete.
+#[tokio::test]
+async fn a_delete_refuses_another_loss() {
+    type Case = (
+        &'static [&'static str],
+        &'static [(&'static str, i64)],
+        &'static str,
+    );
+    let cases: [Case; 3] = [
+        (&["extra"], &[(TIP, 1)], "loses indexed object"),
+        (
+            &["conserved", "tip", "extra"],
+            &[(TIP, 1)],
+            "keeps deleted object",
+        ),
+        (
+            &["conserved"],
+            &[(TIP, 1), (NEW, 2)],
+            "is not in the replacement inputs",
+        ),
+    ];
+    for (kept, ids, reason) in cases {
+        let deleted = delete_under(kept, ids, None::<NoRival>).await;
+        let error = deleted.result.unwrap_err().to_string();
+        assert!(error.contains(reason), "{reason}: {error}");
+        assert_eq!(committed_manifest(&deleted.store).await, deleted.foreign);
+    }
+}
+
+/// The commit that takes the slot of the first attempt makes the plan of the delete too old.
+#[tokio::test]
+async fn a_contended_delete_refuses_an_old_plan() {
+    for case in ["mark gone", "no marks", "mark time", "ref", "pack"] {
+        let deleted = delete_under(
+            &["conserved"],
+            &[(TIP, 1)],
+            Some(async |store: &Arc<MemoryStore>| {
+                let marks = match case {
+                    "mark gone" => Some(put_marks(store, &[(NEW, 2)]).await),
+                    "mark time" => Some(put_marks(store, &[(TIP, 3)]).await),
+                    "no marks" => None,
+                    _ => committed_manifest(store).await.unused_blobs,
+                };
+                let mut tips = Vec::new();
+                if case == "ref" {
+                    tips.push(("refs/heads/main", CONSERVED));
+                }
+                let pack = real_pack(store, &["tip", "other"]).await;
+                land_manifest(store, &tips, |manifest| {
+                    manifest.unused_blobs = marks;
+                    if case == "pack" {
+                        manifest.packs.push(pack);
+                    }
+                })
+                .await;
+            }),
+        )
+        .await;
+        let result = &deleted.result;
+        assert!(
+            matches!(result, Err(walgit_wal::WalError::StateChanged)),
+            "{case}: {result:?}"
+        );
+        let committed = committed_manifest(&deleted.store).await;
+        assert_eq!(committed, deleted.foreign, "{case}");
+    }
+}
+
+/// A stalled unit publishes its output after a delete retired its input. The output still has
+/// the deleted blob, so no attempt may make it live.
+#[tokio::test]
+async fn an_output_of_a_retired_input_never_becomes_live() {
+    for retired in [false, true] {
+        let store = MemoryStore::shared();
+        let dir = tempfile::tempdir().unwrap();
+        let link = FaultStore::new(store.clone(), "stalled", 1);
+        let registry = Registry::new(link.clone(), Arc::new(config(dir.path())));
+        let h = registry.create(&id(), ObjectFormat::Sha1).await.unwrap();
+        h.publish_settings("", "test", "generation").await.unwrap();
+        let input = real_pack(&store, &["conserved", "tip"]).await;
+        let kept = real_pack(&store, &["conserved"]).await;
+        let output = real_pack(&store, &["conserved", "tip", "extra"]).await;
+        land(&store, &[], |packs| packs.push(input.clone())).await;
+        drop(h.sync_refs().await.unwrap());
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch
+            .path()
+            .join(format!("pack-{}.pack", output.checksum));
+        for ext in ["pack", "idx"] {
+            let key = format!("{}wal/{}.{ext}", folder(&store).await, output.checksum);
+            let (_, bytes) = store.get_bytes(&key).await.unwrap().unwrap();
+            std::fs::write(path.with_extension(ext), bytes).unwrap();
+        }
+        let class = PackClassification::from_pack(&output);
+        let inputs = std::slice::from_ref(&input.checksum);
+        let claim = link.gate_next("put", "/log/");
+        let rival = async {
+            claim.entered().await;
+            land(&store, &[], |packs| {
+                if retired {
+                    *packs = vec![kept.clone()];
+                }
+            })
+            .await;
+            claim.release();
+        };
+        let publish = h.publish_prepared_pack(&path, &output, class, inputs);
+        let both = Box::pin(async { futures::join!(rival, publish) });
+        let limit = std::time::Duration::from_secs(20);
+        let ((), result) = tokio::time::timeout(limit, both).await.unwrap();
+        let live = committed_manifest(&store).await.packs;
+        let is_live = live.iter().any(|p| p.checksum == output.checksum);
+        assert_eq!(
+            (result.is_err(), is_live),
+            (retired, !retired),
+            "{result:?}"
+        );
+        if let Err(error) = result {
+            assert!(error.to_string().contains("input retired"), "{error}");
+        }
+    }
+}
+
+/// A stopped unit can leave a pack that no manifest names. It gets an end time only if it has
+/// an absent blob or no index, and a publish can still make it live.
+#[tokio::test]
+async fn an_unnamed_pack_with_an_absent_blob_gets_an_end_time() {
+    let deleted = delete_under(&["conserved"], &[(TIP, 1)], None::<NoRival>).await;
+    deleted.result.unwrap();
+    let (store, h) = (&deleted.store, &deleted.handle);
+    let holder = real_pack(store, &["tip", "other"]).await.checksum;
+    let clean = real_pack(store, &["other"]).await.checksum;
+    let no_index = "ab".repeat(20);
+    let key = walgit_proto::keys::pack_key(&no_index);
+    let body = walgit_store::PutBody::Bytes(b"part".to_vec().into());
+    let mode = walgit_store::PutMode::Create;
+    walgit_store::ObjectStore::put(h.store(), &key, body, mode.into())
+        .await
+        .unwrap();
+
+    let expected = std::collections::BTreeSet::from([holder.clone(), no_index]);
+    let absent = walgit_git::AbsentSet::from_unsorted(vec![oid(TIP)]);
+    let found = h.packs_to_expire(&h.manifest(), &absent).await.unwrap();
+    assert_eq!(found, expected);
+
+    // The input of the delete is past its end time, and the new entries are not.
+    let report = h.expire_packs().await.unwrap();
+    assert_eq!((report.purged, report.remaining), (1, 0));
+    let manifest = h.manifest();
+    let named: std::collections::BTreeSet<_> = manifest
+        .retired_packs
+        .iter()
+        .filter(|p| !p.deleted)
+        .map(|p| p.checksum.clone())
+        .collect();
+    assert_eq!(named, expected);
+    let now = std::time::SystemTime::now();
+    for pack in manifest.retired_packs.iter().filter(|p| !p.deleted) {
+        assert!(pack.delete_after.is_some() && !pack.is_expired(now));
+        assert!(!manifest.serves_pack(&pack.checksum, now), "never live");
+    }
+    assert!(!manifest.retired_packs.iter().any(|p| p.checksum == clean));
+
+    let revision = manifest.revision;
+    h.expire_packs().await.unwrap();
+    assert_eq!(h.manifest().revision, revision, "nothing to write");
+}
+
+/// The removal of a mark never touches marks that a later calculation wrote.
+#[tokio::test]
+async fn a_removed_mark_needs_the_marks_that_the_caller_read() {
+    let deleted = delete_under(&["conserved"], &[(TIP, 1)], None::<NoRival>).await;
+    deleted.result.unwrap();
+    let (store, h) = (&deleted.store, &deleted.handle);
+    let captured = h.manifest();
+    let one = walgit_git::AbsentSet::from_unsorted(vec![oid(NEW)]);
+    let none = walgit_git::AbsentSet::from_unsorted(vec![oid(CONSERVED)]);
+    assert!(!h.drop_marks(&captured, &none).await.unwrap());
+
+    let newer = put_marks(store, &[(NEW, 5)]).await;
+    land_manifest(store, &[], |m| m.unused_blobs = Some(newer.clone())).await;
+    assert!(!h.drop_marks(&captured, &one).await.unwrap());
+    assert_eq!(committed_manifest(store).await.unused_blobs, Some(newer));
+
+    let captured = h.manifest();
+    assert!(h.drop_marks(&captured, &one).await.unwrap());
+    let committed = committed_manifest(store).await;
+    assert_eq!(committed.unused_blobs, None);
+    assert_eq!(committed.content_state, captured.content_state);
 }

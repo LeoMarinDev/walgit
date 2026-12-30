@@ -701,6 +701,87 @@ mod absent_record_tests {
         let keys = stored_keys(&store).await;
         assert!(!keys.iter().any(|key| key.contains(".pack")), "{keys:?}");
     }
+
+    /// The import has all contents, but a delete can remove a marked one after the import read
+    /// the manifest. So marks that are newer than this read stop the import.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn marks_during_an_import_stop_it() {
+        use walgit_proto::v1::{UnusedBlobs, UnusedBlobsRef, UnusedGroup};
+
+        let src = tempfile::tempdir().unwrap();
+        git(src.path(), &["init", "-q", "-b", "main", "."]);
+        git(src.path(), &["config", "user.email", "t@t"]);
+        git(src.path(), &["config", "user.name", "T"]);
+        std::fs::write(src.path().join("a.txt"), "a").unwrap();
+        git(src.path(), &["add", "."]);
+        git(src.path(), &["commit", "-q", "-m", "c1"]);
+        git(src.path(), &["repack", "-adq"]);
+        // The ID of a blob with the text `a`.
+        let blob = hex::decode("2e65efe2a145dda7ee51d1741299f848e5bf752e").unwrap();
+
+        for reuse_packs in [false, true] {
+            let store = walgit_store::fault::FaultStore::new(
+                walgit_store::memory::MemoryStore::shared(),
+                "import",
+                1,
+            );
+            let id = walgit_git::RepoId::new("t", "marked").unwrap();
+            let config = || {
+                let cache = tempfile::tempdir().unwrap();
+                let mut cfg = Config::default();
+                cfg.cache.dir = cache.path().to_path_buf();
+                (Arc::new(cfg), cache)
+            };
+            let (other, _other_cache) = config();
+            let other = Registry::new(store.clone(), other);
+            let other = other.create(&id, ObjectFormat::Sha1).await.unwrap();
+
+            let (cfg, _cache) = config();
+            let gate = store.gate_next("put", "/log/");
+            let git_dir = resolve_git_dir(src.path()).unwrap();
+            let (shared, repo) = (store.clone(), id.clone());
+            let import = tokio::spawn(async move {
+                let format = ObjectFormat::Sha1;
+                import_into(shared, repo, git_dir, format, reuse_packs, vec![], &cfg).await
+            });
+            let limit = std::time::Duration::from_secs(30);
+            tokio::time::timeout(limit, gate.entered()).await.unwrap();
+
+            let marks = UnusedBlobs {
+                version: 1,
+                object_format: "sha1".into(),
+                groups: vec![UnusedGroup {
+                    unused_at: Some(std::time::SystemTime::now().into()),
+                    oids: blob.clone().into(),
+                }],
+            };
+            let bytes = marks.encode_to_vec();
+            let (key, size) = (keys::unused_blobs_key(&bytes), bytes.len() as u64);
+            let put = other.store().put_bytes(&key, bytes, PutMode::Create);
+            put.await.unwrap();
+            let change = |manifest: &mut Manifest| {
+                manifest.content_state = manifest.revision;
+                manifest.unused_blobs = Some(UnusedBlobsRef {
+                    key: key.clone(),
+                    count: 1,
+                    size,
+                    marked_revision: manifest.revision,
+                });
+                true
+            };
+            assert!(other.change_manifest(change).await.unwrap());
+            gate.release();
+
+            let error = import.await.unwrap().unwrap_err();
+            let error = error.downcast::<walgit_wal::WalError>().unwrap();
+            let is_conflict = matches!(error, walgit_wal::WalError::AbsentConflict);
+            assert!(is_conflict, "{reuse_packs}: {error}");
+            drop(other.sync_refs().await.unwrap());
+            let manifest = other.manifest();
+            assert!(manifest.packs.is_empty(), "{reuse_packs}");
+            assert!(manifest.unused_blobs.is_some(), "{reuse_packs}");
+        }
+    }
 }
 
 #[cfg(test)]

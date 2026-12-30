@@ -987,20 +987,7 @@ async fn run_unit(
     drop(synced);
     // A damaged record stops the unit here, before the copy of the packs.
     let absent = permitted(handle, &current.manifest).await?;
-    let cpu = std::thread::available_parallelism().map_or(1, usize::from);
-    let memory = if budget == 0 {
-        cfg.packs.segment_delta_window_memory.as_u64()
-    } else {
-        budget.saturating_sub(bytes.saturating_mul(3)).max(1)
-    };
-    let delta = cfg.packs.delta_budget(cpu, memory)?;
-    let resources = pack_segments::Resources {
-        sort_memory_bytes: sort_memory(memory),
-        delta_memory_bytes: delta
-            .window_memory_per_thread
-            .saturating_mul(delta.threads as u64),
-        threads: delta.threads,
-    };
+    let resources = resources(cfg, bytes)?;
     let tuning = format!(
         "{}\n{}:{}:{}",
         toml::to_string(&cfg.packs)?,
@@ -1220,47 +1207,17 @@ async fn run_unit(
         abort_after(handle, Phase::Step)?;
     }
     let finished = pack_segments::finish(physical).await?;
-    let mut outputs: BTreeMap<String, (PackRef, PathBuf)> = BTreeMap::new();
-    for output in &finished.outputs {
-        ensure!(
-            !output.exceeds_target || output.pack.object_count > 0,
-            "empty oversized output"
-        );
-        if output.exceeds_target {
-            log(format!(
-                "pack {} exceeds size target; Git may retain an indivisible oversized object",
-                output.pack.checksum
-            ));
-        }
-        let audience = match output.audience {
-            Some(walgit_config::PackGroupKind::Code) => PackAudience::Code,
-            Some(walgit_config::PackGroupKind::Meta) => PackAudience::Meta,
-            None => PackAudience::Retained,
-        };
-        let entry = outputs
-            .entry(output.pack.checksum.clone())
-            .or_insert_with(|| {
-                let mut pack = output.pack.clone();
-                pack.tier = journal.tier;
-                pack.audience = audience as i32;
-                pack.ref_policy.clone_from(&journal.policy);
-                pack.pack_groups.clear();
-                pack.group_coverages.clear();
-                pack.derived_from = if journal.global {
-                    String::new()
-                } else {
-                    journal.selected.first().cloned().unwrap_or_default()
-                };
-                (pack, output.path.clone())
-            });
-        if audience == PackAudience::Code {
-            entry.0.audience = PackAudience::Code as i32;
-        }
-        if !entry.0.pack_groups.contains(&output.group) {
-            entry.0.pack_groups.push(output.group.clone());
-            entry.0.pack_groups.sort();
-        }
-    }
+    let origin = if journal.global {
+        ""
+    } else {
+        journal.selected.first().map_or("", String::as_str)
+    };
+    let made = Made {
+        tier: journal.tier,
+        policy: &journal.policy,
+        origin,
+    };
+    let mut outputs = made.descriptors(&finished.outputs, log)?;
     if journal.global
         && cfg.git.commit_graph
         && let Some((pack, source)) = outputs
@@ -1318,7 +1275,10 @@ async fn run_unit(
             sealed.has_commit_graph = live.has_commit_graph;
         } else {
             let class = PackClassification::from_pack(pack);
-            handle.publish_prepared_pack(source, pack, class).await?;
+            let inputs = &journal.selected;
+            handle
+                .publish_prepared_pack(source, pack, class, inputs)
+                .await?;
             log(format!("committed additive pack {}", pack.checksum));
         }
         classes.push(sealed);
@@ -1359,7 +1319,7 @@ async fn run_unit(
     }
     lease.lock().await.heartbeat(cfg.packs.lease_ttl).await?;
     handle
-        .seal_pack_replacement(&captured, &journal.selected, &classes, &[], lease)
+        .seal_pack_replacement(&captured, &journal.selected, &classes, &[], lease, None)
         .await?;
     abort_after(handle, Phase::Sealed)?;
     for (checksum, rev, bitmap, graph) in unattached {
@@ -1391,6 +1351,81 @@ async fn run_unit(
         ));
     }
     Ok(Some(outcome))
+}
+
+/// The limits of the child processes, from what `bytes` of packs leave in the budget.
+pub(crate) fn resources(cfg: &Config, bytes: u64) -> anyhow::Result<pack_segments::Resources> {
+    let budget = cfg.cache_budget_bytes();
+    let cpu = std::thread::available_parallelism().map_or(1, usize::from);
+    let memory = if budget == 0 {
+        cfg.packs.segment_delta_window_memory.as_u64()
+    } else {
+        budget.saturating_sub(bytes.saturating_mul(3)).max(1)
+    };
+    let delta = cfg.packs.delta_budget(cpu, memory)?;
+    Ok(pack_segments::Resources {
+        sort_memory_bytes: sort_memory(memory),
+        delta_memory_bytes: delta
+            .window_memory_per_thread
+            .saturating_mul(delta.threads as u64),
+        threads: delta.threads,
+    })
+}
+
+/// What the descriptors of all outputs of one unit have in common.
+pub(crate) struct Made<'a> {
+    pub tier: u32,
+    pub policy: &'a str,
+    /// The first input, or empty for a whole cut.
+    pub origin: &'a str,
+}
+
+impl Made<'_> {
+    /// One descriptor and file for each checksum. Two families can give the same pack.
+    pub(crate) fn descriptors(
+        &self,
+        made: &[pack_segments::SegmentOutput],
+        log: Log<'_>,
+    ) -> anyhow::Result<BTreeMap<String, (PackRef, PathBuf)>> {
+        let mut outputs: BTreeMap<String, (PackRef, PathBuf)> = BTreeMap::new();
+        for output in made {
+            ensure!(
+                !output.exceeds_target || output.pack.object_count > 0,
+                "empty oversized output"
+            );
+            if output.exceeds_target {
+                log(format!(
+                    "pack {} exceeds size target; Git may retain an indivisible oversized object",
+                    output.pack.checksum
+                ));
+            }
+            let audience = match output.audience {
+                Some(walgit_config::PackGroupKind::Code) => PackAudience::Code,
+                Some(walgit_config::PackGroupKind::Meta) => PackAudience::Meta,
+                None => PackAudience::Retained,
+            };
+            let entry = outputs
+                .entry(output.pack.checksum.clone())
+                .or_insert_with(|| {
+                    let mut pack = output.pack.clone();
+                    pack.tier = self.tier;
+                    pack.audience = audience as i32;
+                    self.policy.clone_into(&mut pack.ref_policy);
+                    pack.pack_groups.clear();
+                    pack.group_coverages.clear();
+                    self.origin.clone_into(&mut pack.derived_from);
+                    (pack, output.path.clone())
+                });
+            if audience == PackAudience::Code {
+                entry.0.audience = PackAudience::Code as i32;
+            }
+            if !entry.0.pack_groups.contains(&output.group) {
+                entry.0.pack_groups.push(output.group.clone());
+                entry.0.pack_groups.sort();
+            }
+        }
+        Ok(outputs)
+    }
 }
 
 async fn repair_metadata(

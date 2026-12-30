@@ -906,6 +906,16 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Errors.** A part of the needed contents is never a result: each error of `git` and each limit ends the request
     with `incomplete`, and nothing changes. Answers and tasks have only numbers.
   - **Rejected.** A delete in the request: a content can return after a short time, for example with a force push back.
+- **D80 (2026-12-30): One CAS deletes a batch of unused contents.** The unit `delete-unused` takes marks that are
+  older than `maintenance.unused_contents_delay` and writes the packs that have these contents again without them. One
+  CAS retires the old packs with an end time (D78), writes the IDs into the absent-blob record and removes the marks.
+  - **Tests.** The unit calculates the needs of all refs again, also for a ref that the mark request did not name. Each
+    attempt of the CAS compares the marks, the refs, the ranges, the paths and the rule with those of the calculation.
+  - **Older writers.** `deleted_revision` of the record is the revision of the last delete and stays in each later
+    record. A publish with a pack and an older base, or without a base, gets a conflict and calculates again.
+  - **Stop.** Before the CAS, all contents are present and the marks stay. After it, the delete is complete. The unit has
+    no other state, so any host can start again. One batch writes about `maintenance.unused_batch_bytes`.
+  - **Rejected.** A second mark for the start of a delete: the delete has one commit point and needs no state before it.
 
 ## 5. Working rules
 

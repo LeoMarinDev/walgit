@@ -852,6 +852,48 @@ async fn group_walk_omits_only_named_absent_blobs() {
 }
 
 #[tokio::test]
+async fn outputs_lack_exactly_the_deleted_blobs() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut input, hole, deleted) = input_with_hole(root.path(), "delete").await;
+    let selected = vec![input.packs[0].checksum.clone()];
+    let index = |path: &Path| {
+        let index = gix_pack::index::File::at(path, gix_hash::Kind::Sha1).unwrap();
+        let ids = index.iter().map(|entry| entry.oid.to_string());
+        ids.collect::<std::collections::BTreeSet<_>>()
+    };
+    let name = format!("objects/pack/pack-{}.idx", selected[0]);
+    let mut expected = index(&input.repo.path().join(name));
+    assert!(expected.remove(&deleted));
+    // A kept tree names the deleted blob.
+    let ids = [&hole, &deleted].map(|id| gix_hash::ObjectId::from_hex(id.as_bytes()).unwrap());
+    input.absent = std::sync::Arc::new(AbsentSet::from_unsorted(ids.to_vec()));
+    input.deleted = set_of(&deleted);
+    let mut planned = plan(input, selected.clone(), RefsConfig::default(), resources())
+        .await
+        .unwrap();
+    for family in 0..planned.families.len() {
+        planned = step(planned, family, PacksConfig::default()).await.unwrap();
+    }
+    let finished = finish(planned).await.unwrap();
+    let mut found = std::collections::BTreeSet::new();
+    for output in &finished.outputs {
+        found.extend(index(&output.path.with_extension("idx")));
+    }
+    assert_eq!(found, expected);
+
+    let (mut input, _, _) = input_with_hole(root.path(), "unknown").await;
+    input.absent = set_of(&hole);
+    input.deleted = set_of(&hole);
+    let Err(error) = plan(input, selected, RefsConfig::default(), resources()).await else {
+        panic!("the inputs do not have the deleted blob");
+    };
+    assert!(
+        error.to_string().contains("not in the selected inputs"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn group_walk_without_absent_blobs_keeps_its_files() {
     let (_root, input, _, _) = fixture(ObjectFormat::Sha1).await;
     let selected = input.packs.iter().map(|p| p.checksum.clone()).collect();

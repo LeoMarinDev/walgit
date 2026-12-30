@@ -206,6 +206,13 @@ Anything long-running is a **task** with a unique id, discoverable per repo:
 * `POST …/ops/cancel-base` → ends the open request without a rebuild. A unit that
   already runs continues. The `value` is `{"cancelled": n}`, or
   `{"cancelled": null}` if no request is open.
+* `POST …/ops/delete-unused` → deletes one batch of the marked contents that are
+  older than `maintenance.unused_contents_delay`. The maintenance also does this.
+  The `value` is `{"result": "deleted", "objects": n, "packs": n,
+  "superseded": n}`, or a `result` of `not_due` or `lease_held`. A deleted
+  content gives the same answers as each other absent content.
+* `POST …/ops/expire-packs` → deletes the bytes of the retired packs whose end
+  time is over.
 * `POST …/content-fetch` (write permission) → starts a fetch and returns the
   same attach stream. An equal request attaches to the running fetch, also with
   another credential. A different request gets `409 fetch_running`.
@@ -218,7 +225,7 @@ ok?: bool, summary, progress?: {label,done,total?,unit,percent?},
 log_tail: [string], params?: {…}}`; `ok` absent = running. Kinds today:
 `materialize`, `remote-index`, `fsck`, `compact`, `base-rebuild`,
 `cancel-base`, `checkpoint`, `sync`, `rematerialize`, `content-fetch`,
-`unused-contents`. The `params` of an `unused-contents` are only `request` (a
+`unused-contents`, `delete-unused`, `expire-packs`. The `params` of an `unused-contents` are only `request` (a
 digest), `refs` (a number) and `dry_run`. The
 `params` of a `content-fetch` are only `request` (a digest without the
 credential), `remote` and `refs` (a number).

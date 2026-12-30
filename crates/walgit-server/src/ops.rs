@@ -136,6 +136,14 @@ pub const OPS: &[OpSpec] = &[
         mutating: true,
     },
     OpSpec {
+        id: "delete-unused",
+        label: "Delete unused contents",
+        description: "Write the packs again without the contents that no ref needed for \
+                      maintenance.unused_contents_delay. One batch for each run.",
+        params: &[],
+        mutating: true,
+    },
+    OpSpec {
         id: "sync",
         label: "Sync",
         description: "Revalidate the manifest and catch this instance's local copy up to the WAL head.",
@@ -753,6 +761,25 @@ async fn run(
                 serde_json::json!({ "purged": report.purged }),
             ))
         }
+        "delete-unused" => {
+            use crate::delete_unused::DeleteOutcome;
+            let outcome = crate::delete_unused::delete_unused(state, &handle, log);
+            let outcome = outcome.await.map_err(|e| format!("{e:#}"))?;
+            let summary = match &outcome {
+                DeleteOutcome::NotDue => "no unused content is old enough".to_string(),
+                DeleteOutcome::LeaseHeld => "another host has the lease".to_string(),
+                DeleteOutcome::NoSpace => return Err("the disk has no space for new packs".into()),
+                DeleteOutcome::Changed => {
+                    return Err("the repository changed; the next pass tries again".into());
+                }
+                DeleteOutcome::Deleted {
+                    objects,
+                    packs,
+                    superseded,
+                } => format!("{objects} contents deleted: {superseded} packs became {packs}"),
+            };
+            Ok((summary, serde_json::to_value(&outcome).unwrap_or_default()))
+        }
         "cancel-base" => {
             drop(handle.sync_refs().await.map_err(|e| e.to_string())?);
             let manifest = handle.manifest();
@@ -885,6 +912,64 @@ impl CompactOutcome {
     }
 }
 
+/// The lease of the units that replace packs, with its heartbeat. A cancelled operation drops
+/// it, which stops the heartbeat, so that the lease can expire.
+pub(crate) struct PackLease {
+    pub guard: Arc<tokio::sync::Mutex<walgit_store::coord::LeaseGuard>>,
+    heartbeat: Heartbeat,
+}
+
+struct Heartbeat(tokio::task::JoinHandle<()>);
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl PackLease {
+    /// None if another unit has the lease.
+    pub(crate) async fn acquire(
+        handle: &RepoHandle,
+        cfg: &walgit_config::Config,
+        purpose: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        let store: walgit_store::DynStore = Arc::new(handle.store().clone());
+        let Some(lease) = walgit_store::coord::try_acquire(
+            store,
+            &walgit_proto::keys::lease_key("compact"),
+            walgit_store::coord::instance_id(),
+            purpose,
+            cfg.packs.lease_ttl,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let guard = Arc::new(tokio::sync::Mutex::new(lease));
+        let heartbeat = Heartbeat(walgit_store::coord::LeaseGuard::spawn_heartbeat(
+            guard.clone(),
+            (cfg.packs.lease_ttl / 3).max(std::time::Duration::from_millis(1)),
+            cfg.packs.lease_ttl,
+        ));
+        Ok(Some(Self { guard, heartbeat }))
+    }
+
+    pub(crate) async fn release(self, log: Log<'_>) {
+        let Self {
+            guard,
+            mut heartbeat,
+        } = self;
+        heartbeat.0.abort();
+        let _ = (&mut heartbeat.0).await;
+        if let Ok(lease) = Arc::try_unwrap(guard)
+            && let Err(error) = lease.into_inner().release().await
+        {
+            log(format!("lease release failed: {error}"));
+        }
+    }
+}
+
 /// Run one desired-state pack unit under the repository lease. Planning reads
 /// validated committed settings before any bulk materialization.
 pub async fn compact_repo(
@@ -892,13 +977,6 @@ pub async fn compact_repo(
     req: CompactRequest,
     log: Log<'_>,
 ) -> anyhow::Result<CompactOutcome> {
-    // A cancelled operation must also stop its heartbeat so the lease can expire.
-    struct Heartbeat(tokio::task::JoinHandle<()>);
-    impl Drop for Heartbeat {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
     drop(handle.sync_refs().await?);
     let cfg = handle.validated_effective_config()?;
     anyhow::ensure!(
@@ -918,33 +996,12 @@ pub async fn compact_repo(
     {
         return Ok(not_triggered());
     }
-    let store: walgit_store::DynStore = Arc::new(handle.store().clone());
-    let Some(lease) = walgit_store::coord::try_acquire(
-        store,
-        &walgit_proto::keys::lease_key("compact"),
-        walgit_store::coord::instance_id(),
-        "pack lifecycle",
-        cfg.packs.lease_ttl,
-    )
-    .await?
-    else {
+    let Some(lease) = PackLease::acquire(handle, &cfg, "pack lifecycle").await? else {
         return Ok(CompactOutcome::LeaseHeld);
     };
-    let lease = Arc::new(tokio::sync::Mutex::new(lease));
-    let mut heartbeat = Heartbeat(walgit_store::coord::LeaseGuard::spawn_heartbeat(
-        lease.clone(),
-        (cfg.packs.lease_ttl / 3).max(std::time::Duration::from_millis(1)),
-        cfg.packs.lease_ttl,
-    ));
     log("lease acquired; running one isolated pack lifecycle unit".into());
-    let result = crate::pack_lifecycle::run(handle, &cfg, req.force, log, &lease).await;
-    heartbeat.0.abort();
-    let _ = (&mut heartbeat.0).await;
-    if let Ok(lease) = Arc::try_unwrap(lease)
-        && let Err(error) = lease.into_inner().release().await
-    {
-        log(format!("lease release failed: {error}"));
-    }
+    let result = crate::pack_lifecycle::run(handle, &cfg, req.force, log, &lease.guard).await;
+    lease.release(log).await;
     match result? {
         None => Ok(not_triggered()),
         Some(out) => {

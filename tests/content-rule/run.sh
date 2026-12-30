@@ -90,12 +90,14 @@ if sys.argv[1] == "manifest":
     r = one(m, 1001, None); r = r and list(fields(r))
     out = {"format": one(m, 1), "head": one(m, 4), "storage": t(one(m, 1003, b"")),
         "packs": sorted(t(one(list(fields(v)), 1)) for k, v in m if k == 8),
+        "state": one(m, 1006), "marks": one(m, 1007, None) is not None,
         "record": r and {"key": t(one(r, 1)), "count": one(r, 2), "size": one(r, 3), "seq": one(r, 4)}}
 else:
     n = 32 if one(m, 2) == b"sha256" else 20; o = one(m, 3, b"")
     out = {"oids": [o[i:i + n].hex() for i in range(0, len(o), n)], "paths": [t(v) for k, v in m if k == 5],
         "ranges": [[t(one(list(fields(v)), f, b"")) for f in (1, 2, 3, 4)] for k, v in m if k == 4]}
     out["bare"] = [t(one(r, 1)) for r in (list(fields(v)) for k, v in m if k == 4) if one(r, 5)]
+    out["more"] = [[t(s) for f, s in fields(v) if f == 6] for k, v in m if k == 4]
     out["version"] = one(m, 1); out["refused"] = {}
     for r in (list(fields(v)) for k, v in m if k == 6):
         out["refused"][out["oids"][one(r, 1)]] = [["", "too_large", "binary"][one(r, 2)], one(r, 3)]
@@ -736,6 +738,117 @@ remote_refs() {
 	echo "ok   remote refs: no secret, no process, no file"
 }
 
+# marks <repository>: the number of marked contents. mark <repository> <start>...: a request that keeps
+# main at c3 with these starts. The first request on a repository only writes a number.
+marks() { get "/$1/api/unused-contents" | sed '$d' | json 'd["marked"]["objects"]'; }
+mark() {
+	local r=$1 i state starts out; shift
+	starts=$(for i in "$@"; do echo "\"${ID[$i]}\""; done | paste -sd,)
+	for i in 1 2; do
+		state=$(get "/$r/api/unused-contents" | sed '$d' | json 'd["state"]')
+		out=$(AS=RULE_ADMIN_TOKEN task POST "/$r/api/unused-contents" --data-binary @- \
+			<<<"{\"state\":$state,\"dry_run\":false,\"refs\":[{\"name\":\"refs/heads/main\",\"sha\":\"${ID[c3]}\",\"starts\":[$starts]}]}")
+		[ "$(code <<<"$out")" = "409 state_changed" ] || break
+	done
+	[[ $out = result* ]] || fail "$r: mark: $out"
+}
+# Each object ID in a pack of the bucket, also in a retired one.
+in_store() {
+	local c dir; dir=$(folder "$1")
+	for c in $(in_service minio mc ls "local/wgproto/repos/$dir/wal/" | sed -n 's/.* \([0-9a-f]*\)\.idx$/\1/p'); do
+		object "$dir/wal/$c.idx" | git -C "$ROOT" show-index | cut -d' ' -f2
+	done | sort -u | xargs
+}
+# The delay is 1 s. The new packs have none of the marked contents.
+delete_unused() {
+	sleep 2
+	check "$1: delete" "$(op "$1" delete-unused | pick '(v["result"], v["objects"])')" "$2"
+}
+
+unused_contents() {
+	local r=o/unused url=$TLS/git/plain.git main=refs/heads/main gone i out
+	gone=$(ids =a1 =a2 =old1)
+	create $r
+	check "unused: fetch" "$(body $url $main "${ID[c3]}" "" "${ID[c1]}" | fetch $r | pick "$one")" "('updated', 6, 0)"
+	mark $r c3
+	check "unused: marks" "$(marks $r)" 3
+	check "unused: read a marked content" "$(raw $r "${ID[c1]}" a.txt)" $'a1\n\n200'
+	audit $r
+
+	# The need comes back, by a fetch and by a push. No content moves.
+	check "unused: fetch from c1" "$(body $url $main "${ID[c3]}" "${ID[c3]}" "${ID[c1]}" | fetch $r | pick 'v["blobs_fetched"]')" 0
+	check "unused: marks after the fetch" "$(marks $r)" 0
+	mark $r c3
+	client 'rm -rf /tmp/unused; git clone -q "$1" /tmp/unused
+		git -C /tmp/unused push -q "http://walgit:8080/$2.git" "$3:refs/heads/ws"' $HTTP/git/plain.git $r "${ID[c1]}"
+	check "unused: marks after the push" "$(marks $r)" 1
+	client 'git -C /tmp/unused push -q "http://walgit:8080/$1.git" :refs/heads/ws' $r
+
+	mark $r c3; delete_unused $r "('deleted', 3)"
+	check "unused: absent contents" "$(absent $r)" "$gone"
+	check "unused: marks after the delete" "$(marks $r)" 0
+	lacks "unused: live packs" "$(in_bucket $r | xargs)" "$gone"
+	check "unused: the tree stays" "$(status GET "/$r/api/tree/${ID[c1]}")" 200
+	audit $r; compact $r >/dev/null; audit $r
+	for i in $(seq 10); do
+		sleep 1; out=$(op $r expire-packs)
+		[[ $out != result* ]] || break
+	done
+	[[ $out = result* ]] || fail "unused: expire-packs: $out"
+	lacks "unused: all packs of the bucket" "$(in_store $r)" "$gone"
+	cold walgit cache
+	lacks "unused: new server" "$(blobs $r)" "$gone"
+	check "unused: read a deleted content" "$(status GET "/$r/api/blob/${ID[c1]}/a.txt")" 404
+
+	# The contents come back, by a fetch and by a push that sends them.
+	check "unused: fetch the deleted contents" "$(body $url $main "${ID[c3]}" "${ID[c3]}" "${ID[c1]}" | fetch $r | pick 'v["blobs_fetched"]')" 3
+	check "unused: no absent content" "$(absent $r)" ""
+	check "unused: read it again" "$(raw $r "${ID[c1]}" a.txt)" $'a1\n\n200'
+	mark $r c3; delete_unused $r "('deleted', 3)"
+	client 'rm -rf /tmp/o/unused' # the work tree of an earlier run
+	push_each $r 'echo a1 >sent.txt' refs/heads/sent >/dev/null
+	check "unused: absent contents after the push" "$(absent $r)" "$(ids =a2 =old1)"
+	contains "unused: content of the push" "$(blobs $r)" "$(ids =a1)"
+	audit $r; clean_cache
+}
+
+# The return with marks, a number and more than one start.
+return_marks() {
+	local r=o/return-marks url=$TLS/git/plain.git old=walgit-bare main=refs/heads/main kept names out tip
+	kept=$(ids =a2 =a3 =b3 =x1)
+	create $r
+	check "marks: fetch" "$(body $url $main "${ID[c3]}" "" "${ID[c1]}" | fetch $r | pick "$result")" updated
+	mark $r c3; delete_unused $r "('deleted', 3)"
+	check "marks: fetch from c2" "$(body $url $main "${ID[c3]}" "${ID[c3]}" "${ID[c2]}" | fetch $r | pick 'v["blobs_fetched"]')" 1
+	names=$(absent $r)
+	client 'rm -rf /tmp/o/return-marks'
+	push_each $r 'echo marked >marked.txt' refs/heads/ws >/dev/null
+	client 'git -C "/tmp/$1/1" push -q "http://walgit:8080/$1.git" :refs/heads/ws' $r
+	mark $r c2 c3
+	check "marks: manifest" "$(manifest $r | json '(d["state"] > 0, d["marks"])')" "(True, True)"
+	check "marks: record" "$(record $r | json '(d["version"], len(d["more"][0]))')" "(3, 1)"
+
+	out=$(downgrade_record $r --apply) || fail "marks: --apply: $out"
+	check "marks: manifest after the command" "$(manifest $r | json '(d["state"], d["marks"])')" "(0, False)"
+	check "marks: record after the command" "$(record $r | json '(d["version"], d["more"], d["ranges"][0][:3])')" \
+		"(1, [[]], ['$main', '${ID[c3]}', '${ID[c3]}'])"
+	check "marks: absent contents after the command" "$(absent $r)" "$names"
+	out=$(downgrade_record $r --apply) || fail "marks: second run: $out"
+	[[ $out = *"nothing to do"* ]] || fail "marks: second run: $out"
+
+	compose stop walgit >/dev/null 2>&1
+	cold $old cache-bare
+	SERVER=$old audit $r; SERVER=$old compact $r >/dev/null; SERVER=$old audit $r
+	tip=$(SERVER=$old client 'rm -rf /tmp/marks; git clone -q "$1" /tmp/marks; cd /tmp/marks; echo new >new.txt
+		git add .; git commit -qm new; git push -q "http://$SERVER:8080/$2.git" HEAD:refs/heads/ws; git rev-parse HEAD' $HTTP/git/plain.git $r)
+	contains "marks: push to the older image" "$(SERVER=$old refs $r | xargs)" "$tip"
+	SERVER=$old audit $r
+	compose rm -sf $old >/dev/null 2>&1
+	cold walgit cache
+	contains "marks: no lost content" "$(blobs $r)" "$kept"
+	audit $r; clean_cache
+}
+
 # accepted <token|key>: how many times the remote accepted this credential for contents or a connection.
 accepted() {
 	if [ "$1" = token ]; then
@@ -834,7 +947,7 @@ git_behavior() { compose exec -T client bash -s <"$HERE/git-behavior.sh"; }
 
 run_tests() {
 	fixture; git_behavior
-	first_fetch; maintenance; new_server; filtered_push; remote_refs; credential_fetch; rewritten_ref; contents_rule; return_refusals; return_bare
+	first_fetch; maintenance; new_server; filtered_push; remote_refs; credential_fetch; rewritten_ref; contents_rule; unused_contents; return_refusals; return_bare; return_marks
 	echo "ok   all tests"
 }
 

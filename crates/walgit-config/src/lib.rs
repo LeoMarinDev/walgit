@@ -463,7 +463,21 @@ pub struct MaintenanceConfig {
     /// use the pack must end in this time. Fixed at the delete. Host-only.
     #[serde(with = "humantime_serde")]
     pub deleted_contents_retention: Duration,
+    /// How long a content keeps its mark before the `delete-unused` unit deletes it. A push
+    /// or a fetch that needs the content in this time removes the mark. Host-only.
+    #[serde(with = "humantime_serde")]
+    pub unused_contents_delay: Duration,
+    /// The packs that one batch of the `delete-unused` unit writes again have about this
+    /// size. One content can force more. Host-only.
+    pub unused_batch_bytes: ByteSize,
 }
+
+/// Keys of `[maintenance]` that only the host file can set: they decide when contents go.
+const HOST_ONLY_MAINTENANCE: [&str; 3] = [
+    "deleted_contents_retention",
+    "unused_contents_delay",
+    "unused_batch_bytes",
+];
 
 /// D25: how the local cache is bounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -501,6 +515,8 @@ impl Default for MaintenanceConfig {
             fsck_interval: Duration::from_hours(168),
             follow_interval: Duration::from_secs(30),
             deleted_contents_retention: Duration::from_hours(24),
+            unused_contents_delay: Duration::from_hours(24),
+            unused_batch_bytes: ByteSize::gib(1),
         }
     }
 }
@@ -768,10 +784,12 @@ impl Config {
             );
         }
         if let Some(toml::Value::Table(m)) = overrides.get("maintenance") {
-            anyhow::ensure!(
-                !m.contains_key("deleted_contents_retention"),
-                "settings: maintenance.deleted_contents_retention is host-only"
-            );
+            for key in HOST_ONLY_MAINTENANCE {
+                anyhow::ensure!(
+                    !m.contains_key(key),
+                    "settings: maintenance.{key} is host-only"
+                );
+            }
         }
         let mut doc: toml::Table = toml::Table::try_from(self).context("serializing config")?;
         merge(&mut doc, &overrides);
@@ -782,7 +800,7 @@ impl Config {
     }
 
     /// The effective config a reader may see: only [`SETTINGS_SECTIONS`], and
-    /// never `upstream.token_env` or `maintenance.deleted_contents_retention` (host-only).
+    /// never `upstream.token_env` or a key of [`HOST_ONLY_MAINTENANCE`].
     pub fn public_settings_toml(&self) -> Result<String> {
         let mut doc: toml::Table = toml::Table::try_from(self).context("serializing config")?;
         doc.retain(|k, _| SETTINGS_SECTIONS.contains(&k));
@@ -790,7 +808,9 @@ impl Config {
             u.remove("token_env");
         }
         if let Some(toml::Value::Table(m)) = doc.get_mut("maintenance") {
-            m.remove("deleted_contents_retention");
+            for key in HOST_ONLY_MAINTENANCE {
+                m.remove(key);
+            }
         }
         toml::to_string_pretty(&doc).context("encoding settings")
     }
@@ -1143,6 +1163,14 @@ impl Config {
         anyhow::ensure!(
             !self.maintenance.deleted_contents_retention.is_zero(),
             "maintenance.deleted_contents_retention must be greater than 0"
+        );
+        anyhow::ensure!(
+            !self.maintenance.unused_contents_delay.is_zero(),
+            "maintenance.unused_contents_delay must be greater than 0"
+        );
+        anyhow::ensure!(
+            self.maintenance.unused_batch_bytes.as_u64() > 0,
+            "maintenance.unused_batch_bytes must be greater than 0"
         );
         anyhow::ensure!(!self.store.bucket.is_empty(), "store.bucket must be set");
         if let Some(p) = &self.policy.baseline {
@@ -1998,5 +2026,36 @@ impl ContentFetchConfig {
             "content_fetch.timeout must be greater than 0"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod host_only_maintenance {
+    use super::*;
+
+    #[test]
+    fn only_the_host_file_sets_the_keys() {
+        let cfg = Config::default();
+        let public = cfg.public_settings_toml().unwrap();
+        for (key, value) in [
+            ("deleted_contents_retention", "1h"),
+            ("unused_contents_delay", "1h"),
+            ("unused_batch_bytes", "1MiB"),
+        ] {
+            let text = format!("[maintenance]\n{key} = \"{value}\"\n");
+            let error = format!("{:#}", cfg.with_settings(&text).unwrap_err());
+            assert!(error.contains(&format!("{key} is host-only")), "{error}");
+            assert!(!public.contains(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn zero_is_an_error() {
+        let mut cfg = Config::default();
+        cfg.maintenance.unused_contents_delay = Duration::ZERO;
+        assert!(cfg.validate().is_err());
+        let mut cfg = Config::default();
+        cfg.maintenance.unused_batch_bytes = ByteSize::b(0);
+        assert!(cfg.validate().is_err());
     }
 }

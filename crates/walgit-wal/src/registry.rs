@@ -827,6 +827,11 @@ fn dir_size(path: &std::path::Path) -> u64 {
     walk(path, &mut std::collections::HashSet::new())
 }
 
+/// The free bytes of the filesystem that has `path`. `None` if the system does not tell it.
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    disk_usage(path).map(|(used, total)| total.saturating_sub(used))
+}
+
 /// (used, total) bytes of the filesystem holding `path` (statvfs).
 // statvfs's block fields are u32 on macOS and u64 on Linux, so `as u64` is the one spelling
 // that is lossless on both; `From` would be a useless conversion on Linux.
