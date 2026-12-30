@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use walgit_config::Config;
 use walgit_git::RepoId;
 use walgit_proto::keys;
+use walgit_server::maintain::Unit;
 use walgit_server::{AppState, ops};
 use walgit_store::fault::FaultStore;
 use walgit_store::{ObjectStore, ObjectStoreExt, PutMode};
@@ -1663,6 +1664,44 @@ async fn a_batch_without_space_changes_nothing() {
     let error = delete(&front.server.state).await.unwrap_err();
     assert!(error.contains("no space for new packs"), "{error}");
     assert_eq!(front.manifest_bytes().await, before);
+}
+
+/// A batch that fails in each pass must not stop the audit of its repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_batch_does_not_stop_the_audit() {
+    let src = source();
+    for damaged in [false, true] {
+        let front = Front::with_marks(&src).await;
+        // This host reads the packs before the damage.
+        let host = second_host_with(&front, |c| {
+            c.packs.enabled = false;
+            c.maintenance.checkpoints = false;
+        })
+        .await;
+        if damaged {
+            let marks = front.handle.manifest().unused_blobs.clone().unwrap();
+            let put = front
+                .handle
+                .store()
+                .put_bytes(&marks.key, "x", PutMode::Overwrite);
+            put.await.unwrap();
+        } else {
+            let changed = front.handle.change_manifest(|m| {
+                m.packs[0].pack_size = 1 << 60;
+                true
+            });
+            assert!(changed.await.unwrap());
+        }
+        let id = RepoId::new("o", "r").unwrap();
+        let unit = walgit_server::maintain::next_unit(&host.state, &id).await;
+        assert_eq!(unit.unwrap(), Unit::DeleteUnused, "damaged: {damaged}");
+        let pass = walgit_server::maintain::run_pass(&host.state);
+        let report = step("pass", pass).await.unwrap();
+        assert!(report.skipped > 0, "the batch did not fail: {report:?}");
+        let audit = front.handle.store().get_bytes(keys::FSCK).await.unwrap();
+        assert!(audit.is_some(), "no audit, damaged: {damaged}");
+        assert!(front.handle.manifest().unused_blobs.is_some());
+    }
 }
 
 /// A new local copy after a batch has no deleted content, and no error follows.

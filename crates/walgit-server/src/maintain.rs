@@ -133,6 +133,11 @@ pub fn host_name(state: &AppState) -> String {
 }
 
 pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Unit> {
+    plan_unit(state, id, true).await
+}
+
+/// `deletes` is false after a failed batch, so that the other units do not wait for it.
+async fn plan_unit(state: &Arc<AppState>, id: &RepoId, deletes: bool) -> anyhow::Result<Unit> {
     if !state.cfg.placement.maintains(id.owner(), id.name()) {
         return Ok(Unit::NotAssigned);
     }
@@ -193,11 +198,12 @@ pub async fn next_unit(state: &Arc<AppState>, id: &RepoId) -> anyhow::Result<Uni
     if compact && !yields {
         return Ok(Unit::Compact);
     }
-    if state.cfg.has_role(walgit_config::Role::Compact)
-        && handle.packs_fit()
-        && crate::delete_unused::due(&handle, &cfg, SystemTime::now()).await?
-    {
-        return Ok(Unit::DeleteUnused);
+    if deletes && state.cfg.has_role(walgit_config::Role::Compact) && handle.packs_fit() {
+        // Marks that are not readable make the batch fail, not the plan.
+        let due = crate::delete_unused::due(&handle, &cfg, SystemTime::now()).await;
+        if due.unwrap_or(true) {
+            return Ok(Unit::DeleteUnused);
+        }
     }
     let unit = match low_priority_unit(state, &handle, &cfg, fsck.as_ref()) {
         Unit::Idle => verify_unit(&handle, &cfg).await,
@@ -321,7 +327,7 @@ pub async fn run_pass(state: &Arc<AppState>) -> anyhow::Result<PassReport> {
             break;
         }
         report.repos += 1;
-        let unit = match next_unit(state, &id).await {
+        let mut unit = match next_unit(state, &id).await {
             Ok(u) => u,
             Err(e) => {
                 warn!(repo = %id, error = %e, "maintenance: planning failed");
@@ -336,7 +342,21 @@ pub async fn run_pass(state: &Arc<AppState>) -> anyhow::Result<PassReport> {
         if let Err(error) = use_turn(state, &id, &unit).await {
             warn!(repo = %id, %error, "maintenance: the turn of the unit is not stored");
         }
-        let done = run_unit(state, &id, &unit, &mut report).await;
+        let mut done = run_unit(state, &id, &unit, &mut report).await;
+        if !done && unit == Unit::DeleteUnused {
+            // Its marks stay due, so the units after it would wait in each pass.
+            match plan_unit(state, &id, false).await {
+                Ok(Unit::Idle | Unit::NotAssigned) => {}
+                Ok(next) => {
+                    if let Err(error) = use_turn(state, &id, &next).await {
+                        warn!(repo = %id, %error, "maintenance: the turn of the unit is not stored");
+                    }
+                    done = run_unit(state, &id, &next, &mut report).await;
+                    unit = next;
+                }
+                Err(error) => warn!(repo = %id, %error, "maintenance: planning failed"),
+            }
+        }
         // Damage in the store can make an audit or a compaction fail in each pass. The
         // check that finds this damage must not wait for them.
         let failed = !done && !matches!(unit, Unit::VerifyPacks(_));
