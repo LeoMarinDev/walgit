@@ -472,6 +472,9 @@ pub struct MaintenanceConfig {
     pub unused_batch_bytes: ByteSize,
 }
 
+/// An end time later than this has no use, and a much larger period has no end time at all.
+pub const MAX_DELETED_CONTENTS_RETENTION: Duration = Duration::from_hours(10 * 365 * 24);
+
 /// Keys of `[maintenance]` that only the host file can set: they decide when contents go.
 const HOST_ONLY_MAINTENANCE: [&str; 3] = [
     "deleted_contents_retention",
@@ -1163,6 +1166,10 @@ impl Config {
         anyhow::ensure!(
             !self.maintenance.deleted_contents_retention.is_zero(),
             "maintenance.deleted_contents_retention must be greater than 0"
+        );
+        anyhow::ensure!(
+            self.maintenance.deleted_contents_retention <= MAX_DELETED_CONTENTS_RETENTION,
+            "maintenance.deleted_contents_retention must be 87600h (10 years) or less"
         );
         anyhow::ensure!(
             !self.maintenance.unused_contents_delay.is_zero(),
@@ -2046,6 +2053,22 @@ mod host_only_maintenance {
             let error = format!("{:#}", cfg.with_settings(&text).unwrap_err());
             assert!(error.contains(&format!("{key} is host-only")), "{error}");
             assert!(!public.contains(key), "{key}");
+        }
+    }
+
+    /// The end time of a pack is the present time plus this period.
+    #[test]
+    fn the_period_of_deleted_contents_has_an_upper_limit() {
+        let mut cfg = Config::default();
+        cfg.maintenance.deleted_contents_retention = MAX_DELETED_CONTENTS_RETENTION;
+        cfg.validate().unwrap();
+        for period in [
+            MAX_DELETED_CONTENTS_RETENTION + Duration::from_secs(1),
+            Duration::from_secs(u64::MAX),
+        ] {
+            cfg.maintenance.deleted_contents_retention = period;
+            let error = cfg.validate().unwrap_err().to_string();
+            assert!(error.contains("deleted_contents_retention"), "{error}");
         }
     }
 

@@ -155,7 +155,7 @@ fsck_interval = "7d"              # lowest-priority unit: git fsck --connectivit
 follow_interval = "30s"           # upstream-follow loop (its own loop next to the priority loop): fetch each assigned repo's
                                   # `upstream.follow` refs from upstream.git and publish the delta as a push; 0 = off on this host
 deleted_contents_retention = "24h" # a retired pack with a deleted content stays in the bucket for this time, so that a
-                                  # running download can finish; must be > 0. Only this file can set it, not the repo settings
+                                  # running download can finish; must be > 0 and <= 87600h. Only this file can set it, not the repo settings
 unused_contents_delay = "24h"     # a content without a need keeps its mark for this time before the `delete-unused` unit deletes it;
                                   # must be > 0. Only this file can set it
 unused_batch_bytes = "1GiB"       # about the size of the packs that one batch of this unit writes again; must be > 0. Only this file
