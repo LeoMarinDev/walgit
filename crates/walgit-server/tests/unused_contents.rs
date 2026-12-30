@@ -511,6 +511,163 @@ async fn a_ref_that_loses_its_contents_leaves_those_of_another_ref() {
     assert!(kept.is_subset(&front.stored(true).await));
 }
 
+const POINTER: &str = "refs/tags/t";
+
+/// An annotated tag of `target`. No ref gets it.
+fn tag_of(dir: &Path, kind: &str, target: &str) -> String {
+    let who = "Test <test@example.invalid> 1700000000 +0000";
+    let text = format!("object {target}\ntype {kind}\ntag t\ntagger {who}\n\nt\n");
+    let made = try_git(dir, &["mktag"], &text);
+    assert!(made.status.success(), "{made:?}");
+    String::from_utf8(made.stdout).unwrap().trim().to_owned()
+}
+
+/// A blob that no commit has, and five objects that lead to it without a commit.
+fn pointers(src: &Source) -> (String, [(&'static str, String); 5]) {
+    let work = src.dir.path();
+    std::fs::write(work.join("only.txt"), "only\n").unwrap();
+    let only = git(work, &["hash-object", "-w", "only.txt"]);
+    let made = try_git(
+        work,
+        &["mktree"],
+        &format!("100644 blob {only}\tonly.txt\n"),
+    );
+    assert!(made.status.success(), "{made:?}");
+    let tree = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+    let tag = tag_of(work, "blob", &only);
+    let tips = [
+        ("tag of a tag", tag_of(work, "tag", &tag)),
+        ("tag of a blob", tag),
+        ("tag of a tree", tag_of(work, "tree", &tree)),
+        ("tree", tree),
+        ("blob", only.clone()),
+    ];
+    (only, tips)
+}
+
+/// Fetches only `POINTER` into an empty repository, so no other content has an effect.
+async fn fetch_pointer(url: String) -> Result<(), String> {
+    let run = tokio::task::spawn_blocking(move || {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "."]);
+        let spec = format!("{POINTER}:{POINTER}");
+        let args = ["fetch", "-q", "--no-tags", &url, &spec];
+        let done = try_git(dir.path(), &args, "");
+        let text = String::from_utf8_lossy(&done.stderr).into_owned();
+        if done.status.success() {
+            Ok(())
+        } else {
+            Err(text)
+        }
+    });
+    step("fetch the pointer", run).await.unwrap()
+}
+
+/// Moves `POINTER` to `tip`, then marks and deletes. Returns what is wrong after it.
+async fn lost_after_a_batch(front: &Front, src: &Source, tip: &str, only: &String) -> Vec<String> {
+    push(src, &front.url(), &[&format!("{tip}:{POINTER}")])
+        .await
+        .unwrap();
+    fetch_pointer(front.url()).await.unwrap();
+    front.mark(&[starts(MAIN, &src.c3, &[&src.c3])]).await;
+    let mut wrong = Vec::new();
+    if front.marks().await.contains(only) {
+        wrong.push("marked".to_owned());
+    }
+    // The batch also has another content, so it always has work.
+    if let Err(e) = delete(&front.server.state).await {
+        wrong.push(format!("batch: {e}"));
+    }
+    if front.stored(true).await.contains(&src.a1) {
+        wrong.push("the batch deleted nothing".to_owned());
+    }
+    if !front.stored(true).await.contains(only) {
+        wrong.push("deleted".to_owned());
+    }
+    if let Err(e) = fetch_pointer(front.url()).await {
+        wrong.push(format!("fetch: {e}"));
+    }
+    wrong
+}
+
+/// `main` has all contents, and `POINTER` is at `c3` without contents.
+async fn with_bare_pointer(src: &Source) -> Front {
+    let front = front(src).await;
+    push(src, &front.remote, &[&format!("{}:{POINTER}", src.c3)])
+        .await
+        .unwrap();
+    front.fetch(MAIN, &src.c3, "", &src.c1).await.unwrap();
+    let entry = json!({"name": POINTER, "sha": src.c3, "expected_old": "", "contents": false});
+    let body = json!({"remote": front.remote, "refs": [entry]});
+    let fetched = post(&front.server.base_url, "content-fetch", &body).await;
+    fetched.unwrap();
+    front
+}
+
+/// The target of a ref is never permitted to be absent, also if the ref had no contents
+/// before a push moved it to an object that is not a commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ref_without_contents_keeps_a_target_that_is_not_a_commit() {
+    let src = source();
+    let (only, tips) = pointers(&src);
+    let mut lost = Vec::new();
+    for (kind, tip) in &tips {
+        let front = with_bare_pointer(&src).await;
+        let wrong = lost_after_a_batch(&front, &src, tip, &only).await;
+        if !wrong.is_empty() {
+            lost.push((*kind, wrong));
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// The batch calculates the needs again, so also a wrong mark does not delete such a target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_keeps_a_target_that_is_not_a_commit() {
+    let src = source();
+    let (only, tips) = pointers(&src);
+    let mut lost = Vec::new();
+    for (kind, tip) in &tips {
+        let front = with_bare_pointer(&src).await;
+        front.mark(&[starts(MAIN, &src.c3, &[&src.c3])]).await;
+        push(&src, &front.url(), &[&format!("{tip}:{POINTER}")])
+            .await
+            .unwrap();
+        front.sync().await;
+        front.set_marks(&[(&only, 1), (&src.a1, 1)]).await;
+        let done = delete(&front.server.state).await;
+        let stored = front.stored(true).await;
+        let correct = stored.contains(&only) && !stored.contains(&src.a1);
+        if done.is_err() || !correct || fetch_pointer(front.url()).await.is_err() {
+            lost.push((*kind, done));
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// As above, but a mark request that does not name the ref removes its contents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ref_that_a_request_left_without_contents_keeps_a_later_blob() {
+    let src = source();
+    let (only, tips) = pointers(&src);
+    let mut lost = Vec::new();
+    for (kind, tip) in &tips {
+        let front = front(&src).await;
+        push(&src, &front.remote, &[&format!("{}:{POINTER}", src.c3)])
+            .await
+            .unwrap();
+        front.fetch(MAIN, &src.c3, "", &src.c1).await.unwrap();
+        front.fetch(POINTER, &src.c3, "", &src.c3).await.unwrap();
+        let answer = front.mark(&[keep(MAIN, &src.c3, "all")]).await;
+        assert_eq!(answer["refs_without_contents"], 1, "{answer}");
+        let wrong = lost_after_a_batch(&front, &src, tip, &only).await;
+        if !wrong.is_empty() {
+            lost.push((*kind, wrong));
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
 /// T11: `keep` for a branch and a tag, and a fetched ref without its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_named_ref_keeps_the_stated_contents() {

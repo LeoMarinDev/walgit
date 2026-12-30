@@ -576,14 +576,14 @@ fn new_ranges(
             continue;
         };
         let starts = match (part, commit) {
-            (None, _) => BTreeSet::new(),
-            (Some(KeptPart::Starts(starts)), _) => starts.clone(),
+            // A blob, a tree or a tag of one. Without a range, the ref keeps all.
+            (_, None) => continue,
+            (None, Some(_)) => BTreeSet::new(),
+            (Some(KeptPart::Starts(starts)), Some(_)) => starts.clone(),
             (Some(KeptPart::Keep(KeepBody::Commit)), Some(commit)) => BTreeSet::from([commit]),
             (Some(KeptPart::Keep(KeepBody::All)), Some(commit)) => {
                 root_commits(dir, &commit, stop)?.into_iter().collect()
             }
-            // A tag of a blob or a tree. Without a range, it keeps all.
-            (Some(KeptPart::Keep(_)), None) => continue,
         };
         let mut hex = starts.iter().map(ToString::to_string);
         let range = ContentRange {

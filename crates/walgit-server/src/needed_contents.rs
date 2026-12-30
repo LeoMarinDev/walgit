@@ -115,7 +115,7 @@ pub(crate) fn needed_contents(
     let mut complete = Vec::new();
     for ((tip, keep), commit) in refs.iter().zip(commits) {
         match (keep, commit) {
-            (Keep::Nothing, _) => {}
+            (Keep::Nothing, Some(_)) => {}
             (Keep::From(starts), Some(commit)) => {
                 let selected = select_contents(git_dir, starts, &commit, paths, stop)?;
                 needed.extend_from_slice(selected.required.as_slice());
@@ -126,8 +126,9 @@ pub(crate) fn needed_contents(
                     needed.extend_from_slice(tree.required.as_slice());
                 }
             }
-            // A range of a ref without a commit has no meaning. More contents are safe.
-            (Keep::All, _) | (Keep::From(_), None) => complete.push(*tip),
+            // A range of a ref without a commit has no meaning, and the target of a ref must
+            // never be absent.
+            (Keep::All, _) | (_, None) => complete.push(*tip),
         }
     }
     let objects = objects_of_tips(git_dir, &complete, &[], absent, stop)?;

@@ -860,6 +860,7 @@ The effect depends on the source of the ref:
 | From a content fetch | Named | Those of `starts` or `keep` |
 | From a content fetch | Not named | None. Its commits and trees stay |
 | Only from pushes | Named or not | All, because the repository can have the only copy |
+| To a blob, a tree or a tag of one | Named with `keep`, or not named | All contents of its target |
 
 With more than one start, a commit that is not after a start can be without
 contents, also if it is an ancestor of another start. The request also marks the

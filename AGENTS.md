@@ -538,10 +538,12 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   names an immutable `absent/<sha256>.pb` with the sorted blob IDs, the content ranges and an ordered path list.
   The manifest then has format version 1001, so a reader without this support refuses the repository instead of
   reporting false corruption. Field and version occur together or not at all; without them the bytes are those
-  of version 1. Commits, trees and ref targets are never permitted to be absent. Pack, refs and record land in
-  one manifest CAS. An update carries the key it was calculated from: if the key moved, also inside one group
-  commit, the request gets `AbsentConflict` and the caller calculates again. Each publish path removes from the
-  record the blobs that its new pack brings. `import --direct` and `wal add-pack` refuse such a repository.
+  of version 1. Commits, trees and ref targets are never permitted to be absent. The target
+  of an annotated tag, also through more tags, is a ref target. No delete takes a blob of a tree that a ref names (D80).
+  Pack, refs and record land in one manifest CAS. An update carries the key it was calculated from: if the key
+  moved, also inside one group commit, the request gets `AbsentConflict` and the caller calculates again. Each
+  publish path removes from the record the blobs that its new pack brings. `import --direct` and `wal add-pack`
+  refuse such a repository.
   A walk by path has no limit in the size of its input: ten trees can have a billion paths. Each such walk gets a
   `walgit_git::stop::StopSignal`, because the drop of a future does not end its `spawn_blocking` closure or the `git`
   that the closure started.
@@ -899,6 +901,8 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - The next fetch of a ref without an entry downloads its history again. Without step 2, the bytes of deleted contents
     can stay in the bucket.
   - A fetch skips a tag that does not lead to a commit, so such a tag does not stop the other refs.
+  - **Another target.** A push can move such a ref to a blob, a tree or a tag of one. The entry then has no effect, and
+    the ref keeps all contents of its target (D50). The next request for marks removes the entry.
   - **Rejected.** No entry for such a ref: each fetch then downloads the history again.
 - **D77 (2026-12-29): `POST /api/v1/remote-commits` tests commits at a remote and stores nothing.** A "no" needs a
   proof. Each other case is "unknown" with a reason.
@@ -927,6 +931,7 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   that no ref needs. A mark changes no read and deletes nothing. `web/API.md` has the request.
   - **Needs.** A ref with a range needs the contents of its range. A ref without a range needs its complete history,
     because the repository can have the only copy. A push that creates a deleted ref again removes its old range.
+    A ref that does not lead to a commit needs all contents of its target, also with a range or without contents.
   - **State number.** `content_state` changes with each ref, range and mark. The request names the number for which its
     list of refs is correct, and its CAS tests this number. A fetch with contents that changes no ref also changes it.
   - **Return of a content.** A push or a fetch removes the marks of the contents that its refs need, in its own CAS. If
