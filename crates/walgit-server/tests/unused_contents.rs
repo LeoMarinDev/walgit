@@ -467,6 +467,50 @@ async fn a_sent_content_with_a_mark_stays() {
     }
 }
 
+/// A ref with two starts becomes a ref without contents. It then needs nothing, but another
+/// ref keeps its own contents, also those that both had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ref_that_loses_its_contents_leaves_those_of_another_ref() {
+    let src = source();
+    let front = front(&src).await;
+    let work = src.dir.path();
+    git(work, &["checkout", "-q", "--detach", &src.c3]);
+    git(work, &["merge", "-q", "--no-edit", &src.s1]);
+    let merge = git(work, &["rev-parse", "HEAD"]);
+    push(&src, &front.remote, &[&format!("{merge}:{MAIN}")])
+        .await
+        .unwrap();
+    front.fetch(MAIN, &merge, "", &src.c1).await.unwrap();
+    front.fetch(SIDE, &src.s1, "", &src.s1).await.unwrap();
+    front
+        .mark(&[starts(MAIN, &merge, &[&src.c3, &src.s1])])
+        .await;
+    assert_eq!(front.marks().await, ids(&[&src.a2]));
+    let range = async || {
+        let record = front.handle.load_absent(&front.handle.manifest()).await;
+        let record = record.unwrap().unwrap();
+        let range = record.ranges.iter().find(|range| range.name == MAIN);
+        range.unwrap().clone()
+    };
+    assert_eq!(range().await.more_starts.len(), 1);
+
+    let entry = json!({"name": MAIN, "sha": merge, "expected_old": merge, "contents": false});
+    let body = json!({"remote": front.remote, "refs": [entry]});
+    let fetched = post(&front.server.base_url, "content-fetch", &body).await;
+    fetched.unwrap();
+    front.sync().await;
+    let bare = range().await;
+    assert!(bare.no_contents && bare.more_starts.is_empty(), "{bare:?}");
+
+    front.mark(&[starts(SIDE, &src.s1, &[&src.s1])]).await;
+    let unused = ids(&[&src.a2, &src.a3]);
+    assert_eq!(front.marks().await, unused);
+    delete(&front.server.state).await.unwrap();
+    front.check_deleted(&unused).await;
+    let kept = ids(&[&src.a1, &src.old1, &src.x1, &src.side1]);
+    assert!(kept.is_subset(&front.stored(true).await));
+}
+
 /// T11: `keep` for a branch and a tag, and a fetched ref without its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_named_ref_keeps_the_stated_contents() {

@@ -1519,6 +1519,38 @@ mod tests {
         assert!(handle.change_manifest(change).await.unwrap());
     }
 
+    /// One command removes a ref without contents, the second start of a range and the marks.
+    #[tokio::test]
+    async fn downgrade_record_changes_all_kinds_of_new_entries_together() {
+        let (store, host) = with_record(None).await;
+        let handle = host.open().await;
+        let refs = handle.local().refs().unwrap().refs;
+        let tip = ObjectId::from_hex(refs[0].oid.as_bytes()).unwrap();
+        let mut starts = range_of(&refs[0].name, Some(blob(6)), blob(8));
+        starts.more_starts = vec![blob(7).to_string()];
+        let mut record = absent_record(&[blob(EXCLUDED)]);
+        record.ranges = vec![
+            range_of("refs/heads/bare", None, blob(8)),
+            starts,
+            range_of("refs/heads/one", Some(blob(6)), blob(8)),
+        ];
+        publish_record(&handle, record.clone()).await;
+        add_marks(&handle).await;
+        assert_eq!(stored_record(&handle).await.0, 3);
+
+        let out = host.downgrade().await.unwrap();
+        assert!(out.contains("removed or changed 2 entries"), "{out}");
+        let cold = Host::new(store, ContentsConfig::default());
+        let manifest = cold.open().await.manifest();
+        assert_eq!((&manifest.unused_blobs, manifest.content_state), (&None, 0));
+        record.ranges = vec![
+            range_of(&refs[0].name, Some(tip), blob(8)),
+            range_of("refs/heads/one", Some(blob(6)), blob(8)),
+        ];
+        assert_eq!(stored_record(&*cold.open().await).await, (1, record));
+        assert!(host.downgrade().await.unwrap().contains("nothing to do"));
+    }
+
     #[tokio::test]
     async fn downgrade_record_removes_the_starts_the_marks_and_the_number() {
         let range = |name: &str, starts: &[u8]| ContentRange {
