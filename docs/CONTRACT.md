@@ -132,9 +132,10 @@ pub mod content_rule {  // which blobs a history must have. The functions block:
   }
   /// `required` and `excluded` are disjoint. `special` has the special files of both.
   pub struct Selection { pub required: AbsentSet, pub excluded: AbsentSet, pub special: SpecialFiles }
-  /// Blobs in the tree of `content_from` and in the trees of `content_from..tip`. Reads no blob.
+  /// Blobs in the tree of each start and in the trees of the commits of `tip` that no start leads from. A start
+  /// after another start adds nothing. Reads no blob.
   /// The walk is by path, and a few objects can have more paths than any walk can read: only `stop` limits it.
-  pub fn select_contents(git_dir: &Path, content_from: &ObjectId, tip: &ObjectId, paths: &PathList, stop: &StopSignal)
+  pub fn select_contents(git_dir: &Path, starts: &[ObjectId], tip: &ObjectId, paths: &PathList, stop: &StopSignal)
       -> Result<Selection, GitError>;
   /// The IDs that the repository and its alternates do not have. Never fetches.
   pub fn missing_contents(git_dir: &Path, ids: &AbsentSet, stop: &StopSignal) -> Result<AbsentSet, GitError>;

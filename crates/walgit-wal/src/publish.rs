@@ -972,7 +972,14 @@ async fn process_batch(
             let current = updated.unused_blobs.as_ref();
             updated.unused_blobs = marks.as_ref().map(|marks| marks.descriptor(current));
         }
-        if updated.content_state > 0 {
+        let mut accepted = batch.iter().zip(&verified).filter(|(_, v)| v.valid);
+        let clears = |req: &PublishRequest| {
+            let update = req.absent.as_ref();
+            update.is_some_and(crate::AbsentUpdate::clears_content_state)
+        };
+        if accepted.any(|(req, _)| clears(req)) {
+            updated.content_state = 0;
+        } else if updated.content_state > 0 {
             updated.content_state = updated.revision;
         }
 

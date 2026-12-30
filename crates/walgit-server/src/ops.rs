@@ -310,8 +310,9 @@ impl ContentCheck {
             let Some(tip) = refs.get(&range.name) else {
                 continue;
             };
-            let selected = id(&range.content_from)
-                .and_then(|from| select_contents(repo.path(), &from, &id(&tip)?, &paths, stop));
+            let starts: Result<Vec<_>, _> = range.starts().map(id).collect();
+            let selected = starts
+                .and_then(|starts| select_contents(repo.path(), &starts, &id(&tip)?, &paths, stop));
             match selected {
                 Ok(selection) => required.extend_from_slice(selection.required.as_slice()),
                 Err(e) => check.failures.push(format!(

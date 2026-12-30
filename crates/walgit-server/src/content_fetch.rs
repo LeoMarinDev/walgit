@@ -924,8 +924,8 @@ impl Fetch<'_> {
     }
 }
 
-/// A range whose required contents must be present: its first commit and its last commit.
-type Span = (ObjectId, ObjectId);
+/// A range whose required contents must be present: its starts and its last commit.
+type Span = (Vec<ObjectId>, ObjectId);
 
 /// What one attempt publishes.
 struct Ready {
@@ -1004,7 +1004,9 @@ impl Fetch<'_> {
         let wider = base.refused.values().any(|r| !rule.still_refuses(r));
 
         let named: HashSet<&str> = set.iter().map(|r| r.name.as_str()).collect();
-        let wanted = set.iter().filter_map(|r| Some((r.content_from?, r.sha)));
+        let wanted = set
+            .iter()
+            .filter_map(|r| Some((vec![r.content_from?], r.sha)));
         let wanted: Vec<Span> = wanted.collect();
         let mut checked = wanted.clone();
         // Only a new path list makes the contents of a range that stays necessary: another
@@ -1017,16 +1019,17 @@ impl Fetch<'_> {
             let Some(tip) = base.tips.get(&range.name) else {
                 continue;
             };
-            let from = parse_id(&range.content_from)?;
+            let from: Vec<_> = range.starts().map(parse_id).collect::<Result<_, _>>()?;
             let spans = if new_list {
                 &mut checked
             } else {
                 &mut examined
             };
-            spans.push((from, *tip));
             if range.remote == remote {
-                others.push([(from, parse_id(&range.fetched)?), (from, *tip)]);
+                let fetched = parse_id(&range.fetched)?;
+                others.push([(from.clone(), fetched), (from.clone(), *tip)]);
             }
+            spans.push((from, *tip));
         }
 
         self.reporter.notice("fetching contents");
@@ -1195,6 +1198,7 @@ impl Fetch<'_> {
             range.name.clone_from(&r.name);
             range.no_contents = r.content_from.is_none();
             range.content_from = r.content_from.map(|id| id.to_string()).unwrap_or_default();
+            range.more_starts.clear();
             if from_remote(&r.sha) || known.contains(&r.sha) {
                 range.fetched = r.sha.to_string();
                 self.req.remote.as_str().clone_into(&mut range.remote);

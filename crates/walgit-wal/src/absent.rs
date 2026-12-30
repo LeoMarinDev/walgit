@@ -53,6 +53,7 @@ pub struct AbsentUpdate {
     base_revision: u64,
     record: AbsentRecord,
     rule: Arc<ContentsConfig>,
+    clears_content_state: bool,
 }
 
 impl AbsentUpdate {
@@ -64,7 +65,22 @@ impl AbsentUpdate {
             base_revision: base.revision,
             record,
             rule: Arc::default(),
+            clears_content_state: false,
         }
+    }
+
+    /// The CAS of this record also removes the content state number, for a return to a
+    /// version that does not know it. The publisher removes all marks with it.
+    #[must_use]
+    pub fn clear_content_state(self) -> Self {
+        Self {
+            clears_content_state: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn clears_content_state(&self) -> bool {
+        self.clears_content_state
     }
 
     /// `rule` is the contents rule with which the caller tested the pack. Without this

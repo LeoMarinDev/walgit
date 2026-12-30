@@ -410,7 +410,7 @@ async fn check_required(handle: &RepoHandle, src: &Source, case: &Case<'_>) {
     let tip = oid(&src.c3);
     let work = stoppable(None, move |stop| {
         let paths = PathList::parse(&patterns)?;
-        let selected = select_contents(&git_dir, &tip, &tip, &paths, stop)?;
+        let selected = select_contents(&git_dir, &[tip], &tip, &paths, stop)?;
         let absent = missing_contents(&git_dir, &selected.required, stop)?;
         Ok::<_, GitError>((selected, absent))
     });
@@ -5398,6 +5398,78 @@ async fn a_range_that_starts_again_needs_the_contents_of_commits_that_are_not_ne
     assert_eq!(saved.ranges, old.ranges);
     assert!(has(&stored_ids(&handle).await, &src.a3));
     assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+/// Only the tree of the second start has `old1`. The branch does not lead to this start
+/// before the merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_start_of_a_range_needs_its_complete_tree() {
+    let src = source();
+    let work = src.dir.path();
+    let side = "refs/heads/side";
+    let tree = commit_files(&src, &src.c3, &[("side.txt", Some("s1\n"))]);
+    let tree = tree_of(&src, &tree);
+    let parents = ["-p", &src.c3, "-p", &src.s1];
+    let merge = [&["commit-tree", "-m", "merge", &tree], &parents[..]].concat();
+    let merge = git(work, &merge, "");
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let spec = format!("{merge}:refs/heads/merge");
+    git(work, &["push", "-q", &url, &spec], "");
+
+    let server = front_with(|_| {}).await;
+    let handle = store_with(&server, &src, "r", &[&src.old1]).await;
+    let mut starts = [src.c3.clone(), src.s1.clone()];
+    starts.sort_unstable();
+    let [content_from, second] = starts;
+    let range = ContentRange {
+        name: MAIN.into(),
+        content_from,
+        more_starts: vec![second],
+        fetched: src.c3.clone(),
+        remote: url.clone(),
+        ..Default::default()
+    };
+    permit_range(&handle, &src.c3, range.clone(), &[&src.old1], &[]).await;
+    let pack = pack_without(&src, &src.s1, &src.c1, &[]);
+    let body = push_body(&[(side, "", &src.s1)], &pack);
+    let report = send_push(&server.base_url, "r", body).await;
+    assert!(report.contains(&format!("ok {side}")), "{report}");
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.missing, [src.old1.as_str()]);
+
+    // The content was absent before this push, so the push does not lose it.
+    let pack = pack_of(&src, &[&merge, &tree]);
+    let body = push_body(&[(MAIN, &src.c3, &merge)], &pack);
+    let report = send_push(&server.base_url, "r", body).await;
+    assert!(report.contains(&format!("ok {MAIN}")), "{report}");
+    assert_eq!(record(&handle).await.absent, sorted(&[&src.old1]));
+    let (found, _) = audit(&server.state, &handle, &[]).await;
+    assert_eq!(found.missing, [src.old1.as_str()]);
+
+    // With a new path list, a fetch of another ref gets what each start of the range needs.
+    let other = entry("refs/heads/other", &src.c2, "", &src.c2);
+    let mut other = request(&url, &[other]);
+    other["paths"] = json!(["*"]);
+    fetch(&server, "r", &other).await.unwrap();
+    let saved = record(&handle).await.absent;
+    assert!(saved.is_empty(), "{saved:?}");
+    let kept = stored_ranges(&handle).await;
+    assert_eq!(kept.iter().find(|r| r.name == MAIN), Some(&range));
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+
+    // A fetch that names the ref gives it one start.
+    let main = entry(MAIN, &merge, &merge, &src.c3);
+    fetch(&server, "r", &request(&url, &[main])).await.unwrap();
+    let ranges = stored_ranges(&handle).await;
+    let main = ranges.iter().find(|r| r.name == MAIN).unwrap();
+    assert_eq!((&main.content_from, main.more_starts.len()), (&src.c3, 0));
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+async fn stored_ranges(handle: &RepoHandle) -> Vec<ContentRange> {
+    drop(step("sync", handle.sync()).await.unwrap());
+    let record = handle.load_absent(&handle.manifest()).await.unwrap();
+    record.unwrap().ranges.clone()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

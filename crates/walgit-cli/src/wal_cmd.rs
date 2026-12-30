@@ -11,7 +11,7 @@ use tracing::info;
 use walgit_config::Config;
 use walgit_git::ObjectFormat;
 use walgit_proto::Message;
-use walgit_proto::v1::{AbsentBlobs, Manifest};
+use walgit_proto::v1::{AbsentBlobs, ContentRange, Manifest};
 use walgit_store::{ObjectStoreExt, open_store};
 use walgit_wal::{AbsentRecord, AbsentUpdate, Registry, RepoHandle, WalError};
 
@@ -288,8 +288,10 @@ fn list_refusals(
     out.flush()
 }
 
-/// Publishes the absent-blob record again without the ranges that have no contents. Such a record
-/// has version 1 or 2, so a version that does not know these ranges can read it.
+/// Removes what an older version does not know: the ranges without contents, each start of a
+/// range after the first one, the marks and the content state number. The record then has
+/// version 1 or 2. A range with more starts gets the present commit of its ref as its one
+/// start, because only the tree of this commit is complete for each version.
 async fn downgrade_record(
     registry: &Arc<Registry>,
     repo: &str,
@@ -300,28 +302,67 @@ async fn downgrade_record(
     let id = walgit_git::RepoId::new(owner, name)?;
     let handle = registry.open(&id).await?;
     let mut seen = BTreeSet::new();
-    for _ in 0..RECORD_ATTEMPTS {
+    for attempt in 0..RECORD_ATTEMPTS {
         drop(handle.sync_refs().await?);
         let manifest = handle.manifest();
+        let marks = manifest
+            .unused_blobs
+            .as_ref()
+            .map_or(0, |marks| marks.count);
+        let state = manifest.content_state;
+        if attempt == 0 {
+            let retired = manifest.retired_packs.iter();
+            let waiting = retired.filter(|r| r.delete_after.is_some() && !r.purged);
+            writeln!(
+                out,
+                "retired packs that wait for their delete: {}",
+                waiting.count()
+            )?;
+        }
         let rule = handle.contents_for(&manifest)?;
         let record = handle.load_absent(&manifest).await?;
-        let bare = |record: &AbsentRecord| record.ranges.iter().any(|range| range.no_contents);
-        let Some(record) = record.filter(|record| bare(record)) else {
-            writeln!(out, "{id} has no ref without contents: nothing to do")?;
+        let new = |range: &ContentRange| range.no_contents || !range.more_starts.is_empty();
+        let record = record.filter(|record| record.ranges.iter().any(new));
+        if record.is_none() && marks == 0 && state == 0 {
+            writeln!(
+                out,
+                "{id} has nothing that is new in this version: nothing to do"
+            )?;
             return Ok(());
-        };
-        let mut next = (*record).clone();
-        next.ranges.retain(|range| !range.no_contents);
-        let removed = record.ranges.len() - next.ranges.len();
-        for range in record.ranges.iter().filter(|range| range.no_contents) {
-            writeln!(out, "{} {} {}", range.name, range.fetched, range.remote)?;
         }
+        if marks > 0 || state > 0 {
+            writeln!(out, "{marks} marks, content state number {state}")?;
+        }
+        let Some(record) = record else {
+            if !apply {
+                writeln!(
+                    out,
+                    "no change; use --apply to remove the marks and the number"
+                )?;
+                return Ok(());
+            }
+            let clear = |manifest: &mut Manifest| {
+                let found = manifest.unused_blobs.take().is_some() || manifest.content_state > 0;
+                manifest.content_state = 0;
+                found
+            };
+            handle.change_manifest(clear).await?;
+            writeln!(out, "removed the marks and the number")?;
+            // Another writer can have added a range since the read above.
+            continue;
+        };
+        let next = known_ranges(&record, &handle.local().refs()?.refs, out)?;
+        let changed = record.ranges.iter().filter(|range| new(range)).count();
         if !apply {
-            writeln!(out, "no change; use --apply to remove {removed} entries")?;
+            writeln!(
+                out,
+                "no change; use --apply to remove or change {changed} entries"
+            )?;
             return Ok(());
         }
         seen.extend(record.blobs.as_slice().iter().copied());
         let update = AbsentUpdate::new(&manifest, next.clone()).tested(rule);
+        let update = update.clear_content_state();
         let txn = walgit_proto::v1::RefTransaction::default();
         let agent = "walgit wal downgrade-record".to_owned();
         let meta = HashMap::from([("agent".to_owned(), agent)]);
@@ -339,11 +380,44 @@ async fn downgrade_record(
         let arrived = verify_record(&handle, seq, &next, &seen).await?;
         writeln!(
             out,
-            "removed {removed} entries at seq {seq}; {arrived} contents arrived in a pack"
+            "removed or changed {changed} entries at seq {seq}; {arrived} contents arrived in a pack"
         )?;
         return Ok(());
     }
     bail!("the record of {id} changed {RECORD_ATTEMPTS} times; stop its writers and try again")
+}
+
+/// The record with only the ranges that an older version knows. It writes each change to `out`.
+fn known_ranges(
+    record: &AbsentRecord,
+    refs: &[walgit_git::Ref],
+    out: &mut impl Write,
+) -> Result<AbsentRecord> {
+    let mut next = record.clone();
+    next.ranges.clear();
+    for range in &record.ranges {
+        let mut range = range.clone();
+        if range.no_contents {
+            writeln!(out, "{} {} {}", range.name, range.fetched, range.remote)?;
+            continue;
+        }
+        if !range.more_starts.is_empty() {
+            let starts = range.starts().collect::<Vec<_>>().join(" ");
+            writeln!(out, "{} starts {starts}", range.name)?;
+            let Some(tip) = refs.iter().find(|r| r.name == range.name) else {
+                continue;
+            };
+            let commit = if tip.peeled.is_empty() {
+                &tip.oid
+            } else {
+                &tip.peeled
+            };
+            range.content_from.clone_from(commit);
+            range.more_starts.clear();
+        }
+        next.ranges.push(range);
+    }
+    Ok(next)
 }
 
 /// Compares the record in the store with `expected`. An ID of `seen` can be absent from it only
@@ -1357,6 +1431,7 @@ mod tests {
             fetched: tip.to_string(),
             remote: "https://git.example/r.git".into(),
             no_contents: from.is_none(),
+            more_starts: Vec::new(),
         }
     }
 
@@ -1379,7 +1454,7 @@ mod tests {
         let out = result.unwrap();
         assert_eq!(out.matches("refs/heads/a ").count(), 2, "{out}");
         assert_eq!(out.matches("refs/heads/c ").count(), 1, "{out}");
-        assert!(out.contains("removed 2 entries"), "{out}");
+        assert!(out.contains("removed or changed 2 entries"), "{out}");
         // The entry and the ID that the other writer added stay.
         changed.ranges.retain(|range| !range.no_contents);
         assert_eq!(stored_record(&*writer.open().await).await, (2, changed));
@@ -1405,6 +1480,96 @@ mod tests {
         let cold = Host::new(store, ContentsConfig::default());
         record.ranges.remove(0);
         assert_eq!(stored_record(&*cold.open().await).await, (1, record));
+    }
+
+    /// Sets a number and one mark as a request does.
+    async fn add_marks(handle: &RepoHandle) {
+        use walgit_proto::v1::{UnusedBlobs, UnusedBlobsRef, UnusedGroup};
+        let marks = UnusedBlobs {
+            version: 1,
+            object_format: "sha1".into(),
+            groups: vec![UnusedGroup {
+                unused_at: Some(walgit_proto::time::now()),
+                oids: blob(EXCLUDED).as_slice().to_vec().into(),
+            }],
+        };
+        let bytes = marks.encode_to_vec();
+        let (key, size) = (
+            walgit_proto::keys::unused_blobs_key(&bytes),
+            bytes.len() as u64,
+        );
+        let mode = walgit_store::PutMode::Overwrite;
+        let put = handle.store().put_bytes(&key, bytes, mode).await;
+        put.unwrap();
+        let change = |manifest: &mut Manifest| {
+            manifest.content_state = manifest.revision;
+            manifest.unused_blobs = Some(UnusedBlobsRef {
+                key: key.clone(),
+                count: 1,
+                size,
+                marked_revision: manifest.revision,
+            });
+            true
+        };
+        assert!(handle.change_manifest(change).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn downgrade_record_removes_the_starts_the_marks_and_the_number() {
+        let range = |name: &str, starts: &[u8]| ContentRange {
+            name: name.into(),
+            content_from: blob(starts[0]).to_string(),
+            fetched: blob(8).to_string(),
+            remote: "https://git.example/r.git".into(),
+            no_contents: false,
+            more_starts: starts[1..].iter().map(|n| blob(*n).to_string()).collect(),
+        };
+        let (store, host) = with_record(None).await;
+        let handle = host.open().await;
+        let refs = handle.local().refs().unwrap().refs;
+        let (main, tip) = (refs[0].name.as_str(), &refs[0].oid);
+        let gone = "refs/heads/gone";
+        let mut record = absent_record(&[blob(EXCLUDED)]);
+        record.ranges = vec![
+            range(gone, &[6, 7]),
+            range(main, &[6, 7]),
+            range("refs/heads/one", &[6]),
+        ];
+        publish_record(&handle, record.clone()).await;
+        assert_eq!(stored_record(&handle).await.0, 3);
+        let run = async |apply| {
+            let mut out = Vec::new();
+            let done = downgrade_record(&host.registry, "t/r", apply, &mut out).await;
+            done.unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        add_marks(&handle).await;
+        let before = host.open().await.manifest();
+        let out = run(false).await;
+        assert!(out.contains("1 marks") && out.contains(gone), "{out}");
+        assert_eq!(*host.open().await.manifest(), *before);
+
+        run(true).await;
+        let cold = Host::new(store, ContentsConfig::default());
+        let manifest = cold.open().await.manifest();
+        assert_eq!((&manifest.unused_blobs, manifest.content_state), (&None, 0));
+        assert_eq!(manifest.head_seq, before.head_seq + 1, "one log entry");
+        record.ranges.remove(0);
+        record.ranges[0].content_from.clone_from(tip);
+        record.ranges[0].more_starts.clear();
+        assert_eq!(stored_record(&*cold.open().await).await, (1, record));
+        assert!(run(true).await.contains("nothing to do"));
+
+        // Without a range to change, no log entry is necessary.
+        let handle = host.open().await;
+        add_marks(&handle).await;
+        assert!(run(false).await.contains("no change"));
+        assert!(host.open().await.manifest().unused_blobs.is_some());
+        assert!(run(true).await.contains("removed the marks"));
+        let after = host.open().await.manifest();
+        assert_eq!((&after.unused_blobs, after.content_state), (&None, 0));
+        assert_eq!(after.head_seq, manifest.head_seq);
     }
 
     #[tokio::test]

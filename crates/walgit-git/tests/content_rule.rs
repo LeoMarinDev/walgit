@@ -28,7 +28,7 @@ fn git_dir(h: &History) -> PathBuf {
 fn all_contents(h: &History, from: &str, tip: &str) -> AbsentSet {
     let selection = select_contents(
         &git_dir(h),
-        &oid(from),
+        &[oid(from)],
         &oid(tip),
         &list(&[]),
         &StopSignal::never(),
@@ -87,7 +87,7 @@ fn selection_covers_side_branches_and_old_tips() {
         for (from, tip) in [(&m, &tip), (&tip, &tip)] {
             let selection = select_contents(
                 &git_dir(&h),
-                &oid(from),
+                &[oid(from)],
                 &oid(tip),
                 &paths,
                 &StopSignal::never(),
@@ -140,6 +140,79 @@ fn selection_sees_what_only_a_root_or_a_merge_had() {
     );
 }
 
+/// The start `x` came only with the merge. Its parent `c1` is before both starts.
+#[test]
+fn selection_keeps_the_contents_after_each_start() {
+    for format in ["sha1", "sha256"] {
+        let h = History::new(format);
+        let dir = &h.src.dir;
+        run_git(dir, &["checkout", "-q", "--detach", &h.c1]);
+        std::fs::write(dir.join("side.txt"), "side one\n").unwrap();
+        let x = h.src.commit_all_at(1_700_000_004, "side one");
+        let one = h.src.rev(&format!("{x}:side.txt"));
+        std::fs::write(dir.join("side.txt"), "side two\n").unwrap();
+        let y = h.src.commit_all_at(1_700_000_005, "side two");
+        let two = h.src.rev(&format!("{y}:side.txt"));
+        run_git(dir, &["checkout", "-q", "--detach", &h.c3]);
+        run_git(dir, &["merge", "-q", "--no-ff", "-m", "merge", &y]);
+        let tip = h.src.head();
+        let select = |starts: &[&String]| {
+            let starts: Vec<_> = starts.iter().map(|id| oid(id)).collect();
+            let never = StopSignal::never();
+            select_contents(&git_dir(&h), &starts, &oid(&tip), &list(&[]), &never)
+        };
+        let required = |starts: &[&String]| select(starts).unwrap().required;
+
+        let both = required(&[&h.c3, &x]);
+        for (commit, name) in [
+            (&h.c3, "start"),
+            (&x, "side start"),
+            (&y, "side"),
+            (&tip, "tip"),
+        ] {
+            let tree = all_contents(&h, commit, commit);
+            let lost = tree.as_slice().iter().filter(|id| !both.contains(id));
+            assert_eq!(lost.count(), 0, "{format}: the tree of the {name}");
+        }
+        assert!(both.contains(&oid(&one)) && both.contains(&oid(&two)));
+        assert!(
+            !both.contains(&oid(&h.a2)),
+            "{format}: `c2` is before both starts"
+        );
+        assert_eq!(
+            both,
+            required(&[&x, &h.c3, &x]),
+            "{format}: order and repeat"
+        );
+
+        // `y` comes after `x`, and `c3` after `c1`.
+        assert_eq!(required(&[&h.c3, &x, &y]), both, "{format}: a later start");
+        let from_first = required(&[&h.c1]);
+        assert_eq!(
+            required(&[&h.c1, &h.c3, &y]),
+            from_first,
+            "{format}: the first"
+        );
+        assert!(from_first.contains(&oid(&h.a2)));
+
+        // A tip that no start leads to still has its complete tree.
+        let old = select_contents(
+            &git_dir(&h),
+            &[oid(&h.c3), oid(&x)],
+            &oid(&h.c2),
+            &list(&[]),
+            &StopSignal::never(),
+        );
+        let old = old.unwrap().required;
+        let tree = all_contents(&h, &h.c2, &h.c2);
+        assert!(
+            tree.as_slice().iter().all(|id| old.contains(id)),
+            "{format}"
+        );
+        assert!(select(&[]).is_err(), "{format}: no start");
+    }
+}
+
 #[tokio::test]
 async fn required_contents_find_a_real_hole() {
     let h = History::new("sha1");
@@ -155,7 +228,7 @@ async fn required_contents_find_a_real_hole() {
     ] {
         let (_root, repo) = h.store(&without).await;
         let selection =
-            select_contents(repo.path(), &c3, &c3, &list(&[]), &StopSignal::never()).unwrap();
+            select_contents(repo.path(), &[c3], &c3, &list(&[]), &StopSignal::never()).unwrap();
         assert_eq!(selection.required, set(&[&h.a3, &h.b3, &h.x1]), "{case}");
         let missing =
             missing_contents(repo.path(), &selection.required, &StopSignal::never()).unwrap();
@@ -163,7 +236,7 @@ async fn required_contents_find_a_real_hole() {
     }
 
     let (_root, repo) = h.store(&[&dir_tree]).await;
-    let result = select_contents(repo.path(), &c3, &c3, &list(&[]), &StopSignal::never());
+    let result = select_contents(repo.path(), &[c3], &c3, &list(&[]), &StopSignal::never());
     assert!(
         matches!(&result, Err(GitError::Subprocess { stderr, .. }) if stderr.contains(&dir_tree)),
         "{result:?}"
@@ -171,7 +244,13 @@ async fn required_contents_find_a_real_hole() {
 
     let (_root, repo) = h.store(&[]).await;
     let absent = oid(&h.a1);
-    let result = select_contents(repo.path(), &c3, &absent, &list(&[]), &StopSignal::never());
+    let result = select_contents(
+        repo.path(),
+        &[c3],
+        &absent,
+        &list(&[]),
+        &StopSignal::never(),
+    );
     assert!(
         matches!(&result, Err(GitError::Subprocess { cmd, .. }) if cmd.contains(&h.a1)),
         "{result:?}"
@@ -220,7 +299,7 @@ async fn a_short_walk_also_sees_its_time_limit() {
     let h = History::new("sha1");
     let (dir, c3) = (git_dir(&h), oid(&h.c3));
     let selected = stoppable(Some(Instant::now()), move |stop| {
-        select_contents(&dir, &c3, &c3, &list(&[]), stop)
+        select_contents(&dir, &[c3], &c3, &list(&[]), stop)
     });
     let selected = selected.await;
     assert!(matches!(selected, Err(GitError::TimeLimit)), "{selected:?}");

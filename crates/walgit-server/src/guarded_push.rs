@@ -479,16 +479,17 @@ impl<'a> Push<'a> {
                 continue;
             };
             let view = &received.view;
-            let grows = !u.old_oid.is_empty()
-                && matches!(
-                    view.is_ancestor(&range.content_from, &u.old_oid).await,
-                    Ok(true)
-                );
-            let from = object_id(if grows {
-                &u.old_oid
+            // A start that only the new commits have can take unchanged files from a commit
+            // without contents, so then the old commit is not sufficient.
+            let mut grows = !u.old_oid.is_empty();
+            for start in range.starts() {
+                grows = grows && matches!(view.is_ancestor(start, &u.old_oid).await, Ok(true));
+            }
+            let from = if grows {
+                vec![object_id(&u.old_oid)?]
             } else {
-                &range.content_from
-            })?;
+                range.starts().map(object_id).collect::<Result<_, _>>()?
+            };
             let tip = object_id(&u.new_oid)?;
             let (directory, git_dir) = (Arc::clone(scratch), view.path().to_path_buf());
             let paths = paths.clone();
@@ -652,7 +653,10 @@ impl<'a> Push<'a> {
             let old = object_id(&u.old_oid)?;
             let range = after.record.ranges.iter().find(|r| r.name == u.name);
             let range = range.filter(|range| !range.no_contents);
-            let from = range.map_or(Ok(old), |range| object_id(&range.content_from))?;
+            let from = match range {
+                Some(range) => range.starts().map(object_id).collect::<Result<_, _>>()?,
+                None => vec![old],
+            };
             let git_dir = received.view.path().to_path_buf();
             let (directory, paths) = (Arc::clone(scratch), after.paths.clone());
             let before = stoppable(after.deadline, move |stop| {

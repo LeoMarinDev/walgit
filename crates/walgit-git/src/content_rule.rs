@@ -301,21 +301,22 @@ pub struct Selection {
     pub special: SpecialFiles,
 }
 
-/// The blobs in the tree of `content_from` and in the trees of the commits that
-/// `tip` has and `content_from` does not have. Reads commits and trees only, so
-/// the blobs can be absent. A tree can name one subtree many times, so a few objects can
+/// The blobs in the tree of each start and in the trees of the commits that `tip` has
+/// and no start has. A start that comes after another start adds nothing: the commits
+/// from the older one to `tip` include it. Reads commits and trees only, so the blobs
+/// can be absent. A tree can name one subtree many times, so a few objects can
 /// have more paths than any walk can read: only `stop` limits the time.
 /// Blocks: call it on a blocking thread.
 pub fn select_contents(
     git_dir: &Path,
-    content_from: &ObjectId,
+    starts: &[ObjectId],
     tip: &ObjectId,
     paths: &PathList,
     stop: &StopSignal,
 ) -> Result<Selection, GitError> {
-    let content_from = peel_to_commit(git_dir, content_from, stop)?;
+    let starts = first_starts(git_dir, starts, stop)?;
     let tip = peel_to_commit(git_dir, tip, stop)?;
-    let input = diff_input(git_dir, &content_from, &tip, stop)?;
+    let input = diff_input(git_dir, &starts, &tip, stop)?;
 
     // Whether the blob has an allowed path.
     let mut contents: HashMap<ObjectId, bool> = HashMap::new();
@@ -329,20 +330,22 @@ pub fn select_contents(
         }
     };
 
-    let start = content_from.to_string();
-    let args = ["ls-tree", "-r", "-z", "--full-tree", &start];
-    git_records(git_dir, &args, b"", 0, stop, |record| {
-        // `<mode> <type> <id>\t<path>`
-        let (entry, path) = record
-            .split_once_str("\t")
-            .ok_or_else(|| unexpected("ls-tree"))?;
-        let mut fields = entry.split(|b| *b == b' ');
-        let mode = fields.next().unwrap_or_default();
-        if fields.next() != Some(b"commit") {
-            note(mode, parse_id(fields.next(), "ls-tree")?, path);
-        }
-        Ok(())
-    })?;
+    for start in &starts {
+        let start = start.to_string();
+        let args = ["ls-tree", "-r", "-z", "--full-tree", &start];
+        git_records(git_dir, &args, b"", 0, stop, |record| {
+            // `<mode> <type> <id>\t<path>`
+            let (entry, path) = record
+                .split_once_str("\t")
+                .ok_or_else(|| unexpected("ls-tree"))?;
+            let mut fields = entry.split(|b| *b == b' ');
+            let mode = fields.next().unwrap_or_default();
+            if fields.next() != Some(b"commit") {
+                note(mode, parse_id(fields.next(), "ls-tree")?, path);
+            }
+            Ok(())
+        })?;
+    }
 
     if !input.is_empty() {
         changed_contents(git_dir, input.as_bytes(), stop, &mut note)?;
@@ -515,40 +518,87 @@ pub(crate) fn permitted_in_history(
     Ok((AbsentSet::from_unsorted(found), special))
 }
 
+/// The commits of `starts` without those that have another start as an ancestor.
+fn first_starts(
+    git_dir: &Path,
+    starts: &[ObjectId],
+    stop: &StopSignal,
+) -> Result<Vec<ObjectId>, GitError> {
+    let peel = |id| peel_to_commit(git_dir, id, stop);
+    let mut commits = starts.iter().map(peel).collect::<Result<Vec<_>, _>>()?;
+    commits.sort_unstable();
+    commits.dedup();
+    if commits.is_empty() {
+        return Err(GitError::Protocol("no start of a range".into()));
+    }
+    if commits.len() == 1 {
+        return Ok(commits);
+    }
+    // Each parent comes before its children, so one pass gives all answers.
+    let input: Vec<_> = commits.iter().map(|id| format!("{id}\n")).collect();
+    let args = [
+        "rev-list",
+        "--parents",
+        "--topo-order",
+        "--reverse",
+        "--stdin",
+    ];
+    let mut after: HashSet<ObjectId> = HashSet::new();
+    let input = input.concat();
+    git_records(git_dir, &args, input.as_bytes(), b'\n', stop, |record| {
+        let (commit, parents) = commit_and_parents(record)?;
+        let follows = |id: &ObjectId| after.contains(id) || commits.binary_search(id).is_ok();
+        if parents.iter().any(follows) {
+            after.insert(commit);
+        }
+        Ok(())
+    })?;
+    commits.retain(|id| !after.contains(id));
+    Ok(commits)
+}
+
+/// One record of `rev-list --parents`.
+fn commit_and_parents(record: &[u8]) -> Result<(ObjectId, Vec<ObjectId>), GitError> {
+    let mut ids = record.split(|b| *b == b' ');
+    let commit = parse_id(ids.next(), "rev-list")?;
+    let parents = ids.map(|id| parse_id(Some(id), "rev-list"));
+    Ok((commit, parents.collect::<Result<_, _>>()?))
+}
+
 /// The input of `diff-tree`: one line for each commit of the range, and a second
-/// line that compares with `content_from` where the parents do not lead to it. A
-/// side branch that forked earlier, or a tip that is not in the range, otherwise
-/// has paths that no comparison shows.
+/// line that compares with a start where the parents do not lead to one. A side
+/// branch that forked earlier, or a tip that is not in the range, otherwise has paths
+/// that no comparison shows. The selection has the complete tree of each start, so one
+/// comparison with any start is sufficient.
 fn diff_input(
     git_dir: &Path,
-    content_from: &ObjectId,
+    starts: &[ObjectId],
     tip: &ObjectId,
     stop: &StopSignal,
 ) -> Result<String, GitError> {
+    let start = starts.first().ok_or_else(|| unexpected("rev-list"))?;
     let mut range: Vec<(ObjectId, Vec<ObjectId>)> = Vec::new();
-    let span = format!("{content_from}..{tip}");
-    let args = ["rev-list", "--parents", &span];
-    git_records(git_dir, &args, b"", b'\n', stop, |record| {
-        let mut ids = record.split(|b| *b == b' ');
-        let commit = parse_id(ids.next(), "rev-list")?;
-        let parents = ids
-            .map(|id| parse_id(Some(id), "rev-list"))
-            .collect::<Result<_, _>>()?;
-        range.push((commit, parents));
+    let mut input = format!("{tip}\n");
+    for start in starts {
+        input.extend(["^", &start.to_string(), "\n"]);
+    }
+    let args = ["rev-list", "--parents", "--stdin"];
+    git_records(git_dir, &args, input.as_bytes(), b'\n', stop, |record| {
+        range.push(commit_and_parents(record)?);
         Ok(())
     })?;
 
     let commits: HashSet<ObjectId> = range.iter().map(|(commit, _)| *commit).collect();
-    let covered = |id: &ObjectId| id == content_from || commits.contains(id);
+    let covered = |id: &ObjectId| starts.contains(id) || commits.contains(id);
     let mut lines = Vec::with_capacity(range.len() + 1);
     for (commit, parents) in &range {
         lines.push(format!("{commit}\n"));
         if !parents.iter().all(covered) {
-            lines.push(format!("{commit} {content_from}\n"));
+            lines.push(format!("{commit} {start}\n"));
         }
     }
     if !covered(tip) {
-        lines.push(format!("{tip} {content_from}\n"));
+        lines.push(format!("{tip} {start}\n"));
     }
     Ok(lines.concat())
 }

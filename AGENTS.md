@@ -869,9 +869,17 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   need the contents of such a ref, and a content that another ref needs stays necessary.
   - **Record.** Version 3 exists only for a record with such an entry, because an older version would lose the entry.
     Each other record has the same bytes as before. Deploy the new version on each host before the first such fetch.
-  - **Return to an older version.** Run `walgit wal downgrade-record <owner>/<name> --apply` with the new version. It
-    removes these entries and keeps the refs, the other entries, the absent IDs and the refused contents. The next
-    fetch of such a ref downloads its history again.
+  - **More than one start.** The range of a ref can have more first commits in `more_starts`. The ref then needs the
+    complete tree of each start and the contents of each later commit. Such a record also has version 3.
+  - **Return to an older version.** Stop each caller that sends `contents: false` or a request for marks. Then:
+    1. Run `walgit wal downgrade-record <owner>/<name> --apply` with the new version for each repository. It removes
+       the entries without contents, the marks and the content state number. A range with more starts gets the present
+       commit of its ref as its one start. The refs, the absent IDs and the refused contents stay.
+    2. Wait until no retired pack waits for its delete. The same command shows the number.
+    3. Stop all hosts, and run the command again. It must print `nothing to do`.
+    4. Remove the keys that the older version does not know from the file of each host, and start the older version.
+  - The next fetch of a ref without an entry downloads its history again. Without step 2, the bytes of deleted contents
+    can stay in the bucket.
   - A fetch skips a tag that does not lead to a commit, so such a tag does not stop the other refs.
   - **Rejected.** No entry for such a ref: each fetch then downloads the history again.
 - **D78 (2026-12-29): The bytes of a deleted content have an end time.** A retired pack with such a content gets
