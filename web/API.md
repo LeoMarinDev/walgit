@@ -794,7 +794,11 @@ With more than one start, a commit that is not after a start can be without
 contents, also if it is an ancestor of another start. The request also marks the
 contents of commits that no ref reaches, for example after a force push.
 
-Send a request in this sequence:
+Send a request in this sequence. Before step 1, wait for the answer of each fetch
+that you sent. A fetch that changes nothing can end before you read `state`, and
+its answer comes later. The request then gets no `state_changed`. If its `starts`
+are later than the `content_from` of this fetch, it marks contents that the fetch
+asked for.
 
 1. Read `state` with `GET`.
 2. Collect the refs and their present values.

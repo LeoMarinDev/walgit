@@ -905,6 +905,11 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     it cannot calculate them in 30 seconds, it removes all marks. The next request makes them again.
   - **Errors.** A part of the needed contents is never a result: each error of `git` and each limit ends the request
     with `incomplete`, and nothing changes. Answers and tasks have only numbers.
+  - **Cost.** With marks, each push takes the guarded path, because the short path tests the serving copy, which can
+    still have a deleted content. With 100,000 commits and 10,000 marks, this adds 100 to 180 ms to the median of a push
+    (from 89 to 207 ms for a new commit with one ref). In a repository with a record, each push already takes this path, and
+    marks add less than 20 ms. The scratch repositories of a push link the commit-graph of the serving copy. Without
+    the link, marks add about 500 ms.
   - **Rejected.** A delete in the request: a content can return after a short time, for example with a force push back.
 - **D80 (2026-12-30): One CAS deletes a batch of unused contents.** The unit `delete-unused` takes marks that are
   older than `maintenance.unused_contents_delay` and writes the packs that have these contents again without them. One
