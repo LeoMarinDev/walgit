@@ -149,6 +149,12 @@ impl PushScratch {
         blocking(move || {
             let info = git_dir.join("objects/info");
             std::fs::create_dir_all(&info)?;
+            // `gix` reads no commit-graph of an alternate, and the walks are slow without it. A
+            // sync can replace or remove the graph at any time: a walk then reads the packs. The
+            // directory can also come later, so the link does not need it now.
+            let graphs = std::path::absolute(scratch.serving.path())?;
+            let graphs = graphs.join("objects/info/commit-graphs");
+            std::os::unix::fs::symlink(graphs, info.join("commit-graphs"))?;
             let mut line = std::path::absolute(scratch.live_dir())?.into_os_string();
             line.push("\n");
             std::fs::write(info.join("alternates"), line.as_encoded_bytes())?;

@@ -1083,3 +1083,140 @@ async fn a_walk_through_one_large_tree_ends_at_its_time_limit() {
     let patterns: Vec<_> = (0..1000).map(|n| format!("no/{n}/*")).collect();
     check_limit(&store, pack, &tip, PathList::parse(&patterns).unwrap()).await;
 }
+
+/// A serving copy with a history of `count` commits and its commit-graph.
+async fn store_with_graph(count: usize) -> (SourceRepo, String, Store) {
+    let src = SourceRepo::empty("sha1");
+    let a = blob(&src, "a one\n");
+    let root = tree(&src, &[("100644 a.txt", &a)]);
+    let mut tip = commit(&src, &root, &[]);
+    for _ in 1..count {
+        tip = commit(&src, &root, &[&tip]);
+    }
+    let store = Store::full(&src, &[&tip]).await;
+    let pack = store.packs()[0].checksum;
+    let written = store.repo.write_pack_commit_graph(&pack, false).await;
+    assert!(written.unwrap() > 0);
+    (src, tip, store)
+}
+
+/// `gix` reads no commit-graph of an alternate, and the walks are slow without it.
+#[tokio::test]
+async fn both_views_have_the_commit_graph_of_the_serving_copy() {
+    let (src, base, store) = store_with_graph(3).await;
+    let chain = store.repo.commit_graph_chain().unwrap();
+    assert_eq!(chain.len(), 1);
+    let txt = blob(&src, "new text");
+    let root = tree(&src, &[("100644 n.txt", &txt)]);
+    let tip = commit(&src, &root, &[&base]);
+    let scratch = store.scratch().await;
+    let pack = src.pack_ids(&[tip.clone(), root, txt]);
+    let (received, _, result) = filtered(&scratch, pack, &tip).await;
+    assert_eq!(received.view.commit_graph_chain().unwrap(), chain);
+    assert_eq!(result.view.commit_graph_chain().unwrap(), chain);
+
+    // The end of the attempt removes only its own files.
+    drop((received, result, scratch));
+    eventually("the attempt", || attempts(&store.parent()).is_empty()).await;
+    assert_eq!(store.repo.commit_graph_chain().unwrap(), chain);
+    let graphs = store.repo.path().join("objects/info/commit-graphs");
+    assert!(graphs.join(format!("graph-{}.graph", chain[0])).is_file());
+}
+
+/// The graph can name a commit of a lost push. The live packs decide, not the graph.
+#[tokio::test]
+async fn a_commit_that_only_the_graph_has_is_absent() {
+    let (src, base, store) = store_with_graph(3).await;
+    let live = store.packs();
+    let root = tree(&src, &[("100644 l.txt", &blob(&src, "lost"))]);
+    let lost = commit(&src, &root, &[&base]);
+    let pack = cursor(src.pack(&[&lost], &[&base], false));
+    let pack = store.repo.ingest_pack(pack, OPTIONS).await.unwrap();
+    let added = [pack.unwrap().checksum];
+    let update = store.repo.update_commit_graph(&added, false);
+    update.await.unwrap();
+    let count = run_git(store.repo.path(), &["rev-list", "--count", &lost]);
+    assert_eq!(count.trim(), "4");
+
+    let child = commit(&src, &root, &[&lost]);
+    let mut checks = 0;
+    for (tip, pack) in [
+        (&lost, Vec::new()),
+        (&child, src.pack_ids(std::slice::from_ref(&child))),
+    ] {
+        let git = Path::new("git");
+        let parent = store.parent();
+        let scratch = PushScratch::create(&parent, git, &store.repo, live.clone());
+        let scratch = scratch.await.unwrap();
+        // `git` can already refuse the pack.
+        let Ok(received) = scratch.receive(cursor(pack), OPTIONS).await else {
+            continue;
+        };
+        checks += 1;
+        assert!(!received.view.has_object(&oid(&lost)));
+        let selected = scratch.select(&received, vec![oid(tip)], no_png(), None);
+        assert!(selected.await.is_err(), "{tip}");
+        let checked = received.view.check_connectivity(&[oid(tip)], true);
+        assert!(checked.is_err(), "{tip}");
+    }
+    assert!(checks > 0);
+}
+
+/// A sync replaces and removes the commit-graph while pushes walk the history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_push_is_exact_while_the_commit_graph_changes() {
+    let (src, base, store) = store_with_graph(300).await;
+    let old = src.rev(&format!("{base}~250"));
+    let (txt, png) = (blob(&src, "new text"), blob(&src, "new png"));
+    let root = tree(&src, &[("100644 n.png", &png), ("100644 n.txt", &txt)]);
+    let tip = commit(&src, &root, &[&base, &old]);
+    let pack = src.pack_ids(&[&tip, &root, &txt, &png].map(String::clone));
+    let expected = sorted(&[&tip, &root, &txt]);
+    let base_pack = store.packs()[0].checksum;
+
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let repo = store.repo.clone();
+    let writer = tokio::spawn(async move {
+        let mut changes = 0;
+        while !*stopped.borrow() {
+            repo.remove_commit_graph().unwrap();
+            assert!(repo.install_commit_graph_base(&base_pack).unwrap());
+            repo.remove_commit_graph().unwrap();
+            repo.update_commit_graph(&[base_pack], false).await.unwrap();
+            changes += 1;
+        }
+        changes
+    });
+    let push = async |round: usize| {
+        let scratch = store.scratch().await;
+        let (received, selection, result) = filtered(&scratch, pack.clone(), &tip).await;
+        assert_eq!(selection.keep, expected, "round {round}");
+        assert_eq!(selection.excluded.as_slice(), sorted(&[&png]));
+        let absent = AbsentMode::Permit(Arc::new(selection.excluded));
+        let checked = result
+            .view
+            .check_connectivity_with(&[oid(&tip)], true, absent);
+        checked.unwrap();
+        for (from, to, grows) in [(&old, &tip, true), (&base, &old, false)] {
+            let answer = received.view.is_ancestor(from, to).await.unwrap();
+            assert_eq!(answer, grows, "round {round}");
+        }
+    };
+    for round in 0..40 {
+        push(round).await;
+    }
+    stop.send(true).unwrap();
+    assert!(writer.await.unwrap() > 10);
+
+    // The states in the middle of a change: a chain without its layer, and a damaged layer.
+    let graphs = store.repo.path().join("objects/info/commit-graphs");
+    let install = || store.repo.install_commit_graph_base(&base_pack).unwrap();
+    store.repo.remove_commit_graph().unwrap();
+    assert!(install());
+    let layer = store.repo.commit_graph_chain().unwrap().remove(0);
+    let layer = graphs.join(format!("graph-{layer}.graph"));
+    std::fs::remove_file(&layer).unwrap();
+    push(100).await;
+    std::fs::write(&layer, "no graph").unwrap();
+    push(101).await;
+}
