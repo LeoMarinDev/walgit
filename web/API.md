@@ -815,6 +815,10 @@ needs a content removes its mark in the same publish. A push that sends a conten
 with a permitted path in the history of its refs also removes the mark. Without a
 request, no content gets a mark, for example after a force push.
 
+A push that sends absent or marked contents searches the history of its refs for
+them, from the newest commit. If one of them has no permitted path there, each
+attempt of the push reads the complete history, up to the time limit of the push.
+
 `GET` needs the read permission. It gives the present numbers (`no-store`):
 
 ```json
