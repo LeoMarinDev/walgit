@@ -419,9 +419,9 @@ pub(crate) async fn download_object(
     let file = std::fs::File::create(dest)?;
     file.set_len(size)?;
     let file = std::sync::Arc::new(file);
-    let starts: Vec<u64> = (0..size)
-        .step_by(usize::try_from(CHUNK).map_err(|e| WalError::Corrupt(e.to_string()))?)
-        .collect();
+    // Not a list: a wrong size in the manifest must not decide its length.
+    let starts =
+        (0..size).step_by(usize::try_from(CHUNK).map_err(|e| WalError::Corrupt(e.to_string()))?);
     let report = &report;
     futures::stream::iter(starts)
         .map(|start| {
@@ -1182,6 +1182,21 @@ mod download_tests {
         super::write_complete_body("pack", &dest, body(b"complete"), 8, &|_| {}).await?;
         assert_eq!(std::fs::read(&dest)?, b"complete");
         Ok(())
+    }
+
+    /// The size comes from the manifest. A wrong size gives an error, and its value must not
+    /// decide how much memory the download takes.
+    #[tokio::test]
+    async fn a_wrong_size_of_a_pack_needs_no_memory() {
+        let store = MemoryStore::shared();
+        let put = store.put_bytes("p/small.pack", b"tiny".to_vec(), PutMode::Create);
+        put.await.unwrap();
+        let prefixed = Prefixed::new(store, "p/");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("small.pack");
+        let size = Some(1 << 60);
+        let read = download_object(&prefixed, "small.pack", &dest, size, None).await;
+        assert!(read.is_err());
     }
 
     #[tokio::test]
