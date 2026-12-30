@@ -793,7 +793,7 @@ async fn process_batch(
             }
             let all_ok = per_ref.iter().all(|(_, r)| r.is_ok());
             let record_conflict = all_ok && conflict;
-            let mut changes_record = false;
+            let (mut changes_record, mut changes_marks) = (false, false);
             if record_conflict {
                 tracing::debug!(repo = %handle.id, "contents rule or absent-blob record changed; request refused");
             } else if all_ok {
@@ -804,11 +804,11 @@ async fn process_batch(
                 if changes_record {
                     record_writer = Some(verified.len());
                 }
-                marks.apply(&req.needs);
+                changes_marks = marks.apply(&req.needs) || req.mark.is_some();
                 if let Some(mark) = &req.mark {
                     marks.replace(mark);
                 }
-                if changes || changes_record || req.mark.is_some() {
+                if changes || changes_record || changes_marks {
                     marks.state_changes();
                 }
                 apply_txn_to_map(&req.txn, &mut working_refs);
@@ -830,9 +830,7 @@ async fn process_batch(
                 per_ref,
                 // A no-op still validates its preconditions and reports success,
                 // but must not manufacture a log entry or claim a sibling's seq.
-                valid: all_ok
-                    && !record_conflict
-                    && (changes || changes_record || req.mark.is_some()),
+                valid: all_ok && !record_conflict && (changes || changes_record || changes_marks),
                 conflict,
                 refusal,
             });

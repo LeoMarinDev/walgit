@@ -24,7 +24,7 @@ use walgit_git::{
 };
 use walgit_proto::v1::{Manifest, RefTransaction};
 use walgit_store::util::backoff;
-use walgit_wal::{AbsentRecord, AbsentUpdate, Needs, ReadGuard, RepoHandle, WalError};
+use walgit_wal::{AbsentRecord, AbsentUpdate, MarkedSet, Needs, ReadGuard, RepoHandle, WalError};
 
 use crate::AppState;
 use crate::auth::Principal;
@@ -118,6 +118,13 @@ impl NewRefusals {
 fn object_id(hex: &str) -> Result<ObjectId, Stop> {
     ObjectId::from_hex(hex.as_bytes())
         .map_err(|e| Stop::Refused("connectivity", format!("connectivity: {e}")))
+}
+
+/// What the repository knows about contents at the manifest of one attempt.
+#[derive(Clone, Copy)]
+struct KnownContents<'a> {
+    record: &'a AbsentRecord,
+    marks: Option<&'a MarkedSet>,
 }
 
 struct Push<'a> {
@@ -233,6 +240,11 @@ impl<'a> Push<'a> {
                 })
             });
             let record = without_stale_ranges(record, self.txn, &present);
+            let marks = self.handle.load_unused(&manifest).await.map_err(wal_err)?;
+            let known_contents = KnownContents {
+                record: &record,
+                marks: marks.as_deref(),
+            };
             let (base, known) =
                 start.get_or_insert_with(|| (manifest.revision, Arc::clone(&record.blobs)));
             let deleted = manifest.absent_blobs.as_ref();
@@ -257,7 +269,13 @@ impl<'a> Push<'a> {
             }
             let mut selected = self
                 .select(
-                    &scratch, &received, &record, &paths, &txn, &tested, deadline,
+                    &scratch,
+                    &received,
+                    known_contents,
+                    &paths,
+                    &txn,
+                    &tested,
+                    deadline,
                 )
                 .instrument(tracing::info_span!("receive.select"))
                 .await?;
@@ -487,7 +505,7 @@ impl<'a> Push<'a> {
         &self,
         scratch: &Arc<PushScratch>,
         received: &ReceivedPack,
-        record: &AbsentRecord,
+        KnownContents { record, marks }: KnownContents<'_>,
         paths: &PathList,
         txn: &RefTransaction,
         tested: &Tested,
@@ -549,11 +567,14 @@ impl<'a> Push<'a> {
             excluded.extend(range.excluded.as_slice());
             special.extend(range.special);
         }
-        // The repository can know the commits of a sent content without this content.
+        // The repository can know the commits of a sent content without this content, or with
+        // a mark on it. The client relies on what it sent, so the mark must go.
         let rule = &tested.rule;
         let known: HashSet<ObjectId> = required.iter().copied().collect();
         let sent = received.sent().iter().copied();
-        let sent = sent.filter(|id| record.blobs.contains(id) && !known.contains(id));
+        let marked = |id: &ObjectId| marks.is_some_and(|marks| marks.unused_at(id).is_some());
+        let sent = sent.filter(|id| record.blobs.contains(id) || marked(id));
+        let sent = sent.filter(|id| !known.contains(id));
         let sent = sent.filter(|id| {
             record
                 .refused
@@ -570,7 +591,9 @@ impl<'a> Push<'a> {
             )
             .await
             .map_err(disconnected)?;
-        keep.extend(found.0.as_slice());
+        // A live pack has each marked content.
+        let absent = found.0.as_slice().iter();
+        keep.extend(absent.filter(|id| record.blobs.contains(id)));
         required.extend(found.0.as_slice());
         special.extend(found.1);
         keep.sort_unstable();

@@ -811,8 +811,9 @@ With this route, an administrator names the refs that keep their contents. Each
 other present content gets a mark. The SDK has no method for it.
 
 A mark changes no read, and the content stays readable. A push or a fetch that
-needs a content removes its mark in the same publish. Without a request, no
-content gets a mark, for example after a force push.
+needs a content removes its mark in the same publish. A push that sends a content
+with a permitted path in the history of its refs also removes the mark. Without a
+request, no content gets a mark, for example after a force push.
 
 `GET` needs the read permission. It gives the present numbers (`no-store`):
 

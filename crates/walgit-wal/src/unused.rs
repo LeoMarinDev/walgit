@@ -288,19 +288,23 @@ impl MarksBatch {
         })
     }
 
-    pub(crate) fn apply(&mut self, needs: &Needs) {
+    /// Returns whether a mark goes away. The caller must then write a manifest, also for a
+    /// request that changes nothing else.
+    pub(crate) fn apply(&mut self, needs: &Needs) -> bool {
         let Some(current) = &self.current else {
-            return;
+            return false;
         };
         let kept = match needs {
-            Needs::None => return,
+            Needs::None => return false,
             Needs::Ids(ids) => current.without(ids),
             Needs::Unknown => MarkedSet::default(),
         };
-        if kept.len() < current.len() {
+        let removes = kept.len() < current.len();
+        if removes {
             self.changed = true;
             self.current = Some(Arc::new(kept));
         }
+        removes
     }
 
     /// The marks for the next manifest: the outer `None` for no change, the inner one if
@@ -466,14 +470,12 @@ mod tests {
             ..MarksBatch::default()
         };
         let ids = |n| Needs::Ids(Arc::new(AbsentSet::from_unsorted(vec![id(n)])));
-        state.apply(&Needs::None);
-        state.apply(&ids(4));
+        assert!(!state.apply(&Needs::None) && !state.apply(&ids(4)));
         assert!(!state.changed);
-        state.apply(&ids(1));
-        state.apply(&ids(2));
+        assert!(state.apply(&ids(1)) && state.apply(&ids(2)));
         let left: Vec<_> = state.current.iter().flat_map(|m| m.ids()).collect();
         assert_eq!((left, state.changed), (vec![id(3)], true));
-        state.apply(&Needs::Unknown);
+        assert!(state.apply(&Needs::Unknown) && !state.apply(&Needs::Unknown));
         assert!(state.current.unwrap().is_empty());
     }
 }

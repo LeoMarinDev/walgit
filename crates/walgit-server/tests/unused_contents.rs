@@ -426,6 +426,47 @@ async fn a_ref_that_comes_back_removes_the_marks_of_its_contents() {
     }
 }
 
+/// A push of `name` whose old and new ID are `commit`, with a pack of `ids`.
+async fn send_again(front: &Front, src: &Source, name: &str, commit: &str, ids: &[&str]) {
+    let list = ids.join("\n") + "\n";
+    let pack = try_git(src.dir.path(), &["pack-objects", "-q", "--stdout"], &list);
+    assert!(pack.status.success(), "{pack:?}");
+    let line = format!("{commit} {commit} {name}\0report-status agent=raw/1\n");
+    let mut body = format!("{:04x}{line}0000", line.len() + 4).into_bytes();
+    body.extend(pack.stdout);
+    let sent = reqwest::Client::new()
+        .post(format!("{}/git-receive-pack", front.url()))
+        .header("Content-Type", "application/x-git-receive-pack-request")
+        .body(body)
+        .send();
+    let answer = step("send push", sent).await.unwrap();
+    let report = step("read report", answer.text()).await.unwrap();
+    assert!(report.contains(&format!("ok {name}")), "{report}");
+}
+
+/// A push sends contents of a known commit that are present and have a mark. The client
+/// relies on them after the push, so a later batch must not delete them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sent_content_with_a_mark_stays() {
+    let src = source();
+    // A ref whose range starts later, and a ref without contents.
+    for (name, commit, sent) in [(MAIN, &src.c3, &src.a1), (SIDE, &src.s1, &src.side1)] {
+        let front = front(&src).await;
+        front.fetch(MAIN, &src.c3, "", &src.c1).await.unwrap();
+        front.fetch(SIDE, &src.s1, "", &src.s1).await.unwrap();
+        front.mark(&[starts(MAIN, &src.c3, &[&src.c3])]).await;
+        let marked = ids(&[&src.a1, &src.a2, &src.old1, &src.side1]);
+        assert_eq!(front.marks().await, marked);
+
+        send_again(&front, &src, name, commit, &[commit, sent]).await;
+        let rest = &marked - &ids(&[sent]);
+        assert_eq!(front.marks().await, rest, "{name}");
+        delete(&front.server.state).await.unwrap();
+        front.check_deleted(&rest).await;
+        assert!(front.stored(true).await.contains(sent), "{name}");
+    }
+}
+
 /// T11: `keep` for a branch and a tag, and a fetched ref without its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_named_ref_keeps_the_stated_contents() {

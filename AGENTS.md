@@ -876,9 +876,11 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   of the present refs, but the repository can know a commit without its contents (D50). So the push also compares the
   sent blobs with the absent-blob record and searches the history of the pushed refs for them. It stores each one that
   has a permitted path there and that the rule permits (D72), and the record no longer names it.
+  - The push does the same search for a sent content that is present and has a mark (D79), and removes the mark.
   - A push whose old and new ID are equal, with a pack, is valid for this purpose. `web/API.md` has both requests.
   - The search reads the newest commits first and stops when it has each content. A content without a permitted path
-    costs the complete history, up to the deadline of the push. A push without an absent content starts no search.
+    costs the complete history, up to the deadline of the push. A push without an absent or marked content starts no
+    search.
   - **Rejected.** Hide fewer refs: each push then walks known history.
 - **D76 (2026-12-29): A ref can have no contents.** `contents: false` in a content fetch stores the commits and trees of
   a ref. Its entry in the absent-blob record keeps the known commits, so the next fetch is small. The audit does not
@@ -928,7 +930,8 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **State number.** `content_state` changes with each ref, range and mark. The request names the number for which its
     list of refs is correct, and its CAS tests this number. A fetch with contents that changes no ref also changes it.
   - **Return of a content.** A push or a fetch removes the marks of the contents that its refs need, in its own CAS. If
-    it cannot calculate them in 30 seconds, it removes all marks. The next request makes them again.
+    it cannot calculate them in 30 seconds, it removes all marks. The next request makes them again. A push also
+    removes the marks of the contents that it sends (D75), and this alone is a reason for a CAS.
   - **Errors.** A part of the needed contents is never a result: each error of `git` and each limit ends the request
     with `incomplete`, and nothing changes. Answers and tasks have only numbers.
   - **Cost.** With marks, each push takes the guarded path, because the short path tests the serving copy, which can
