@@ -262,7 +262,8 @@ private_hosts = []                # hosts that can have a private address or use
                                   # exact names in lowercase, no port, no pattern; every other host must be public
 max_bytes = "2GiB"                # upper limit for the received files of one content fetch, for the pack that joins them and for the
                                   # indexed result; a request can only decrease it. All three exist at the same time:
-                                  # plan disk space for 3 times this value for each of 4 fetches at the same time
+                                  # plan disk space for 3 times this value for each of 4 fetches at the same time.
+                                  # 4 requests that mark unused contents can run beside them; they only link the packs
 remote_commits_max_bytes = "512MiB"  # upper limit for the private files of one POST /api/v1/remote-commits; a request can only
                                   # decrease it. Plan disk space for 4 times this value, because 4 calls can run at the same
                                   # time, and some more: the data that arrives between two looks (200 ms) can exceed the limit

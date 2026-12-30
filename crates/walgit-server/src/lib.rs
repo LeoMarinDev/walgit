@@ -126,6 +126,8 @@ pub struct AppState {
     pub tls: Option<Arc<tls::Tls>>,
     /// Places for content fetches, for all repositories of this instance.
     pub fetches: tokio::sync::Semaphore,
+    /// Places for requests that mark unused contents. A long one must not hold back a fetch.
+    pub marks: tokio::sync::Semaphore,
     /// `[policy] baseline`, parsed at startup: judged before every repository's own
     /// `policy.json` (`docs/POLICY.md`). In memory, so it costs a push no store request.
     pub policy_baseline: Option<policy::RepoPolicy>,
@@ -193,6 +195,7 @@ impl AppState {
             follow: follow::FollowStatuses::default(),
             tls,
             fetches: tokio::sync::Semaphore::new(content_fetch::MAX_FETCHES),
+            marks: tokio::sync::Semaphore::new(unused_contents::MAX_REQUESTS),
             policy_baseline,
         });
         if let Some(reads) = state.registry.take_failed_reads() {

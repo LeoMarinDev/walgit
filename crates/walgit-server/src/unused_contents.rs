@@ -42,6 +42,9 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 const MAX_REFS: usize = 10_000;
 const MAX_STARTS: usize = 100;
 const MAX_CALCULATIONS: u32 = 5;
+/// Requests at the same time on this host. Their private directories are outside the eviction
+/// of the cache, so all repositories share one limit.
+pub(crate) const MAX_REQUESTS: usize = 4;
 const TIME_LIMIT: Duration = Duration::from_hours(1);
 /// How often the work looks for a drain.
 const POLL: Duration = Duration::from_millis(200);
@@ -407,9 +410,8 @@ async fn mark(
     reporter: &Reporter,
     deadline: Instant,
 ) -> Result<Value, FetchFailure> {
-    // The private directories are outside the eviction of the cache, as for a fetch.
     let permit = async {
-        let permit = st.fetches.acquire().await;
+        let permit = st.marks.acquire().await;
         permit.map_err(|e| Stop::Failed(incomplete("waiting for a place", &e)))
     };
     let _permit = match bounded(deadline, permit).await {

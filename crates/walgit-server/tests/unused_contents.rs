@@ -668,6 +668,22 @@ async fn a_ref_that_a_request_left_without_contents_keeps_a_later_blob() {
     assert!(lost.is_empty(), "{lost:#?}");
 }
 
+/// A mark request can run for an hour, and a fetch counts its wait against its time limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mark_requests_and_fetches_do_not_wait_for_each_other() {
+    let src = source();
+    let front = front(&src).await;
+    let state = &front.server.state;
+    let marks = state.marks.acquire_many(4).await.unwrap();
+    let fetched = front.fetch(MAIN, &src.c3, "", &src.c1);
+    step("fetch", fetched).await.unwrap();
+    drop(marks);
+    let _fetches = state.fetches.acquire_many(4).await.unwrap();
+    let refs = [starts(MAIN, &src.c3, &[&src.c3])];
+    let marked = step("mark", front.mark(&refs)).await;
+    assert_eq!(marked["marked"]["objects"], 3);
+}
+
 /// T11: `keep` for a branch and a tag, and a fetched ref without its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_named_ref_keeps_the_stated_contents() {

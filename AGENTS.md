@@ -932,6 +932,8 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Needs.** A ref with a range needs the contents of its range. A ref without a range needs its complete history,
     because the repository can have the only copy. A push that creates a deleted ref again removes its old range.
     A ref that does not lead to a commit needs all contents of its target, also with a range or without contents.
+  - **Places.** 4 requests run at the same time on a host. They have their own places, because a request can take an
+    hour and a fetch counts its wait for a place against its time limit.
   - **State number.** `content_state` changes with each ref, range and mark. The request names the number for which its
     list of refs is correct, and its CAS tests this number. A fetch with contents that changes no ref also changes it.
   - **Return of a content.** A push or a fetch removes the marks of the contents that its refs need, in its own CAS. If
