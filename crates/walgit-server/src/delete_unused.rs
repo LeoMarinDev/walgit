@@ -151,13 +151,7 @@ async fn round(
     }
 
     let batch = select(&packs, cfg.maintenance.unused_batch_bytes.as_u64())?;
-    let bytes = |p: &PackRef| p.pack_size.saturating_add(p.idx_size);
-    let live: u64 = view.manifest.packs.iter().map(bytes).sum();
-    let chosen = view.manifest.packs.iter();
-    let chosen = chosen.filter(|p| batch.inputs.contains(&p.checksum));
-    let chosen: u64 = chosen.map(bytes).sum();
-    // The scratch has a copy of each live pack. The new packs are there and in the cache.
-    let necessary = live.saturating_add(chosen.saturating_mul(2));
+    let (live, necessary) = necessary_space(&view.manifest.packs, &batch.inputs);
     let space = walgit_wal::free_space(&cfg.cache.dir);
     if space.is_some_and(|space| space < necessary) {
         tracing::warn!(repo = %handle.id(), necessary, space, "no space to delete unused contents");
@@ -183,6 +177,20 @@ async fn round(
     let marked = marked.filter_map(|id| Some((*id, marks.unused_at(id)?)));
     let deleted = Arc::new(MarkedSet::new(marked));
     seal(st, handle, cfg, lease, &view, &batch, &sealed, deleted).await
+}
+
+/// The bytes of the live packs, and the free bytes that a batch with `inputs` needs.
+fn necessary_space(packs: &[PackRef], inputs: &[String]) -> (u64, u64) {
+    let (mut live, mut chosen) = (0u64, 0u64);
+    for pack in packs {
+        let bytes = pack.pack_size.saturating_add(pack.idx_size);
+        live = live.saturating_add(bytes);
+        if inputs.contains(&pack.checksum) {
+            chosen = chosen.saturating_add(bytes);
+        }
+    }
+    // The scratch has a copy of each live pack. The new packs are there and in the cache.
+    (live, live.saturating_add(chosen.saturating_mul(2)))
 }
 
 /// Seals the new packs. After a change of the repository, the same packs stay correct if
@@ -538,6 +546,26 @@ mod tests {
         // One pack less is possible.
         let batch = select(&packs[1..], u64::MAX).unwrap();
         assert!(batch.deleted.contains(&id(1)) && batch.inputs.len() <= MAX_REPLACEMENT_PACKS);
+    }
+
+    #[test]
+    fn a_batch_needs_space_for_all_live_packs_and_two_copies_of_its_inputs() {
+        let pack = |name: &str, pack_size, idx_size| PackRef {
+            checksum: name.into(),
+            pack_size,
+            idx_size,
+            ..Default::default()
+        };
+        let mut packs = vec![pack("a", 1000, 24), pack("b", 300, 12), pack("c", 50, 6)];
+        let inputs = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(necessary_space(&packs, &inputs(&["b"])), (1392, 2016));
+        assert_eq!(necessary_space(&packs, &inputs(&["a", "c"])), (1392, 3552));
+        // A wrong size gives too much space, not an overflow.
+        packs.push(pack("d", u64::MAX, 1));
+        assert_eq!(
+            necessary_space(&packs, &inputs(&["d"])),
+            (u64::MAX, u64::MAX)
+        );
     }
 
     #[test]

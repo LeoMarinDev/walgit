@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use walgit_config::Config;
 use walgit_git::RepoId;
 use walgit_proto::keys;
+use walgit_proto::v1::{UnusedBlobs, UnusedGroup};
 use walgit_server::maintain::Unit;
 use walgit_server::{AppState, ops};
 use walgit_store::fault::FaultStore;
@@ -1476,6 +1477,167 @@ async fn a_stopped_git_process_deletes_nothing() {
         }
     }
     delete(&front.server.state).await.unwrap();
+    front.check_deleted(&unused(&src)).await;
+}
+
+impl Front {
+    /// Replaces the marks. Each ID gets a mark with its time in seconds.
+    async fn set_marks(&self, marks: &[(&String, i64)]) {
+        let mut groups = std::collections::BTreeMap::<i64, BTreeSet<Vec<u8>>>::new();
+        for (id, seconds) in marks {
+            let id = walgit_git::ObjectId::from_hex(id.as_bytes()).unwrap();
+            groups
+                .entry(*seconds)
+                .or_default()
+                .insert(id.as_slice().to_vec());
+        }
+        let groups = groups.into_iter().map(|(seconds, ids)| UnusedGroup {
+            unused_at: Some(prost_types::Timestamp { seconds, nanos: 0 }),
+            oids: ids.into_iter().flatten().collect::<Vec<u8>>().into(),
+        });
+        let file = UnusedBlobs {
+            version: 1,
+            object_format: "sha1".into(),
+            groups: groups.collect(),
+        };
+        let bytes = prost::Message::encode_to_vec(&file);
+        let (key, size) = (keys::unused_blobs_key(&bytes), bytes.len() as u64);
+        let store = self.handle.store();
+        store
+            .put_bytes(&key, bytes, PutMode::Overwrite)
+            .await
+            .unwrap();
+        let changed = self.handle.change_manifest(|m| {
+            let descriptor = m.unused_blobs.as_mut().unwrap();
+            descriptor.key.clone_from(&key);
+            (descriptor.size, descriptor.count) = (size, marks.len() as u64);
+            true
+        });
+        assert!(changed.await.unwrap());
+    }
+
+    /// The checksums of the live packs.
+    async fn live(&self) -> BTreeSet<String> {
+        self.sync().await;
+        let manifest = self.handle.manifest();
+        manifest.packs.iter().map(|p| p.checksum.clone()).collect()
+    }
+}
+
+/// A mark that is not old enough stays, also if a batch deletes an older one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_deletes_only_the_contents_whose_delay_is_over() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let now = walgit_proto::time::now().seconds;
+    let marks = [(&src.a1, now - 7200), (&src.a2, now), (&src.old1, now)];
+    front.set_marks(&marks).await;
+    let host = second_host_with(&front, |c| {
+        c.maintenance.unused_contents_delay = Duration::from_hours(1);
+    });
+    let host = host.await;
+    let done = delete(&host.state).await.unwrap();
+    assert_eq!(done["objects"], 1, "{done}");
+    front.check_deleted(&ids(&[&src.a1])).await;
+    assert_eq!(front.marks().await, ids(&[&src.a2, &src.old1]));
+    assert_eq!(delete(&host.state).await.unwrap()["result"], "not_due");
+}
+
+/// A mark on a needed content is a fault of another part. A batch removes only the mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_keeps_a_needed_content_with_a_mark() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    front
+        .set_marks(&[(&src.a1, 1), (&src.a3, 1), (&src.x1, 2)])
+        .await;
+    let done = delete(&front.server.state).await.unwrap();
+    assert_eq!(done["objects"], 1, "{done}");
+    front.check_deleted(&ids(&[&src.a1])).await;
+    assert_eq!(front.marks().await, ids(&[]));
+    assert!(front.has(&src.a3) && front.has(&src.x1));
+}
+
+/// Another live pack gets a deleted content while the batch waits at its CAS. A repeat of
+/// the seal cannot succeed, so the batch makes new packs at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_pack_with_a_deleted_content_starts_the_batch_again() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let host = second_host(&front).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let extra = blob(src.dir.path(), &src.s1, "side.txt");
+    let list = format!("{}\n{extra}\n", src.a1);
+    let base = scratch.path().join("pack");
+    let made = try_git(
+        src.dir.path(),
+        &["pack-objects", "-q", base.to_str().unwrap()],
+        &list,
+    );
+    let checksum = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+    let path = scratch.path().join(format!("pack-{checksum}.pack"));
+    let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+    let manifest = front.handle.manifest();
+    let pack = walgit_proto::v1::PackRef {
+        checksum: checksum.clone(),
+        pack_size: size(&path),
+        idx_size: size(&path.with_extension("idx")),
+        object_count: 2,
+        published_at: Some(walgit_proto::time::now()),
+        ref_policy: manifest.packs[0].ref_policy.clone(),
+        pack_groups: manifest.packs[0].pack_groups.clone(),
+        audience: manifest.packs[0].audience,
+        ..Default::default()
+    };
+    let class = walgit_wal::PackClassification::from_pack(&pack);
+    let count = || host.link.stats().ops.load(Ordering::Relaxed);
+    let (done, (live, before)) = batch_after(&host, async {
+        let publish = front.handle.publish_prepared_pack(&path, &pack, class, &[]);
+        publish.await.unwrap();
+        (front.live().await, count())
+    })
+    .await;
+    assert!(live.contains(&checksum));
+    let requests = count() - before;
+    assert_eq!(done["objects"], 3, "{done}");
+    assert!(!front.live().await.contains(&checksum));
+    front.check_deleted(&unused(&src)).await;
+    // 32 requests. Repeats of the seal before the new packs need 52.
+    assert!(requests < 42, "{requests} requests");
+}
+
+/// The bytes of a deleted pack can still go away, so a batch with an equal output gives it
+/// another checksum.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_never_makes_a_deleted_pack_live() {
+    let src = source();
+    let front = Front::with_marks(&src).await;
+    let host = second_host(&front).await;
+    let before = front.live().await;
+    // The outputs are live, and the batch is before its CAS.
+    let (stopped, outputs) = held_at(&host, keys::ABSENT_DIR, delete(&host.state), async {
+        let outputs = &front.live().await - &before;
+        let changed = front.handle.change_manifest(|m| {
+            m.packs.retain(|p| !outputs.contains(&p.checksum));
+            for checksum in &outputs {
+                m.retired_packs.push(walgit_proto::v1::RetiredPack {
+                    checksum: checksum.clone(),
+                    delete_after: Some(walgit_proto::time::now()),
+                    deleted: true,
+                    ..Default::default()
+                });
+            }
+            true
+        });
+        assert!(changed.await.unwrap());
+        outputs
+    })
+    .await;
+    assert!(!outputs.is_empty());
+    stopped.unwrap_err();
+    let done = delete(&host.state).await.unwrap();
+    assert_eq!(done["objects"], 3, "{done}");
+    assert!(front.live().await.is_disjoint(&outputs));
     front.check_deleted(&unused(&src)).await;
 }
 

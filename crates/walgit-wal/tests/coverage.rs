@@ -1324,7 +1324,24 @@ async fn delete_under(
     ids: &[(&str, i64)],
     during: Option<impl AsyncFnOnce(&Arc<MemoryStore>)>,
 ) -> Deleted {
-    let limit = std::time::Duration::from_secs(20);
+    delete_beside(kept, ids, async |store, link, _| {
+        if let Some(during) = during {
+            let claim = link.gate_next("put", "/log/");
+            let limit = std::time::Duration::from_secs(20);
+            tokio::time::timeout(limit, claim.entered()).await.unwrap();
+            during(store).await;
+            claim.release();
+        }
+    })
+    .await
+}
+
+/// As [`delete_under`], but `meanwhile` runs beside the delete and arms its own gates.
+async fn delete_beside(
+    kept: &[&str],
+    ids: &[(&str, i64)],
+    meanwhile: impl AsyncFnOnce(&Arc<MemoryStore>, &FaultStore, &Arc<RepoHandle>),
+) -> Deleted {
     let store = MemoryStore::shared();
     let dir = tempfile::tempdir().unwrap();
     let link = FaultStore::new(store.clone(), "delete", 1);
@@ -1365,13 +1382,9 @@ async fn delete_under(
         expire: std::collections::BTreeSet::new(),
         delete_after: at(100),
     };
-    let claim = during.is_some().then(|| link.gate_next("put", "/log/"));
+    // It comes first in the join, so it arms its gates before the delete touches the store.
     let contend = async {
-        if let (Some(claim), Some(during)) = (claim, during) {
-            tokio::time::timeout(limit, claim.entered()).await.unwrap();
-            during(&store).await;
-            claim.release();
-        }
+        meanwhile(&store, &link, &h).await;
         committed_manifest(&store).await
     };
     let inputs = std::slice::from_ref(&input.checksum);
@@ -1419,6 +1432,35 @@ async fn a_delete_commits_the_packs_the_record_and_the_marks() {
     let marks = deleted.handle.load_unused(&committed).await.unwrap();
     assert_eq!(marks.unwrap().ids().collect::<Vec<_>>(), [oid(NEW)]);
     assert_eq!(committed.unused_blobs.unwrap().marked_revision, 1);
+}
+
+/// The next pass can repeat a delete, so a late attempt holds back no push of its host.
+#[tokio::test]
+async fn a_push_does_not_wait_for_a_late_attempt_of_a_delete() {
+    let limit = std::time::Duration::from_secs(20);
+    let deleted = delete_beside(&["conserved"], &[(TIP, 1)], async |store, link, handle| {
+        let mut claim = link.gate_next("put", "/log/");
+        // These commits change no ref, so the plan of the delete stays correct.
+        for _ in 1..=3 {
+            tokio::time::timeout(limit, claim.entered()).await.unwrap();
+            land(store, &[], |_| {}).await;
+            let next = link.gate_next("put", "/log/");
+            claim.release();
+            claim = next;
+        }
+        tokio::time::timeout(limit, claim.entered()).await.unwrap();
+        let pushed = tokio::time::timeout(limit, push_tag(handle, 1)).await;
+        claim.release();
+        pushed.expect("a push waits for the fourth attempt of a delete");
+    })
+    .await;
+    // The new ref ends the delete.
+    let result = &deleted.result;
+    assert!(
+        matches!(result, Err(walgit_wal::WalError::StateChanged)),
+        "{result:?}"
+    );
+    assert_eq!(committed_manifest(&deleted.store).await, deleted.foreign);
 }
 
 /// The outputs lose exactly the blobs of the delete.
