@@ -108,7 +108,7 @@ message BaseRebuild {
 // absent/<sha256>.pb, named by the SHA-256 of its bytes, immutable. A commit, a
 // tree or a ref target is never permitted to be absent.
 message AbsentBlobs {
-  // 1, or 2 if `refused` has an entry.
+  // 3 if a range has `no_contents`, else 2 if `refused` has an entry, else 1.
   uint32 version = 1;
   // Equal to Manifest.object_format.
   string object_format = 2;

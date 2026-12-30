@@ -9305,11 +9305,16 @@ async fn a_stored_content_that_the_record_names_stays_readable() {
 /// A repository that knows `c3` without one content. All contents are in the record.
 async fn known_without_contents(server: &Server, src: &Source) -> Arc<RepoHandle> {
     let absent = [&*src.a1, &src.a2, &src.a3, &src.b3, &src.old1, &src.x1];
-    let handle = store_with(server, src, "r", &absent).await;
+    known_without(server, src, &absent).await
+}
+
+/// A repository that knows `c3` without these contents. No ref has a range.
+async fn known_without(server: &Server, src: &Source, absent: &[&str]) -> Arc<RepoHandle> {
+    let handle = store_with(server, src, "r", absent).await;
     let manifest = handle.manifest();
     let record = AbsentRecord {
         object_format: manifest.object_format.clone(),
-        blobs: Arc::new(set_of(&absent)),
+        blobs: Arc::new(set_of(absent)),
         refused: Arc::default(),
         ranges: Vec::new(),
         paths: Vec::new(),
@@ -9454,7 +9459,8 @@ fn bare(name: &str, sha: &str, expected_old: &str) -> Value {
 async fn a_ref_without_contents_moves_and_gets_its_contents_later() {
     let src = source();
     let (_remote, url) = remote_with(&src, |_| {}).await;
-    let (server, handle) = empty_front(|_| {}).await;
+    let trace = Trace::new();
+    let (server, handle) = empty_front(|c| c.git.binary = trace.git()).await;
     let other = "refs/heads/other";
 
     // `MAIN` gets contents, `other` gets none.
@@ -9473,6 +9479,19 @@ async fn a_ref_without_contents_moves_and_gets_its_contents_later() {
     let value = fetch(&server, "r", &same).await.unwrap();
     eprintln!("SAME {value}");
     assert_eq!((&value["seq"], &value["bytes"]), (&json!(0), &json!(0)));
+
+    // Only the entry of `side` knows `s1`, so the remote sends only the new commit.
+    let side = "refs/heads/side";
+    let first = request(&url, &[bare(side, &src.s1, "")]);
+    fetch(&server, "r", &first).await.unwrap();
+    let s2 = commit_on(&src, &src.s1, "side.txt", "s2");
+    add_to_remote(&src, &url, &[&s2]);
+    trace.clear();
+    let next = request(&url, &[bare(side, &s2, &src.s1)]);
+    fetch(&server, "r", &next).await.unwrap();
+    assert_eq!(ref_at(&handle, side), Some(s2));
+    let haves = trace.haves();
+    assert!(haves.contains(&src.s1), "{haves:?}");
 
     // A fast-forward of a ref with contents: the old contents stay, the new ones do not come.
     let next = request(&url, &[bare(MAIN, &src.c4, &src.c3)]);
@@ -9878,5 +9897,92 @@ async fn a_repository_with_sha256_can_have_a_ref_without_contents() {
     assert_eq!(record(&handle).await.absent, sorted(&old));
     drop(step("sync", handle.sync()).await.unwrap());
     assert_eq!(objects(&handle), reachable(&src, &[&src.c3], &old));
+    assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
+}
+
+/// The pack has no tree, and no ref has a range, so only the search in the history of the
+/// pushed ref shows that the content is a `.gitmodules`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_checks_a_special_file_of_a_known_commit() {
+    let mut src = source();
+    let text = bad_modules("known commit");
+    src.c3 = commit_files(&src, &src.c3, &[(".gitmodules", Some(&text))]);
+    let bad = blob(&src, &src.c3, ".gitmodules");
+    for check in [false, true] {
+        let server = front_with(|c| c.wal.fsck_objects = check).await;
+        let handle = known_without(&server, &src, &[&bad]).await;
+        let body = push_body(&[(NEXT, "", &src.c3)], &pack_of(&src, &[&bad]));
+        let report = send_push(&server.base_url, "r", body).await;
+        let saved = record(&handle).await;
+        let stored = has(&stored_ids(&handle).await, &bad);
+        if check {
+            let refused = report.lines().find(|l| l.contains(&format!("ng {NEXT} ")));
+            let error = format!("{bad}: gitmodulesName");
+            assert!(refused.is_some_and(|l| l.contains(&error)), "{report}");
+            assert_eq!(ref_at(&handle, NEXT), None);
+            assert!(!stored);
+            assert_eq!(saved.absent, std::slice::from_ref(&bad));
+        } else {
+            assert_ok(&report, NEXT);
+            assert!(stored && saved.absent.is_empty(), "{saved:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_keeps_a_content_behind_more_than_a_thousand_commits() {
+    let mut src = source();
+    let work = src.dir.path();
+    let commit = |n: usize| {
+        let (path, text) = if n == 0 {
+            ("deep.txt", "deep".to_owned())
+        } else {
+            ("new.txt", n.to_string())
+        };
+        let head = "commit refs/heads/deep\ncommitter a <a@example.org> 1 +0000\ndata 1\nx\n";
+        let size = text.len();
+        format!("{head}M 100644 inline {path}\ndata {size}\n{text}\n")
+    };
+    let lines: String = (0..1100).map(commit).collect();
+    git(work, &["fast-import", "--quiet"], &lines);
+    src.c3 = git(work, &["rev-parse", "refs/heads/deep"], "");
+    let deep = blob(&src, &src.c3, "deep.txt");
+    let server = front_with(|_| {}).await;
+    let handle = known_without(&server, &src, &[&deep]).await;
+    let body = push_body(&[(NEXT, "", &src.c3)], &pack_of(&src, &[&deep]));
+    assert_ok(&send_push(&server.base_url, "r", body).await, NEXT);
+    assert!(record(&handle).await.absent.is_empty());
+    assert!(has(&stored_ids(&handle).await, &deep));
+}
+
+/// A new path list makes the contents of each range necessary, but not those of a ref
+/// without contents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_path_list_needs_no_contents_of_a_ref_without_contents() {
+    let src = source();
+    let (_remote, url) = remote_with(&src, |_| {}).await;
+    let (server, handle) = empty_front(|_| {}).await;
+    let other = "refs/heads/other";
+    let refs = [entry(MAIN, &src.c3, "", &src.c3), bare(other, &src.c5, "")];
+    let mut first = request(&url, &refs);
+    first["paths"] = json!(["**", "!b.txt"]);
+    fetch(&server, "r", &first).await.unwrap();
+    let only = blob(&src, &src.c5, "a.txt");
+    let absent = record(&handle).await.absent;
+    assert!(absent.contains(&only) && absent.contains(&src.b3));
+    let before = ranges(&handle).await;
+
+    let mut wider = request(&url, &[entry("refs/heads/side", &src.s1, "", &src.s1)]);
+    wider["paths"] = json!(["**"]);
+    fetch(&server, "r", &wider).await.unwrap();
+    let saved = record(&handle).await;
+    assert!(!saved.absent.contains(&src.b3), "{saved:?}");
+    assert!(saved.absent.contains(&only), "{saved:?}");
+    let after = ranges(&handle).await;
+    assert!(
+        before.iter().all(|range| after.contains(range)),
+        "{after:?}"
+    );
+    assert_eq!(ref_at(&handle, other), Some(src.c5.clone()));
     assert_eq!(audit(&server.state, &handle, &[]).await.0.problems, 0);
 }

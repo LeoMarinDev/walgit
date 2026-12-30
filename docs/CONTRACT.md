@@ -190,7 +190,8 @@ pub mod content_fetch {  // a history without contents, then the named contents.
     pub async fn link_live(self: &Arc<Self>, packs: Vec<LivePack>, guard: impl Send) -> Result<(), GitError>;
     /// Commits, trees and tags. The remote learns only the IDs of `haves`. Returns the tips that were absent.
     pub async fn fetch_history(self: &Arc<Self>, access, haves, tips, watch) -> Result<Vec<ObjectId>, FetchError>;
-    pub async fn check_no_contents(&self) -> Result<(), FetchError>;  // FilterUnsupported
+    /// `named` has the contents that a tag names: a remote always sends these.
+    pub async fn check_no_contents(&self, named: &AbsentSet) -> Result<(), FetchError>;  // FilterUnsupported
     pub async fn fetch_contents(&self, access, ids: &AbsentSet, watch) -> Result<(), FetchError>;  // these blobs only
     /// One pack without the objects of the linked packs, in an own repository. A blob that `required` does not
     /// name stays out. None = nothing is new. The caller walks this repository before it publishes the pack.

@@ -912,6 +912,12 @@ mod tests {
             drop_refusals(&self.registry, "t/r", apply, &mut out).await?;
             Ok(String::from_utf8(out).unwrap())
         }
+
+        async fn downgrade(&self) -> Result<String> {
+            let mut out = Vec::new();
+            downgrade_record(&self.registry, "t/r", true, &mut out).await?;
+            Ok(String::from_utf8(out).unwrap())
+        }
     }
 
     async fn publish_record(handle: &RepoHandle, record: AbsentRecord) {
@@ -1337,6 +1343,68 @@ mod tests {
         }
     }
 
+    /// A range of `name`. Without `from`, the ref has no contents.
+    fn range_of(
+        name: &str,
+        from: Option<ObjectId>,
+        tip: ObjectId,
+    ) -> walgit_proto::v1::ContentRange {
+        walgit_proto::v1::ContentRange {
+            name: name.into(),
+            content_from: from.map(|id| id.to_string()).unwrap_or_default(),
+            fetched: tip.to_string(),
+            remote: "https://git.example/r.git".into(),
+            no_contents: from.is_none(),
+        }
+    }
+
+    #[tokio::test]
+    async fn downgrade_record_reads_a_changed_record_again() {
+        let mut first = absent_record(&[blob(LARGE), blob(EXCLUDED)]);
+        first.ranges = vec![range_of("refs/heads/a", None, blob(8))];
+        let mut changed = absent_record(&all_blobs());
+        changed.ranges = vec![
+            range_of("refs/heads/a", None, blob(8)),
+            range_of("refs/heads/b", Some(blob(9)), blob(8)),
+            range_of("refs/heads/c", None, blob(8)),
+        ];
+        let newer = changed.clone();
+        let run = async |command: Host| command.downgrade().await;
+        let (result, writer) = run_beside(first, run, async |handle| {
+            publish_record(&handle, newer).await;
+        })
+        .await;
+        let out = result.unwrap();
+        assert_eq!(out.matches("refs/heads/a ").count(), 2, "{out}");
+        assert_eq!(out.matches("refs/heads/c ").count(), 1, "{out}");
+        assert!(out.contains("removed 2 entries"), "{out}");
+        // The entry and the ID that the other writer added stay.
+        changed.ranges.retain(|range| !range.no_contents);
+        assert_eq!(stored_record(&*writer.open().await).await, (2, changed));
+    }
+
+    #[tokio::test]
+    async fn downgrade_record_works_with_sha256() {
+        let id = |n: u8| ObjectId::from_bytes_or_panic(&[n; 32]);
+        let mut record = AbsentRecord {
+            object_format: "sha256".into(),
+            blobs: Arc::new(AbsentSet::from_unsorted(vec![id(LARGE), id(EXCLUDED)])),
+            refused: Arc::default(),
+            ranges: vec![
+                range_of("refs/heads/a", None, id(8)),
+                range_of("refs/heads/b", Some(id(9)), id(8)),
+            ],
+            paths: vec!["docs/**".into()],
+        };
+        let (store, host) = with_record_of(ObjectFormat::Sha256, Some(record.clone())).await;
+        assert_eq!(stored_record(&*host.open().await).await.0, 3);
+        let out = host.downgrade().await.unwrap();
+        assert!(out.contains(&format!("refs/heads/a {} ", id(8))), "{out}");
+        let cold = Host::new(store, ContentsConfig::default());
+        record.ranges.remove(0);
+        assert_eq!(stored_record(&*cold.open().await).await, (1, record));
+    }
+
     #[tokio::test]
     async fn drop_refusals_without_a_refused_content_has_no_work() {
         for record in [None, Some(absent_record(&[blob(EXCLUDED)]))] {
@@ -1354,7 +1422,16 @@ mod tests {
         first: &[ObjectId],
         change: impl AsyncFnOnce(Arc<RepoHandle>),
     ) -> (Result<String>, Host) {
-        let (store, writer) = with_record(Some(absent_record(first))).await;
+        let run = async |command: Host| command.run(true).await;
+        run_beside(absent_record(first), run, change).await
+    }
+
+    async fn run_beside(
+        first: AbsentRecord,
+        run: impl AsyncFnOnce(Host) -> Result<String>,
+        change: impl AsyncFnOnce(Arc<RepoHandle>),
+    ) -> (Result<String>, Host) {
+        let (store, writer) = with_record(Some(first)).await;
         let link = walgit_store::fault::FaultStore::new(store, "command", 1);
         let command = Host::new(link.clone(), ContentsConfig::default());
         command.open().await;
@@ -1364,7 +1441,7 @@ mod tests {
             change(writer.open().await).await;
             gate.release();
         };
-        let both = async { tokio::join!(command.run(true), between) };
+        let both = async { tokio::join!(run(command), between) };
         let limit = std::time::Duration::from_secs(30);
         let (result, ()) = tokio::time::timeout(limit, both).await.unwrap();
         (result, writer)
