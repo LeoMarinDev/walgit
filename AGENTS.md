@@ -902,7 +902,8 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     can stay in the bucket.
   - A fetch skips a tag that does not lead to a commit, so such a tag does not stop the other refs.
   - **Another target.** A push can move such a ref to a blob, a tree or a tag of one. The entry then has no effect, and
-    the ref keeps all contents of its target (D50). The next request for marks removes the entry.
+    the ref keeps all contents of its target (D50). The next request for marks removes the entry. The audit reports a
+    lost content of such a target, also for a ref without an entry (`docs/INTEGRITY.md`).
   - **Rejected.** No entry for such a ref: each fetch then downloads the history again.
 - **D77 (2026-12-29): `POST /api/v1/remote-commits` tests commits at a remote and stores nothing.** A "no" needs a
   proof. Each other case is "unknown" with a reason.

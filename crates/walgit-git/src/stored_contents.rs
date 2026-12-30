@@ -2,9 +2,10 @@
 
 use std::path::Path;
 
+use gix::bstr::ByteSlice;
 use gix_hash::ObjectId;
 
-use crate::content_rule::git_records;
+use crate::content_rule::{PathList, git_records, tree_contents};
 use crate::stop::StopSignal;
 use crate::{AbsentSet, GitError};
 
@@ -98,21 +99,66 @@ pub fn commits_of(
     ids: &[ObjectId],
     stop: &StopSignal,
 ) -> Result<Vec<Option<ObjectId>>, GitError> {
+    peeled(git_dir, ids, "^{commit}", stop)
+}
+
+/// The blobs of `absent` that a ref of `tips` needs because it does not lead to a commit: a
+/// blob target, and each blob with an allowed path in a tree target. Another absent object is
+/// an error. Blocks: call it on a blocking thread.
+pub fn absent_in_targets(
+    git_dir: &Path,
+    tips: &[ObjectId],
+    paths: &PathList,
+    absent: &AbsentSet,
+    stop: &StopSignal,
+) -> Result<AbsentSet, GitError> {
+    let commits = commits_of(git_dir, tips, stop)?;
+    let others = tips.iter().zip(commits);
+    let others = others.filter_map(|(tip, commit)| commit.is_none().then_some(*tip));
+    let others = AbsentSet::from_unsorted(others.collect());
+    let trees = peeled(git_dir, others.as_slice(), "^{tree}", stop)?;
+    let (mut named, mut roots) = (Vec::new(), Vec::new());
+    for (tip, tree) in others.as_slice().iter().zip(trees) {
+        match tree {
+            Some(tree) => roots.push(tree),
+            None => named.push(*tip),
+        }
+    }
+    let objects = objects_of_tips(git_dir, &named, &[], absent, stop)?;
+    let mut needed = objects.as_slice().to_vec();
+    for tree in AbsentSet::from_unsorted(roots).as_slice() {
+        tree_contents(git_dir, tree, stop, &mut |_, id, path| {
+            if paths.allows(path.as_bstr()) {
+                needed.push(id);
+            }
+        })?;
+    }
+    needed.retain(|id| absent.contains(id));
+    Ok(AbsentSet::from_unsorted(needed))
+}
+
+/// What `git` gives for each ID with `suffix`, or None.
+fn peeled(
+    git_dir: &Path,
+    ids: &[ObjectId],
+    suffix: &str,
+    stop: &StopSignal,
+) -> Result<Vec<Option<ObjectId>>, GitError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let input = lines(ids, "^{commit}");
+    let input = lines(ids, suffix);
     let args = ["cat-file", "--batch-check=%(objectname)", "--buffer"];
-    let mut commits = Vec::with_capacity(ids.len());
+    let mut found = Vec::with_capacity(ids.len());
     git_records(git_dir, &args, input.as_bytes(), b'\n', stop, |record| {
         // `<name> missing` for each other answer.
-        commits.push(ObjectId::from_hex(record).ok());
+        found.push(ObjectId::from_hex(record).ok());
         Ok(())
     })?;
-    if commits.len() != ids.len() {
+    if found.len() != ids.len() {
         return Err(unexpected("cat-file"));
     }
-    Ok(commits)
+    Ok(found)
 }
 
 /// Whether each of `commits` is `tip` or its ancestor.

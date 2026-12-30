@@ -331,20 +331,7 @@ pub fn select_contents(
     };
 
     for start in &starts {
-        let start = start.to_string();
-        let args = ["ls-tree", "-r", "-z", "--full-tree", &start];
-        git_records(git_dir, &args, b"", 0, stop, |record| {
-            // `<mode> <type> <id>\t<path>`
-            let (entry, path) = record
-                .split_once_str("\t")
-                .ok_or_else(|| unexpected("ls-tree"))?;
-            let mut fields = entry.split(|b| *b == b' ');
-            let mode = fields.next().unwrap_or_default();
-            if fields.next() != Some(b"commit") {
-                note(mode, parse_id(fields.next(), "ls-tree")?, path);
-            }
-            Ok(())
-        })?;
+        tree_contents(git_dir, start, stop, &mut note)?;
     }
 
     if !input.is_empty() {
@@ -360,6 +347,29 @@ pub fn select_contents(
         required: set(required),
         excluded: set(excluded),
         special,
+    })
+}
+
+/// Gives mode, ID and path of each content in the tree to which `id` leads.
+pub(crate) fn tree_contents(
+    git_dir: &Path,
+    id: &ObjectId,
+    stop: &StopSignal,
+    note: &mut impl FnMut(&[u8], ObjectId, &[u8]),
+) -> Result<(), GitError> {
+    let id = id.to_string();
+    let args = ["ls-tree", "-r", "-z", "--full-tree", &id];
+    git_records(git_dir, &args, b"", 0, stop, |record| {
+        // `<mode> <type> <id>\t<path>`
+        let (entry, path) = record
+            .split_once_str("\t")
+            .ok_or_else(|| unexpected("ls-tree"))?;
+        let mut fields = entry.split(|b| *b == b' ');
+        let mode = fields.next().unwrap_or_default();
+        if fields.next() != Some(b"commit") {
+            note(mode, parse_id(fields.next(), "ls-tree")?, path);
+        }
+        Ok(())
     })
 }
 

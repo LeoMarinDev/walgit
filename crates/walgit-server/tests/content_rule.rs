@@ -983,6 +983,165 @@ async fn the_audit_finds_a_required_blob_that_no_ref_reaches() {
     assert_eq!(found.problems, 1);
 }
 
+/// Objects that lead to the blob `b3` without a commit: the kind, the ID and what a pack
+/// needs in addition to the blob.
+fn targets_of_b3(src: &Source) -> Vec<(&'static str, String, Vec<String>)> {
+    let work = src.dir.path();
+    let tag = |kind: &str, target: &str| {
+        let who = "Test <test@example.invalid> 1700000000 +0000";
+        let text = format!("object {target}\ntype {kind}\ntag t\ntagger {who}\n\nt\n");
+        git(work, &["mktag"], &text)
+    };
+    let tree = git(
+        work,
+        &["mktree"],
+        &format!("100644 blob {}\tb.txt\n", src.b3),
+    );
+    let of_blob = tag("blob", &src.b3);
+    let of_tree = tag("tree", &tree);
+    let of_tag = tag("tag", &of_blob);
+    vec![
+        ("blob", src.b3.clone(), vec![]),
+        ("tree", tree.clone(), vec![tree.clone()]),
+        ("tag-of-blob", of_blob.clone(), vec![of_blob.clone()]),
+        ("tag-of-tree", of_tree.clone(), vec![of_tree, tree]),
+        ("tag-of-tag", of_tag.clone(), vec![of_tag, of_blob]),
+    ]
+}
+
+/// A repository whose record names `b3`, with the ref `refs/tags/t` at `tip`. Without
+/// `stored`, no live pack has `b3`.
+async fn with_target(
+    server: &Server,
+    src: &Source,
+    name: &str,
+    (tip, objects, stored): (&str, &[String], bool),
+    change: impl FnOnce(&mut AbsentRecord),
+) -> Arc<RepoHandle> {
+    let omit = [src.b3.as_str()];
+    let handle = store_with(server, src, name, if stored { &[] } else { &omit }).await;
+    if !objects.is_empty() {
+        let packs = tempfile::tempdir().unwrap();
+        let ids: Vec<&str> = objects.iter().map(String::as_str).collect();
+        let (_, pack) = pack_files(src, packs.path(), &ids);
+        let idx = pack.with_extension("idx");
+        let added = handle.add_pack(&pack, &idx, 0, None);
+        step("add pack", added).await.unwrap();
+        drop(step("sync", handle.sync()).await.unwrap());
+    }
+    let manifest = handle.manifest();
+    let mut record = AbsentRecord {
+        object_format: manifest.object_format.clone(),
+        blobs: Arc::new(set_of(&omit)),
+        refused: Arc::default(),
+        ranges: vec![ContentRange {
+            name: "refs/tags/t".into(),
+            no_contents: true,
+            ..Default::default()
+        }],
+        paths: Vec::new(),
+    };
+    change(&mut record);
+    let update = AbsentUpdate::new(&manifest, record);
+    let txn = ref_update("refs/tags/t", "", tip);
+    let published = handle.publish_push_with_absent(None, txn, HashMap::new(), update, true);
+    step("publish", published).await.unwrap();
+    drop(step("sync", handle.sync()).await.unwrap());
+    handle
+}
+
+/// The kinds whose audit does not name exactly `missing`, with what it found.
+async fn wrong_audits(
+    src: &Source,
+    stored: bool,
+    missing: &[&str],
+    change: impl Fn(&mut AbsentRecord),
+) -> Vec<String> {
+    let server = start().await;
+    let mut wrong = Vec::new();
+    for (kind, tip, objects) in targets_of_b3(src) {
+        let target = (tip.as_str(), objects.as_slice(), stored);
+        let handle = with_target(&server, src, kind, target, &change).await;
+        for flags in BOTH_MODES {
+            // Without a missing object, a problem is an error of the task.
+            let (_, log) = op(&server.state, kind, "fsck", flags).await;
+            let found = step("read finding", ops::read_fsck(&handle)).await;
+            let found = found.unwrap().unwrap();
+            // Without the blob, `git fsck` always refuses a ref that names it directly.
+            let direct = kind == "blob" && !stored;
+            let clean = found.problems == 0;
+            if found.missing != missing || clean != (missing.is_empty() && !direct) {
+                let (problems, missing) = (found.problems, found.missing);
+                wrong.push(format!("{kind} {flags:?}: {problems} {missing:?} {log:#?}"));
+            }
+        }
+    }
+    wrong
+}
+
+/// The entry of a ref without contents has no effect on a target that is not a commit, so
+/// the record does not excuse a lost blob of this target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_audit_finds_a_lost_target_of_a_ref_without_contents() {
+    let src = source();
+    let wrong = wrong_audits(&src, true, &[], |_| {}).await;
+    assert!(wrong.is_empty(), "stored: {wrong:#?}");
+    let wrong = wrong_audits(&src, false, &[&src.b3], |_| {}).await;
+    assert!(wrong.is_empty(), "lost: {wrong:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_audit_finds_a_lost_target_of_a_ref_without_a_range() {
+    let src = source();
+    let wrong = wrong_audits(&src, false, &[&src.b3], |record| record.ranges.clear()).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_audit_excuses_a_refused_content_of_a_target() {
+    let src = source();
+    let refuse = |record: &mut AbsentRecord| {
+        let refusal = Refusal {
+            reason: RefusalReason::TooLarge,
+            size: 3,
+        };
+        record.refused = Arc::new([(oid(&src.b3), refusal)].into_iter().collect());
+    };
+    let wrong = wrong_audits(&src, false, &[], refuse).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A push of a tree can leave out a blob without a permitted path. A ref without contents
+/// that leads to a commit needs no blob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_audit_excuses_a_target_that_does_not_need_the_blob() {
+    let src = source();
+    let server = start().await;
+    let exclude = |record: &mut AbsentRecord| record.paths = vec!["*".into(), "!b.txt".into()];
+    let targets = targets_of_b3(&src);
+    for (kind, tip, objects) in targets.iter().filter(|t| t.0.ends_with("tree")) {
+        let target = (tip.as_str(), objects.as_slice(), false);
+        let handle = with_target(&server, &src, kind, target, exclude).await;
+        for flags in BOTH_MODES {
+            let (found, log) = audit(&server.state, &handle, flags).await;
+            assert_eq!(found.problems, 0, "{kind} {flags:?}: {log:#?}");
+        }
+    }
+    let commit = (src.c3.as_str(), &[][..], false);
+    for (name, ranged) in [("commit", true), ("commit-without-range", false)] {
+        let change = |record: &mut AbsentRecord| {
+            if !ranged {
+                record.ranges.clear();
+            }
+        };
+        let handle = with_target(&server, &src, name, commit, change).await;
+        for flags in BOTH_MODES {
+            let (found, log) = audit(&server.state, &handle, flags).await;
+            assert_eq!(found.problems, 0, "{name} {flags:?}: {log:#?}");
+        }
+    }
+}
+
 /// The flags of a complete audit and of the audit that the maintenance loop runs.
 const BOTH_MODES: [&[&str]; 2] = [&[], &["connectivity"]];
 

@@ -14,6 +14,7 @@ use serde::Serialize;
 use walgit_git::content_rule::{ContentRule, PathList, missing_contents, select_contents};
 use walgit_git::repair::refs_to;
 use walgit_git::stop::{StopSignal, stoppable};
+use walgit_git::stored_contents::absent_in_targets;
 use walgit_git::{AbsentSet, GitError, RefView, RepoId};
 use walgit_proto::v1::Manifest;
 use walgit_store::ObjectStoreExt;
@@ -292,7 +293,8 @@ pub(crate) fn audit_predates_record(
 #[derive(Default)]
 struct ContentCheck {
     permitted: Arc<AbsentSet>,
-    /// Blobs that the content ranges need. The record cannot excuse them.
+    /// Blobs that the content ranges and the targets of the refs need. The record cannot
+    /// excuse them.
     required: AbsentSet,
     /// The part of `required` that no live pack has.
     lost: AbsentSet,
@@ -310,11 +312,23 @@ impl ContentCheck {
             ..Self::default()
         };
         let paths = view.rule.paths_with(&PathList::parse(&record.paths)?);
-        let refs = RefView::new(repo.refs_arc()?);
+        let all_refs = repo.refs_arc()?;
+        let refs = RefView::new(Arc::clone(&all_refs));
         let id = |hex: &str| {
             gix_hash::ObjectId::from_hex(hex.as_bytes()).map_err(|e| GitError::Gix(Box::new(e)))
         };
         let mut required = Vec::new();
+        // No range excuses the target of a ref that does not lead to a commit. This
+        // comes first, because the walk through a range can use all the time.
+        let tips: Result<Vec<_>, _> = all_refs.refs.iter().map(|r| id(&r.oid)).collect();
+        let targets = tips
+            .and_then(|tips| absent_in_targets(repo.path(), &tips, &paths, &record.blobs, stop));
+        match targets {
+            Ok(needed) => required.extend_from_slice(needed.as_slice()),
+            Err(e) => check
+                .failures
+                .push(format!("cannot list the contents of the ref targets: {e}")),
+        }
         // Each content of a range without contents can be absent.
         for range in record.ranges.iter().filter(|range| !range.no_contents) {
             let Some(tip) = refs.get(&range.name) else {
@@ -331,7 +345,7 @@ impl ContentCheck {
                 )),
             }
         }
-        // The rule refused these contents, so no range can need them.
+        // The rule refused these contents, so nothing can need them.
         required.retain(|id| !record.refused.contains_key(id));
         check.required = AbsentSet::from_unsorted(required);
         match missing_contents(repo.path(), &check.required, stop) {

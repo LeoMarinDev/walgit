@@ -14,9 +14,10 @@ be absent (D50 in `AGENTS.md`); a commit, a tree or a ref target never is. A pus
 repository always gets the connectivity walk. It can leave out a blob only if the record names it or the path list
 excludes it, and the record then names it. An absent commit, tree or required blob refuses the push. An object that
 only a pack of a lost push has counts as absent, because no manifest names this pack. The audit below
-uses the record, and a blob that the content ranges of the record need has no exception. The walks of such a push and
-of such an audit have the time limit `content_fetch.timeout`, because a few trees that name one subtree many times have
-more paths than any walk can read. At the limit the push is refused, and the audit has a problem.
+uses the record, and a blob that a content range of the record or the target of a ref needs has no exception. The walks
+of such a push and of such an audit have the time limit `content_fetch.timeout`, because a few trees that name one
+subtree many times have more paths than any walk can read. At the limit the push is refused, and the audit has a
+problem.
 The checks of each push also end after the same time without progress (D68), and the push is refused. This never
 ends a publish.
 What can break the closure:
@@ -68,6 +69,11 @@ crashed process.
 - **Content ranges**: it lists the blobs that each range needs (`content_rule::select_contents`) and looks up each one
   in the live packs. An absent one is a finding, also if the record names it or no ref reaches it. An object that is not
   a blob is a problem, and so is a range that cannot be listed.
+- **Ref targets**: the record cannot excuse the target of a ref that does not lead to a commit, with or without a range
+  (`stored_contents::absent_in_targets`). A blob target is always necessary, also through annotated tags. A blob in a
+  tree target is necessary if the path list allows its path. An absent one is a finding, except if the contents rule
+  refused it. `git fsck` itself has a problem for a ref that names an absent blob directly, also for a refused one. This
+  check comes before the ranges, and reads each ref one time. If it cannot read a target, the audit has a problem.
 - **Count**: the task log has the number of permitted blobs that `git fsck` reported, and the number of blobs of the record that live
   packs have. The second number is not a problem.
 - **One state**: the packs, the refs and the record come from one manifest, and `seq` of the report names it. A push
