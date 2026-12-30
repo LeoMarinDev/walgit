@@ -134,6 +134,7 @@ fn tweak(c: &mut Config) {
     c.cache.mode = walgit_config::CacheMode::Disk;
     c.packs.frozen_coverage_target = 0.0;
     c.git.allow_any_sha1_in_want = true;
+    c.refs.advertise.push("refs/custom/*".into());
     // No loop runs in these servers, so only `delete` uses this delay.
     c.maintenance.unused_contents_delay = Duration::from_millis(1);
     c.content_fetch.private_hosts = vec!["127.0.0.1".into(), "localhost".into()];
@@ -517,6 +518,8 @@ async fn a_ref_that_loses_its_contents_leaves_those_of_another_ref() {
 }
 
 const POINTER: &str = "refs/tags/t";
+/// The server fills the peeled ID only for `refs/tags/`, so no seal protects this target.
+const CUSTOM: &str = "refs/custom/t";
 
 /// An annotated tag of `target`. No ref gets it.
 fn tag_of(dir: &Path, kind: &str, target: &str) -> String {
@@ -550,12 +553,12 @@ fn pointers(src: &Source) -> (String, [(&'static str, String); 5]) {
     (only, tips)
 }
 
-/// Fetches only `POINTER` into an empty repository, so no other content has an effect.
-async fn fetch_pointer(url: String) -> Result<(), String> {
+/// Fetches only the ref `name` into an empty repository, so no other content has an effect.
+async fn fetch_only(url: String, name: &'static str) -> Result<(), String> {
     let run = tokio::task::spawn_blocking(move || {
         let dir = tempfile::tempdir().unwrap();
         git(dir.path(), &["init", "-q", "."]);
-        let spec = format!("{POINTER}:{POINTER}");
+        let spec = format!("{name}:{name}");
         let args = ["fetch", "-q", "--no-tags", &url, &spec];
         let done = try_git(dir.path(), &args, "");
         let text = String::from_utf8_lossy(&done.stderr).into_owned();
@@ -565,15 +568,20 @@ async fn fetch_pointer(url: String) -> Result<(), String> {
             Err(text)
         }
     });
-    step("fetch the pointer", run).await.unwrap()
+    step("fetch only one ref", run).await.unwrap()
 }
 
-/// Moves `POINTER` to `tip`, then marks and deletes. Returns what is wrong after it.
-async fn lost_after_a_batch(front: &Front, src: &Source, tip: &str, only: &String) -> Vec<String> {
-    push(src, &front.url(), &[&format!("{tip}:{POINTER}")])
+/// Moves the ref `name` to `tip`, then marks and deletes. Returns what is wrong after it.
+async fn lost_after_a_batch(
+    front: &Front,
+    src: &Source,
+    (name, tip): (&'static str, &str),
+    only: &String,
+) -> Vec<String> {
+    push(src, &front.url(), &[&format!("{tip}:{name}")])
         .await
         .unwrap();
-    fetch_pointer(front.url()).await.unwrap();
+    fetch_only(front.url(), name).await.unwrap();
     front.mark(&[starts(MAIN, &src.c3, &[&src.c3])]).await;
     let mut wrong = Vec::new();
     if front.marks().await.contains(only) {
@@ -589,20 +597,20 @@ async fn lost_after_a_batch(front: &Front, src: &Source, tip: &str, only: &Strin
     if !front.stored(true).await.contains(only) {
         wrong.push("deleted".to_owned());
     }
-    if let Err(e) = fetch_pointer(front.url()).await {
+    if let Err(e) = fetch_only(front.url(), name).await {
         wrong.push(format!("fetch: {e}"));
     }
     wrong
 }
 
-/// `main` has all contents, and `POINTER` is at `c3` without contents.
-async fn with_bare_pointer(src: &Source) -> Front {
+/// `main` has all contents, and the ref `name` is at `c3` without contents.
+async fn with_bare(src: &Source, name: &str) -> Front {
     let front = front(src).await;
-    push(src, &front.remote, &[&format!("{}:{POINTER}", src.c3)])
+    push(src, &front.remote, &[&format!("{}:{name}", src.c3)])
         .await
         .unwrap();
     front.fetch(MAIN, &src.c3, "", &src.c1).await.unwrap();
-    let entry = json!({"name": POINTER, "sha": src.c3, "expected_old": "", "contents": false});
+    let entry = json!({"name": name, "sha": src.c3, "expected_old": "", "contents": false});
     let body = json!({"remote": front.remote, "refs": [entry]});
     let fetched = post(&front.server.base_url, "content-fetch", &body).await;
     fetched.unwrap();
@@ -617,8 +625,24 @@ async fn a_ref_without_contents_keeps_a_target_that_is_not_a_commit() {
     let (only, tips) = pointers(&src);
     let mut lost = Vec::new();
     for (kind, tip) in &tips {
-        let front = with_bare_pointer(&src).await;
-        let wrong = lost_after_a_batch(&front, &src, tip, &only).await;
+        let front = with_bare(&src, POINTER).await;
+        let wrong = lost_after_a_batch(&front, &src, (POINTER, tip), &only).await;
+        if !wrong.is_empty() {
+            lost.push((*kind, wrong));
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// As above, for a ref outside `refs/tags/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tag_outside_the_tags_keeps_its_target() {
+    let src = source();
+    let (only, tips) = pointers(&src);
+    let mut lost = Vec::new();
+    for (kind, tip) in tips.iter().filter(|(kind, _)| kind.starts_with("tag")) {
+        let front = with_bare(&src, CUSTOM).await;
+        let wrong = lost_after_a_batch(&front, &src, (CUSTOM, tip), &only).await;
         if !wrong.is_empty() {
             lost.push((*kind, wrong));
         }
@@ -633,7 +657,7 @@ async fn a_batch_keeps_a_target_that_is_not_a_commit() {
     let (only, tips) = pointers(&src);
     let mut lost = Vec::new();
     for (kind, tip) in &tips {
-        let front = with_bare_pointer(&src).await;
+        let front = with_bare(&src, POINTER).await;
         front.mark(&[starts(MAIN, &src.c3, &[&src.c3])]).await;
         push(&src, &front.url(), &[&format!("{tip}:{POINTER}")])
             .await
@@ -643,7 +667,7 @@ async fn a_batch_keeps_a_target_that_is_not_a_commit() {
         let done = delete(&front.server.state).await;
         let stored = front.stored(true).await;
         let correct = stored.contains(&only) && !stored.contains(&src.a1);
-        if done.is_err() || !correct || fetch_pointer(front.url()).await.is_err() {
+        if done.is_err() || !correct || fetch_only(front.url(), POINTER).await.is_err() {
             lost.push((*kind, done));
         }
     }
@@ -665,7 +689,7 @@ async fn a_ref_that_a_request_left_without_contents_keeps_a_later_blob() {
         front.fetch(POINTER, &src.c3, "", &src.c3).await.unwrap();
         let answer = front.mark(&[keep(MAIN, &src.c3, "all")]).await;
         assert_eq!(answer["refs_without_contents"], 1, "{answer}");
-        let wrong = lost_after_a_batch(&front, &src, tip, &only).await;
+        let wrong = lost_after_a_batch(&front, &src, (POINTER, tip), &only).await;
         if !wrong.is_empty() {
             lost.push((*kind, wrong));
         }
@@ -701,7 +725,7 @@ async fn a_push_to_a_present_target_removes_the_marks_of_its_contents() {
         assert_eq!(front.marks().await, rest);
         delete(&front.server.state).await.unwrap();
         front.check_deleted(&rest).await;
-        fetch_pointer(front.url()).await.unwrap();
+        fetch_only(front.url(), POINTER).await.unwrap();
     }
 }
 
