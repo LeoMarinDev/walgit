@@ -331,7 +331,12 @@ fn select(packs: &[Holder], limit: u64) -> anyhow::Result<Batch> {
     let mut inputs = BTreeSet::new();
     let mut bytes = 0u64;
     let mut deleted = Vec::new();
+    let mut too_many = 0usize;
     for (id, holders) in by_id {
+        if holders.len() >= MAX_REPLACEMENT_PACKS {
+            too_many += 1;
+            continue;
+        }
         let new = holders.iter().filter(|n| !inputs.contains(*n));
         let new: Vec<usize> = new.copied().collect();
         let more: u64 = new.iter().map(|n| packs[*n].bytes).sum();
@@ -344,6 +349,16 @@ fn select(packs: &[Holder], limit: u64) -> anyhow::Result<Batch> {
             deleted.push(id);
         }
     }
+    if too_many > 0 {
+        tracing::warn!(
+            contents = too_many,
+            "unused contents are in too many packs for one batch; compaction must merge the packs"
+        );
+    }
+    ensure!(
+        !deleted.is_empty(),
+        "each unused content is in too many packs for one batch"
+    );
     // A seal needs an output. Each content of another pack stays.
     if !inputs.iter().any(|n| packs[*n].keeps) {
         let others = (0..packs.len()).filter(|n| !inputs.contains(n) && packs[*n].keeps);
@@ -507,6 +522,22 @@ mod tests {
         let batch = select(&packs, 70).unwrap();
         assert_eq!(batch.inputs, ["a", "b", "c"]);
         assert_eq!(batch.deleted.len(), 3);
+    }
+
+    /// The seal refuses more packs, so such a content must not stop the others.
+    #[test]
+    fn a_content_in_too_many_packs_does_not_stop_the_batch() {
+        let mut packs: Vec<_> = (0..MAX_REPLACEMENT_PACKS)
+            .map(|n| pack(&format!("p{n}"), 1, &[1], true))
+            .collect();
+        assert!(select(&packs, 100).is_err());
+        packs.push(pack("other", 1, &[2], true));
+        let batch = select(&packs, 100).unwrap();
+        assert_eq!(batch.inputs, ["other"]);
+        assert_eq!(batch.deleted.as_slice(), [id(2)]);
+        // One pack less is possible.
+        let batch = select(&packs[1..], u64::MAX).unwrap();
+        assert!(batch.deleted.contains(&id(1)) && batch.inputs.len() <= MAX_REPLACEMENT_PACKS);
     }
 
     #[test]
