@@ -227,9 +227,22 @@ impl ReplacementInventory {
         retained: &HashSet<String>,
         refs: &RefSnapshot,
     ) -> Result<(), WalError> {
+        let parse = |hex: &str| {
+            ObjectId::from_hex(hex.as_bytes()).map_err(|e| WalError::Corrupt(e.to_string()))
+        };
         for reference in &refs.refs {
-            let oid = ObjectId::from_hex(reference.oid.as_bytes())
-                .map_err(|e| WalError::Corrupt(e.to_string()))?;
+            let oid = parse(&reference.oid)?;
+            // The packs have the tag object, so only this test sees a deleted target. It reads
+            // only deleted IDs: a replacement that loses nothing cannot fail here.
+            if !self.deleted.is_empty()
+                && !reference.peeled.is_empty()
+                && self.deleted.contains(&parse(&reference.peeled)?)
+            {
+                return Err(WalError::Invalid(format!(
+                    "replacement deletes the target of {}",
+                    reference.name
+                )));
+            }
             if self
                 .covering
                 .get(&oid)

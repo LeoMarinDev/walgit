@@ -1342,6 +1342,16 @@ async fn delete_beside(
     ids: &[(&str, i64)],
     meanwhile: impl AsyncFnOnce(&Arc<MemoryStore>, &FaultStore, &Arc<RepoHandle>),
 ) -> Deleted {
+    delete_with_refs(Vec::new(), kept, ids, meanwhile).await
+}
+
+/// As [`delete_beside`], in a repository with `refs`.
+async fn delete_with_refs(
+    refs: Vec<Ref>,
+    kept: &[&str],
+    ids: &[(&str, i64)],
+    meanwhile: impl AsyncFnOnce(&Arc<MemoryStore>, &FaultStore, &Arc<RepoHandle>),
+) -> Deleted {
     let store = MemoryStore::shared();
     let dir = tempfile::tempdir().unwrap();
     let link = FaultStore::new(store.clone(), "delete", 1);
@@ -1358,7 +1368,12 @@ async fn delete_beside(
     manifest.packs = vec![input.clone()];
     manifest.unused_blobs = Some(put_marks(&store, &[(TIP, 1), (NEW, 2)]).await);
     manifest.revision += 1;
-    seed(&store, &manifest).await;
+    if refs.is_empty() {
+        seed(&store, &manifest).await;
+    } else {
+        seed_refs(&store, manifest, refs).await;
+        manifest = committed_manifest(&store).await;
+    }
     let captured = h.publication_view().await.unwrap();
     let tested = NeedsView::of(&h, &captured.manifest, &captured.refs)
         .await
@@ -1461,6 +1476,29 @@ async fn a_push_does_not_wait_for_a_late_attempt_of_a_delete() {
         "{result:?}"
     );
     assert_eq!(committed_manifest(&deleted.store).await, deleted.foreign);
+}
+
+/// The outputs have the tag object, so only its target shows that the tag loses its content.
+/// The caller of this seal wrongly states that no ref needs the blob.
+#[tokio::test]
+async fn a_delete_refuses_the_target_of_a_tag() {
+    for (target, refused) in [(TIP, true), (CONSERVED, false)] {
+        let tag = Ref {
+            name: "refs/tags/t".into(),
+            oid: CONSERVED.into(),
+            peeled: target.into(),
+        };
+        let none = async |_: &Arc<MemoryStore>, _: &FaultStore, _: &Arc<RepoHandle>| {};
+        let deleted = delete_with_refs(vec![tag], &["conserved"], &[(TIP, 1)], none).await;
+        if refused {
+            let error = deleted.result.unwrap_err().to_string();
+            let expected = "replacement deletes the target of refs/tags/t";
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(committed_manifest(&deleted.store).await, deleted.foreign);
+        } else {
+            deleted.result.unwrap();
+        }
+    }
 }
 
 /// The outputs lose exactly the blobs of the delete.

@@ -945,6 +945,8 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   CAS retires the old packs with an end time (D78), writes the IDs into the absent-blob record and removes the marks.
   - **Tests.** The unit calculates the needs of all refs again, also for a ref that the mark request did not name. Each
     attempt of the CAS compares the marks, the refs, the ranges, the paths and the rule with those of the calculation.
+    Each attempt also refuses to delete the target of an annotated tag below `refs/tags/`. This test does not use the
+    calculated needs. It does not see the blobs of a tree, or a tag object that a ref outside `refs/tags/` names.
   - **Older writers.** `deleted_revision` of the record is the revision of the last delete and stays in each later
     record. A publish with a pack and an older base, or without a base, gets a conflict and calculates again.
   - **Stop.** Before the CAS, all contents are present and the marks stay. After it, the delete is complete. The unit has
