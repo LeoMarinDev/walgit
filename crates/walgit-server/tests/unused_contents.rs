@@ -1101,6 +1101,54 @@ async fn a_batch_deletes_the_marked_contents() {
     assert_eq!(done["result"], "not_due");
 }
 
+/// A repository of an older version has format 1 and no storage ID. The first batch writes
+/// its first record, and each other host must still read the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_keeps_a_repository_of_an_older_version_readable() {
+    let src = source();
+    let server = step("start", Server::start_with_tweak(tweak))
+        .await
+        .unwrap();
+    let manifest = walgit_proto::v1::Manifest {
+        format_version: walgit_proto::WAL_FORMAT_VERSION,
+        repo: "o/r".into(),
+        object_format: "sha1".into(),
+        revision: 1,
+        ..Default::default()
+    };
+    let bytes = prost::Message::encode_to_vec(&manifest);
+    let key = format!("repos/o/r/{}", keys::MANIFEST);
+    let put = server.store.put_bytes(&key, bytes, PutMode::Create);
+    step("put manifest", put).await.unwrap();
+    let front = Front {
+        handle: open(&server.state).await,
+        remote: String::new(),
+        server,
+    };
+    let (main, side) = (format!("{}:{MAIN}", src.c3), format!("{}:{SIDE}", src.s1));
+    push(&src, &front.url(), &[&main, &side]).await.unwrap();
+    push(&src, &front.url(), &[&format!(":{SIDE}")])
+        .await
+        .unwrap();
+    front.mark(&[]).await;
+    assert_eq!(front.marks().await, ids(&[&src.side1]));
+    assert_eq!(front.handle.manifest().format_version, 1);
+
+    let done = delete(&front.server.state).await.unwrap();
+    assert_eq!(
+        (&done["result"], &done["objects"]),
+        (&json!("deleted"), &json!(1))
+    );
+    let host = second_host(&front).await;
+    let new = commit_on(src.dir.path(), &src.c3, &[("new.txt", "new")]);
+    let url = format!("{}/o/r.git", host.base);
+    push(&src, &url, &[&format!("{new}:{MAIN}")]).await.unwrap();
+    front.check_deleted(&ids(&[&src.side1])).await;
+    assert_eq!(front.ref_at(MAIN), Some(new));
+    let format = front.handle.manifest().format_version;
+    assert_eq!(format, walgit_proto::WAL_FORMAT_VERSION_ABSENT);
+}
+
 /// T10: a fetch and a push bring a deleted content back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deleted_content_can_come_back() {

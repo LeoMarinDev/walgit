@@ -201,6 +201,10 @@ impl DeletedFiles {
         let mut record = self.record.descriptor(seq, updated.absent_blobs.as_ref());
         record.deleted_revision = updated.revision;
         updated.absent_blobs = Some(record);
+        // The first record of a repository without a storage ID also changes its format.
+        if updated.format_version == walgit_proto::WAL_FORMAT_VERSION {
+            updated.format_version = walgit_proto::WAL_FORMAT_VERSION_ABSENT;
+        }
         let old = updated.unused_blobs.take();
         updated.unused_blobs = self.marks.as_ref().map(|m| m.descriptor(old.as_ref()));
     }
