@@ -114,12 +114,14 @@ async fn import_into(
     // release the read guard. Keeping it across publish would deadlock WAL's
     // writer path waiting for the local repository lock.
     let guard = handle.sync().await?;
+    // One copy for all tests of the import, also for its publishes.
+    let base = handle.manifest();
     drop(guard);
     // D50: the imported packs could bring blobs that the record names, or miss others.
-    if handle.manifest().absent_blobs.is_some() {
+    if base.absent_blobs.is_some() {
         bail!("{id} has an absent-blob record; an import cannot keep it");
     }
-    if handle.contents_for(&handle.manifest())?.is_on() {
+    if handle.contents_for(&base)?.is_on() {
         bail!("{id} has a contents rule; an import cannot keep it");
     }
     // Collect refs from the source repo.
@@ -203,7 +205,7 @@ async fn import_into(
     }
 
     if reuse_packs {
-        return import_reusing_packs(&handle, &id, &git_dir, updates).await;
+        return import_reusing_packs(&handle, &id, &git_dir, updates, base.revision).await;
     }
 
     // Stream `git pack-objects --all --stdout` into ingest_pack.
@@ -277,6 +279,7 @@ async fn import_into(
                     "imported_from".to_string(),
                     git_dir.display().to_string(),
                 )]),
+                Some(base.revision),
             )
             .await?;
 
@@ -336,7 +339,7 @@ async fn import_into(
             atomic: true,
         };
         let result = handle
-            .publish_ref_update(txn, std::collections::HashMap::new())
+            .publish_ref_update(txn, std::collections::HashMap::new(), Some(base.revision))
             .await?;
         report_publish(&id, &result)?;
     }
@@ -452,6 +455,7 @@ async fn import_reusing_packs(
     id: &walgit_git::RepoId,
     git_dir: &std::path::Path,
     updates: Vec<walgit_proto::v1::RefUpdate>,
+    base_revision: u64,
 ) -> Result<()> {
     let started = Instant::now();
     // Loose objects (if any) -> one pack inside the source repo.
@@ -550,6 +554,7 @@ async fn import_reusing_packs(
                     "imported_from".to_string(),
                     git_dir.display().to_string(),
                 )]),
+                Some(base_revision),
             )
             .await?;
         println!(

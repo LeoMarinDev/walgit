@@ -26,8 +26,8 @@ use crate::{RepoHandle, Reporter, WalError};
 const RECORD_VERSION: u32 = 1;
 /// Only for a record with a refused blob, so an older reader can read each other one.
 const RECORD_VERSION_REFUSED: u32 = 2;
-/// Only for a record with a range without contents: an older reader would lose this value.
-const RECORD_VERSION_NO_CONTENTS: u32 = 3;
+/// Only for a record with a range that [`needs_last_version`].
+const RECORD_VERSION_RANGES: u32 = 3;
 /// About 13 million SHA-1 IDs.
 const MAX_RECORD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_REMOTE_BYTES: usize = 2048;
@@ -50,6 +50,7 @@ pub struct AbsentRecord {
 pub struct AbsentUpdate {
     base_key: Option<String>,
     base_seq: u64,
+    base_revision: u64,
     record: AbsentRecord,
     rule: Arc<ContentsConfig>,
 }
@@ -60,6 +61,7 @@ impl AbsentUpdate {
         Self {
             base_key: base.absent_blobs.as_ref().map(|r| r.key.clone()),
             base_seq: base.head_seq,
+            base_revision: base.revision,
             record,
             rule: Arc::default(),
         }
@@ -70,6 +72,10 @@ impl AbsentUpdate {
     #[must_use]
     pub fn tested(self, rule: Arc<ContentsConfig>) -> Self {
         Self { rule, ..self }
+    }
+
+    pub(crate) fn base_revision(&self) -> u64 {
+        self.base_revision
     }
 
     /// Refuses a wrong record before it reaches a batch with other requests.
@@ -94,12 +100,14 @@ pub(crate) struct EncodedRecord {
 }
 
 impl EncodedRecord {
-    pub(crate) fn descriptor(&self, seq: u64) -> AbsentBlobsRef {
+    /// The descriptor that replaces `current`. The revision of the last delete never goes back.
+    pub(crate) fn descriptor(&self, seq: u64, current: Option<&AbsentBlobsRef>) -> AbsentBlobsRef {
         AbsentBlobsRef {
             key: self.key.clone(),
             count: self.record.blobs.len() as u64,
             size: self.bytes.len() as u64,
             seq,
+            deleted_revision: current.map_or(0, |record| record.deleted_revision),
         }
     }
 
@@ -131,8 +139,8 @@ impl AbsentRecord {
         }
         let refused = encode_refused(&record.blobs, &record.refused).map_err(invalid)?;
         let message = AbsentBlobs {
-            version: if record.ranges.iter().any(|range| range.no_contents) {
-                RECORD_VERSION_NO_CONTENTS
+            version: if record.ranges.iter().any(needs_last_version) {
+                RECORD_VERSION_RANGES
             } else if refused.is_empty() {
                 RECORD_VERSION
             } else {
@@ -168,11 +176,11 @@ impl AbsentRecord {
             return Err("the content does not give the key".into());
         }
         let message = AbsentBlobs::decode(bytes).map_err(|e| e.to_string())?;
-        let no_contents = message.ranges.iter().any(|range| range.no_contents);
+        let new_range = message.ranges.iter().any(needs_last_version);
         let version = match message.version {
-            RECORD_VERSION => message.refused.is_empty() && !no_contents,
-            RECORD_VERSION_REFUSED => !message.refused.is_empty() && !no_contents,
-            RECORD_VERSION_NO_CONTENTS => no_contents,
+            RECORD_VERSION => message.refused.is_empty() && !new_range,
+            RECORD_VERSION_REFUSED => !message.refused.is_empty() && !new_range,
+            RECORD_VERSION_RANGES => new_range,
             other => return Err(format!("unsupported version {other}")),
         };
         if !version {
@@ -223,6 +231,12 @@ impl AbsentRecord {
                 "`content_from` of a range without contents"
             } else if !range.no_contents && !is_id(&range.content_from) {
                 "`content_from` is not an object ID"
+            } else if range.no_contents && !range.more_starts.is_empty() {
+                "`more_starts` of a range without contents"
+            } else if !range.more_starts.iter().all(|start| is_id(start)) {
+                "`more_starts` has a value that is not an object ID"
+            } else if !range.starts().is_sorted_by(|a, b| a < b) {
+                "the starts are not sorted and unique"
             } else if range.fetched.is_empty() != range.remote.is_empty() {
                 "only one of `fetched` and `remote`"
             } else if !range.fetched.is_empty() && !is_id(&range.fetched) {
@@ -264,6 +278,11 @@ impl AbsentRecord {
         encoded.removed = removed;
         Ok(encoded)
     }
+}
+
+/// An older binary would drop these fields, so it must refuse the record.
+fn needs_last_version(range: &ContentRange) -> bool {
+    range.no_contents || !range.more_starts.is_empty()
 }
 
 fn encode_refused(blobs: &AbsentSet, refused: &Refusals) -> Result<Vec<RefusedBlob>, String> {
@@ -518,7 +537,7 @@ async fn open_index(
     Ok(Arc::new(index))
 }
 
-fn hash_kind(object_format: &str) -> Result<gix_hash::Kind, String> {
+pub(crate) fn hash_kind(object_format: &str) -> Result<gix_hash::Kind, String> {
     match object_format {
         "sha1" => Ok(gix_hash::Kind::Sha1),
         "sha256" => Ok(gix_hash::Kind::Sha256),
@@ -526,7 +545,7 @@ fn hash_kind(object_format: &str) -> Result<gix_hash::Kind, String> {
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, WalError> {
     tokio::task::spawn_blocking(work)
@@ -592,6 +611,7 @@ mod tests {
             count: (message.oids.len() / 20) as u64,
             size: bytes.len() as u64,
             seq: 1,
+            deleted_revision: 0,
         };
         AbsentRecord::decode(&bytes, &descriptor, "sha1")
     }
@@ -636,13 +656,52 @@ mod tests {
     }
 
     #[test]
+    fn more_than_one_start_needs_the_third_version_and_one_order() {
+        let with = |starts: &[u8]| {
+            let mut record = record();
+            record.ranges.sort_by(|a, b| a.name.cmp(&b.name));
+            record.ranges[0].more_starts = starts.iter().map(|n| id(*n).to_string()).collect();
+            record
+        };
+        let good = with(&[10, 11]);
+        let bytes = good.encode().unwrap().bytes;
+        let message = AbsentBlobs::decode(bytes.as_slice()).unwrap();
+        assert_eq!(message.version, 3);
+        assert_eq!(decode(&message).unwrap(), good);
+        let starts: Vec<_> = good.ranges[0].starts().collect();
+        assert_eq!(starts, [9, 10, 11].map(|n| id(n).to_string()));
+        for version in [1, 2] {
+            let error = decode(&AbsentBlobs {
+                version,
+                ..message.clone()
+            });
+            assert!(error.unwrap_err().contains("does not agree"));
+        }
+
+        // `content_from` is 9.
+        for wrong in [&[8][..], &[9], &[11, 10], &[10, 10]] {
+            let error = with(wrong).encode().unwrap_err().to_string();
+            assert!(error.contains("starts are not sorted"), "{error}");
+        }
+        let mut name = with(&[]);
+        name.ranges[0].more_starts = vec!["main".into()];
+        let error = name.encode().unwrap_err().to_string();
+        assert!(error.contains("not an object ID"), "{error}");
+        let mut without = with(&[10]);
+        without.ranges[0].no_contents = true;
+        without.ranges[0].content_from.clear();
+        let error = without.encode().unwrap_err().to_string();
+        assert!(error.contains("without contents"), "{error}");
+    }
+
+    #[test]
     fn equal_content_has_one_key() {
         let encoded = record().encode().unwrap();
         let mut other = record();
         other.ranges.reverse();
         assert_eq!(encoded.key, other.encode().unwrap().key);
 
-        let descriptor = encoded.descriptor(7);
+        let descriptor = encoded.descriptor(7, None);
         assert_eq!((descriptor.count, descriptor.seq), (2, 7));
         let decoded = AbsentRecord::decode(&encoded.bytes, &descriptor, "sha1").unwrap();
         assert_eq!(decoded, *encoded.record);
@@ -701,7 +760,7 @@ mod tests {
     #[test]
     fn wrong_bytes_or_descriptor_are_refused() {
         let encoded = record().encode().unwrap();
-        let good = encoded.descriptor(1);
+        let good = encoded.descriptor(1, None);
         let decode = |bytes: &[u8], descriptor: &AbsentBlobsRef| {
             AbsentRecord::decode(bytes, descriptor, "sha1").unwrap_err()
         };

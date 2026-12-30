@@ -444,7 +444,7 @@ impl Pusher {
         // second conditional manifest GET to every healthy push.
         match tokio::time::timeout(
             timeout,
-            handle.publish_push_synced(ingested, txn, HashMap::new()),
+            handle.publish_push_synced(ingested, txn, HashMap::new(), None),
         )
         .await
         {
@@ -1599,7 +1599,8 @@ async fn seed_blobby_repo(
         }],
         ..Default::default()
     };
-    h.publish_push(Some(ingested), txn, HashMap::new()).await?;
+    h.publish_push(Some(ingested), txn, HashMap::new(), None)
+        .await?;
     Ok(id)
 }
 
@@ -3427,7 +3428,7 @@ async fn push_head(p: &mut Pusher, inst: &Instance, id: &RepoId) -> Result<()> {
         atomic: true,
     };
     let published = handle
-        .publish_push_synced(ingested, txn, std::collections::HashMap::new())
+        .publish_push_synced(ingested, txn, std::collections::HashMap::new(), None)
         .await?;
     ensure!(
         published.per_ref.iter().all(|(_, r)| r.is_ok()),
@@ -4426,7 +4427,8 @@ async fn run_task_ownership(seed: u64) -> Result<()> {
             }],
             ..Default::default()
         };
-        h.publish_push(Some(ingested), txn, HashMap::new()).await?;
+        h.publish_push(Some(ingested), txn, HashMap::new(), None)
+            .await?;
         p.tip = new;
     }
     let live_packs = c.truth_manifest().await?.packs.len();
@@ -4600,7 +4602,8 @@ async fn run_cache_pressure(seed: u64) -> Result<()> {
             }],
             ..Default::default()
         };
-        h.publish_push(Some(ingested), txn, HashMap::new()).await?;
+        h.publish_push(Some(ingested), txn, HashMap::new(), None)
+            .await?;
         p.tip = new;
         ids.push(id);
         pushers.push(p);
@@ -4633,7 +4636,8 @@ async fn run_cache_pressure(seed: u64) -> Result<()> {
             }],
             ..Default::default()
         };
-        h.publish_push(Some(ingested), txn, HashMap::new()).await?;
+        h.publish_push(Some(ingested), txn, HashMap::new(), None)
+            .await?;
     }
     let small_set = {
         let h = writer.registry.open(&ids[0]).await?;

@@ -146,6 +146,7 @@ machines whose "disk" is 20 GiB of tmpfs, next to a long tail of small repositor
 | `fsck.pb` | Last connectivity audit (`FsckReport`), written by the maintainer's `fsck` unit, consumed by `repair` (`docs/INTEGRITY.md`). Excludes permitted absent blobs (D50). |
 | `pack-checks.pb` | Results of the content checks of the live packs and of the last full audit (`PackChecks`). CAS. A new check can make it again (`docs/INTEGRITY.md`, D63). |
 | `absent/<sha256>.pb` | Immutable list of the blobs that the repository permits to be absent, with the content ranges and the path list (D50). The manifest names the current one. |
+| `unused/<sha256>.pb` | Immutable list of the blobs that no ref needs, with the time of each mark. The manifest names the current one. A mark changes no read. |
 | `events/cursor.json` | Durable acknowledged WAL sequence of the events bridge; advanced only after the webhook acknowledged (D32). |
 | `lfs/objects/<aa>/<bb>/<oid>` | LFS objects (sha256-addressed, immutable). Missing ones can be read through from `upstream.lfs` and persisted (`docs/LFS.md`). |
 Schema `crates/walgit-proto/proto/walgit/v1/wal.proto`; GCS over gRPC, S3 (AWS SDK) and in-memory stores share

@@ -414,7 +414,7 @@ async fn fsck_unit_records_missing_objects_and_repair_unit_fetches_them_from_ups
     };
     step!(
         "move main",
-        h.publish_push_synced(None, txn, HashMap::default())
+        h.publish_push_synced(None, txn, HashMap::default(), None)
     )?;
 
     // Pass 1: the audit (never audited) → fsck.pb lists the blob; the unit succeeds (a finding, not a failure).
@@ -583,7 +583,7 @@ async fn connectivity_failure_is_reported_per_ref_not_as_remote_failure() -> any
     };
     step!(
         "advertise x",
-        h.publish_push_synced(None, txn, HashMap::default())
+        h.publish_push_synced(None, txn, HashMap::default(), None)
     )?;
     // A new commit on top whose tree still references the missing blob (b.txt
     // unchanged): git sends commit 3 + its root tree, the server walks into b.txt.
@@ -808,7 +808,7 @@ async fn manual_base_rebuild_on_an_ssd_maintainer() -> anyhow::Result<()> {
     };
     step!(
         "import refs",
-        h.publish_push_synced(None, txn, HashMap::default())
+        h.publish_push_synced(None, txn, HashMap::default(), None)
     )?;
     step!("sync after base", h.sync())?;
     std::fs::write(src.path().join("g.txt"), "two\n")?;

@@ -518,7 +518,7 @@ async fn push_tag(handle: &RepoHandle, n: u32) -> u64 {
         ..Default::default()
     };
     let pushed = handle
-        .publish_push(None, txn, std::collections::HashMap::new())
+        .publish_push(None, txn, std::collections::HashMap::new(), None)
         .await
         .unwrap();
     assert!(pushed.per_ref.iter().all(|(_, result)| result.is_ok()));

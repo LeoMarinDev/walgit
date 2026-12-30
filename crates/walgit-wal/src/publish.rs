@@ -46,6 +46,7 @@ use crate::absent::{AbsentBatch, PackRemoval};
 use crate::error::{RefError, WalError, copy_error};
 use crate::handle::RepoHandle;
 use crate::snapshots::put_snapshot;
+use crate::unused::{MarksBatch, Needs};
 use prost::Message;
 use std::collections::HashMap;
 use std::sync::{Arc, atomic::Ordering};
@@ -79,6 +80,10 @@ pub(crate) struct PublishRequest {
     pub(crate) created_at: Option<prost_types::Timestamp>,
     /// D50: a new version of the absent-blob record.
     pub(crate) absent: Option<crate::AbsentUpdate>,
+    /// The marked blobs that the changed refs of this request need.
+    pub(crate) needs: Needs,
+    /// `Manifest.revision` against which the caller tested its objects.
+    pub(crate) base_revision: Option<u64>,
     pub(crate) response: oneshot::Sender<Result<PublishResult, WalError>>,
 }
 
@@ -719,6 +724,13 @@ async fn process_batch(
             Ok(state) => state,
             Err(e) => return finish_all_errors(batch, e),
         };
+        let mut marks = match MarksBatch::prepare(handle, &manifest)
+            .instrument(span.clone())
+            .await
+        {
+            Ok(state) => state,
+            Err(e) => return finish_all_errors(batch, e),
+        };
         let mut record_writer: Option<usize> = None;
 
         // 2. Verify each txn against working ref map (+ explicit created_at
@@ -741,7 +753,8 @@ async fn process_batch(
                         current != update.new_oid
                     }
                 });
-            let conflict = absent.conflicts(req);
+            let conflict = absent.conflicts(req)
+                || (!matches!(req.needs, Needs::None) && marks.conflicts(req.base_revision));
             if let Some(ts) = &req.created_at {
                 let t = time::to_system(ts);
                 if let Some(f) = floor
@@ -773,6 +786,7 @@ async fn process_batch(
                 if changes_record {
                     record_writer = Some(verified.len());
                 }
+                marks.apply(&req.needs);
                 apply_txn_to_map(&req.txn, &mut working_refs);
             } else {
                 for (_, status) in &mut per_ref {
@@ -792,6 +806,11 @@ async fn process_batch(
                 record_conflict,
             });
         }
+
+        let new_marks = match marks.changed(&manifest.object_format).await {
+            Ok(new_marks) => new_marks,
+            Err(e) => return finish_all_errors(batch, e),
+        };
 
         // 3. Collect valid indices
         let valid_indices: Vec<usize> = verified
@@ -867,6 +886,10 @@ async fn process_batch(
                     put_snapshot(&handle.store, &record.key, record.bytes.clone()).await
                 }
                 _ => Ok(()),
+            }?;
+            match new_marks.iter().flatten().next() {
+                Some(marks) => put_snapshot(&handle.store, &marks.key, marks.bytes.clone()).await,
+                None => Ok(()),
             }
         }
         .instrument(span.clone());
@@ -928,7 +951,7 @@ async fn process_batch(
         let record_seq = valid_seqs.find(|(i, _)| Some(**i) == record_writer);
         let new_record = absent.changed().zip(record_seq.map(|(_, seq)| seq));
         if let Some((record, seq)) = new_record {
-            updated.absent_blobs = Some(record.descriptor(seq));
+            updated.absent_blobs = Some(record.descriptor(seq, updated.absent_blobs.as_ref()));
             if updated.format_version == walgit_proto::WAL_FORMAT_VERSION {
                 updated.format_version = walgit_proto::WAL_FORMAT_VERSION_ABSENT;
             }
@@ -945,6 +968,13 @@ async fn process_batch(
         updated.updated_at = Some(time::now());
         updated.writer = writer.clone();
         updated.revision += 1;
+        if let Some(marks) = &new_marks {
+            let current = updated.unused_blobs.as_ref();
+            updated.unused_blobs = marks.as_ref().map(|marks| marks.descriptor(current));
+        }
+        if updated.content_state > 0 {
+            updated.content_state = updated.revision;
+        }
 
         // CAS manifest
         let buf = updated.encode_to_vec();
@@ -1401,7 +1431,7 @@ pub(crate) async fn publish_compact_classified(
         });
         updated.packs.sort_by_key(|p| p.seq);
         if let Some(record) = &new_record {
-            updated.absent_blobs = Some(record.descriptor(seq));
+            updated.absent_blobs = Some(record.descriptor(seq, updated.absent_blobs.as_ref()));
         }
 
         let changed = vec![pack_ref.checksum.clone()];

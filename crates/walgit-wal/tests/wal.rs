@@ -223,7 +223,7 @@ async fn test_create_and_three_pushes() {
     let ingested1 = ingest_pack_data(&handle, pack1).await.unwrap();
     let txn1 = make_txn(vec![("refs/heads/main", "", &c1)]);
     let result1 = handle
-        .publish_push(Some(ingested1), txn1, HashMap::new())
+        .publish_push(Some(ingested1), txn1, HashMap::new(), None)
         .await
         .unwrap();
     assert_eq!(result1.seq, 1);
@@ -235,7 +235,7 @@ async fn test_create_and_three_pushes() {
     let ingested2 = ingest_pack_data(&handle, pack2).await.unwrap();
     let txn2 = make_txn(vec![("refs/heads/main", &c1, &c2)]);
     let result2 = handle
-        .publish_push(Some(ingested2), txn2, HashMap::new())
+        .publish_push(Some(ingested2), txn2, HashMap::new(), None)
         .await
         .unwrap();
     assert_eq!(result2.seq, 2);
@@ -247,7 +247,7 @@ async fn test_create_and_three_pushes() {
     let ingested3 = ingest_pack_data(&handle, pack3).await.unwrap();
     let txn3 = make_txn(vec![("refs/heads/main", &c2, &c3)]);
     let result3 = handle
-        .publish_push(Some(ingested3), txn3, HashMap::new())
+        .publish_push(Some(ingested3), txn3, HashMap::new(), None)
         .await
         .unwrap();
     assert_eq!(result3.seq, 3);
@@ -293,7 +293,7 @@ async fn test_two_registries_cross_sync() {
     let ingested = ingest_pack_data(&handle_a, pack).await.unwrap();
     let txn = make_txn(vec![("refs/heads/main", "", &c1)]);
     let result = handle_a
-        .publish_push(Some(ingested), txn, HashMap::new())
+        .publish_push(Some(ingested), txn, HashMap::new(), None)
         .await
         .unwrap();
     assert_eq!(result.seq, 1);
@@ -335,7 +335,7 @@ async fn test_concurrent_different_refs() {
     let ingested0 = ingest_pack_data(&handle, pack0).await.unwrap();
     let txn0 = make_txn(vec![("refs/heads/main", "", &c0)]);
     handle
-        .publish_push(Some(ingested0), txn0, HashMap::new())
+        .publish_push(Some(ingested0), txn0, HashMap::new(), None)
         .await
         .unwrap();
 
@@ -361,8 +361,8 @@ async fn test_concurrent_different_refs() {
     let ingested_b = ingest_pack_data(&handle, pack_b).await.unwrap();
 
     let (res_a, res_b) = tokio::join!(
-        handle_a.publish_push(Some(ingested_a), txn_a, HashMap::new()),
-        handle_b.publish_push(Some(ingested_b), txn_b, HashMap::new()),
+        handle_a.publish_push(Some(ingested_a), txn_a, HashMap::new(), None),
+        handle_b.publish_push(Some(ingested_b), txn_b, HashMap::new(), None),
     );
 
     let res_a = res_a.unwrap();
@@ -397,7 +397,7 @@ async fn test_concurrent_same_ref_conflict() {
     let ingested0 = ingest_pack_data(&handle, pack0).await.unwrap();
     let txn0 = make_txn(vec![("refs/heads/main", "", &c0)]);
     handle
-        .publish_push(Some(ingested0), txn0, HashMap::new())
+        .publish_push(Some(ingested0), txn0, HashMap::new(), None)
         .await
         .unwrap();
 
@@ -423,8 +423,8 @@ async fn test_concurrent_same_ref_conflict() {
     let txn_b = make_txn(vec![("refs/heads/main", &c0, &cb)]);
 
     let (res_a, res_b) = tokio::join!(
-        handle_a.publish_push(Some(ingested_a), txn_a, HashMap::new()),
-        handle_b.publish_push(Some(ingested_b), txn_b, HashMap::new()),
+        handle_a.publish_push(Some(ingested_a), txn_a, HashMap::new(), None),
+        handle_b.publish_push(Some(ingested_b), txn_b, HashMap::new(), None),
     );
 
     let res_a = res_a.unwrap();
@@ -473,7 +473,8 @@ async fn test_batching_50_concurrent() {
         let b = barrier.clone();
         handles.push(tokio::spawn(async move {
             b.wait().await;
-            h.publish_push(Some(ingested), txn, HashMap::new()).await
+            h.publish_push(Some(ingested), txn, HashMap::new(), None)
+                .await
         }));
     }
 
@@ -526,7 +527,7 @@ async fn test_checkpoint_materialize() {
         let ingested = ingest_pack_data(&handle, pack).await.unwrap();
         let txn = make_txn(vec![("refs/heads/main", &prev, &c)]);
         handle
-            .publish_push(Some(ingested), txn, HashMap::new())
+            .publish_push(Some(ingested), txn, HashMap::new(), None)
             .await
             .unwrap();
         prev = c;
@@ -544,7 +545,7 @@ async fn test_checkpoint_materialize() {
     let ingested4 = ingest_pack_data(&handle, pack4).await.unwrap();
     let txn4 = make_txn(vec![("refs/heads/main", &prev, &c4)]);
     handle
-        .publish_push(Some(ingested4), txn4, HashMap::new())
+        .publish_push(Some(ingested4), txn4, HashMap::new(), None)
         .await
         .unwrap();
     assert_eq!(handle.manifest().head_seq, 4);
@@ -596,7 +597,7 @@ async fn test_compact_replays_on_other_registry() {
         let ingested = ingest_pack_data(&handle, pack).await.unwrap();
         let txn = make_txn(vec![("refs/heads/main", &prev, &c)]);
         handle
-            .publish_push(Some(ingested), txn, HashMap::new())
+            .publish_push(Some(ingested), txn, HashMap::new(), None)
             .await
             .unwrap();
         prev = c;
@@ -722,6 +723,7 @@ async fn test_commit_graph_travels_with_base_and_grows_on_push() {
                 Some(ingested),
                 make_txn(vec![("refs/heads/main", &prev, &c)]),
                 HashMap::new(),
+                None,
             )
             .await
             .unwrap();
@@ -799,6 +801,7 @@ async fn test_commit_graph_travels_with_base_and_grows_on_push() {
             Some(ingested),
             make_txn(vec![("refs/heads/main", &prev, &c)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -884,7 +887,7 @@ async fn test_orphan_log_invisible_and_cleaned() {
     let ingested = ingest_pack_data(&handle, pack).await.unwrap();
     let txn = make_txn(vec![("refs/heads/main", "", &c1)]);
     handle
-        .publish_push(Some(ingested), txn, HashMap::new())
+        .publish_push(Some(ingested), txn, HashMap::new(), None)
         .await
         .unwrap();
 
@@ -939,7 +942,7 @@ async fn test_zero_oid_means_absent_for_create_and_delete() {
         ("refs/tags/t", &zero, &c1),
     ]);
     let r = handle
-        .publish_push(Some(ingested), txn, HashMap::new())
+        .publish_push(Some(ingested), txn, HashMap::new(), None)
         .await
         .unwrap();
     assert_eq!(r.seq, 1);
@@ -947,12 +950,20 @@ async fn test_zero_oid_means_absent_for_create_and_delete() {
 
     // Creating again with zero old must conflict; deleting with zero new must work.
     let r = handle
-        .publish_ref_update(make_txn(vec![("refs/tags/t", &zero, &c1)]), HashMap::new())
+        .publish_ref_update(
+            make_txn(vec![("refs/tags/t", &zero, &c1)]),
+            HashMap::new(),
+            None,
+        )
         .await
         .unwrap();
     assert!(r.per_ref[0].1.is_err());
     let r = handle
-        .publish_ref_update(make_txn(vec![("refs/tags/t", &c1, &zero)]), HashMap::new())
+        .publish_ref_update(
+            make_txn(vec![("refs/tags/t", &c1, &zero)]),
+            HashMap::new(),
+            None,
+        )
         .await
         .unwrap();
     assert!(r.per_ref[0].1.is_ok(), "{:?}", r.per_ref);
@@ -1005,6 +1016,7 @@ async fn test_serve_level_links_base_from_store_mount() {
                 Some(ingested),
                 make_txn(vec![("refs/heads/main", &prev, &c)]),
                 HashMap::new(),
+                None,
             )
             .await
             .unwrap();
@@ -1042,6 +1054,7 @@ async fn test_serve_level_links_base_from_store_mount() {
             Some(ingested),
             make_txn(vec![("refs/heads/main", &prev, &top)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1221,6 +1234,7 @@ async fn test_serve_level_links_base_from_store_mount() {
             Some(ingested),
             make_txn(vec![("refs/heads/main", &top, &c2)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1345,6 +1359,7 @@ async fn test_checkpoint_from_refs_level_instance() {
                 Some(ingested),
                 make_txn(vec![("refs/heads/main", &prev, &c)]),
                 HashMap::new(),
+                None,
             )
             .await
             .unwrap();
@@ -1463,6 +1478,7 @@ async fn test_serve_level_remote_serves_base_without_mount() {
                 Some(ingested),
                 make_txn(vec![("refs/heads/main", &prev, &c)]),
                 HashMap::new(),
+                None,
             )
             .await
             .unwrap();
@@ -1499,6 +1515,7 @@ async fn test_serve_level_remote_serves_base_without_mount() {
             Some(ingested),
             make_txn(vec![("refs/heads/main", &prev, &top)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1608,6 +1625,7 @@ async fn test_annotate_pack_retrofits_commit_graph() {
             Some(ingested),
             make_txn(vec![("refs/heads/main", "", &c)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1679,6 +1697,7 @@ async fn test_refs_sync_is_not_blocked_by_pack_materialization() {
                 Some(ingested),
                 make_txn(vec![("refs/heads/main", &prev, &c)]),
                 HashMap::new(),
+                None,
             )
             .await
             .unwrap();
@@ -1784,6 +1803,7 @@ async fn test_history_pack_keeps_tree_walks_local() {
                 Some(ingested),
                 make_txn(vec![("refs/heads/main", &prev, &c)]),
                 HashMap::new(),
+                None,
             )
             .await
             .unwrap();
@@ -1856,6 +1876,7 @@ async fn test_history_pack_keeps_tree_walks_local() {
             Some(ingested),
             make_txn(vec![("refs/heads/main", &prev, &top)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -2016,6 +2037,7 @@ async fn test_refs_sync_never_waits_behind_a_long_read_guard() {
                 Some(ingested),
                 make_txn(vec![("refs/heads/main", &prev, &c)]),
                 HashMap::new(),
+                None,
             )
             .await
             .unwrap();
@@ -2146,6 +2168,7 @@ async fn test_publish_at_explicit_monotonic_created_at() {
             make_txn(vec![("refs/heads/main", "", &c1)]),
             HashMap::new(),
             t("2026-08-10T23:00:00Z"),
+            None,
         )
         .await
         .unwrap();
@@ -2156,6 +2179,7 @@ async fn test_publish_at_explicit_monotonic_created_at() {
             make_txn(vec![("refs/heads/main", &c1, &c2)]),
             HashMap::new(),
             t("2026-08-11T23:00:00Z"),
+            None,
         )
         .await
         .unwrap();
@@ -2167,6 +2191,7 @@ async fn test_publish_at_explicit_monotonic_created_at() {
             make_txn(vec![("refs/heads/main", &c2, &c3)]),
             HashMap::new(),
             t("2026-08-09T00:00:00Z"),
+            None,
         )
         .await
         .unwrap();
@@ -2185,6 +2210,7 @@ async fn test_publish_at_explicit_monotonic_created_at() {
             make_txn(vec![("refs/heads/main", &c2, &c3)]),
             HashMap::new(),
             t("2026-08-12T23:00:00Z"),
+            None,
         )
         .await
         .unwrap();
@@ -2219,6 +2245,7 @@ async fn test_publish_at_explicit_monotonic_created_at() {
             Some(ingested),
             make_txn(vec![("refs/heads/main", &c3, &c4)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -2394,6 +2421,7 @@ async fn test_checkpoint_carries_first_state_and_as_of() {
             make_txn(vec![("refs/heads/main", "", &c1)]),
             HashMap::new(),
             t("2026-08-01T10:00:00Z"),
+            None,
         )
         .await
         .unwrap();
@@ -2403,6 +2431,7 @@ async fn test_checkpoint_carries_first_state_and_as_of() {
             make_txn(vec![("refs/heads/main", &c1, &c2)]),
             HashMap::new(),
             t("2026-08-05T10:00:00Z"),
+            None,
         )
         .await
         .unwrap();
@@ -2452,6 +2481,7 @@ async fn test_checkpoint_carries_first_state_and_as_of() {
             make_txn(vec![("refs/heads/main", &c2, &c3)]),
             HashMap::new(),
             t("2026-08-09T10:00:00Z"),
+            None,
         )
         .await
         .unwrap();
@@ -2498,6 +2528,7 @@ async fn test_first_state_time_uses_the_checkpoint_when_early_entries_are_untime
             make_txn(vec![("refs/heads/main", "", &c1)]),
             HashMap::new(),
             t("2026-08-01T10:00:00Z"),
+            None,
         )
         .await
         .unwrap();
@@ -2508,6 +2539,7 @@ async fn test_first_state_time_uses_the_checkpoint_when_early_entries_are_untime
             make_txn(vec![("refs/heads/main", &c1, &c2)]),
             HashMap::new(),
             t("2026-08-20T10:00:00Z"),
+            None,
         )
         .await
         .unwrap();
@@ -2564,6 +2596,7 @@ async fn test_first_state_time_uses_the_checkpoint_when_early_entries_are_untime
         make_txn(vec![("refs/heads/main", &c2, &c3)]),
         HashMap::new(),
         t("2026-08-21T03:22:00Z"),
+        None,
     )
     .await
     .unwrap();
@@ -2609,6 +2642,7 @@ async fn test_checkpoint_times_come_from_the_object_when_the_ref_has_none() {
             make_txn(vec![("refs/heads/main", "", &c1)]),
             HashMap::new(),
             t("2026-08-19T21:00:00Z"),
+            None,
         )
         .await
         .unwrap();
@@ -2619,6 +2653,7 @@ async fn test_checkpoint_times_come_from_the_object_when_the_ref_has_none() {
             make_txn(vec![("refs/heads/main", &c1, &c2)]),
             HashMap::new(),
             t("2026-08-21T03:22:00Z"),
+            None,
         )
         .await
         .unwrap();
@@ -2707,6 +2742,7 @@ async fn a_landed_cas_is_ok_even_when_the_local_apply_fails_and_the_next_sync_re
             Some(ingested),
             make_txn(vec![("refs/heads/main", "", &c0)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -2726,6 +2762,7 @@ async fn a_landed_cas_is_ok_even_when_the_local_apply_fails_and_the_next_sync_re
             Some(ingested),
             make_txn(vec![("refs/heads/main", &c0, &c1)]),
             HashMap::new(),
+            None,
         )
         .await;
     assert!(
@@ -2785,7 +2822,7 @@ async fn equal_pack_is_listed_once() {
         let pack = ingest_pack_data(&handle, first.clone()).await;
         assert!(pack.is_some());
         handle
-            .publish_push(pack, make_txn(vec![(name, "", &c1)]), HashMap::new())
+            .publish_push(pack, make_txn(vec![(name, "", &c1)]), HashMap::new(), None)
             .await
             .unwrap();
     }
@@ -2801,11 +2838,13 @@ async fn equal_pack_is_listed_once() {
             pack_a,
             make_txn(vec![("refs/heads/three", "", &c2)]),
             HashMap::new(),
+            None
         ),
         handle.publish_push(
             pack_b,
             make_txn(vec![("refs/heads/four", "", &c2)]),
             HashMap::new(),
+            None
         ),
     );
     assert_eq!((a.unwrap().seq, b.unwrap().seq), (3, 4));
@@ -2849,7 +2888,7 @@ async fn noop_receipts_never_claim_a_siblings_log_entry() {
     let pack = ingest_pack_data(&handle, work.create_pack()).await.unwrap();
     // Empty-ref pack publication is not a back door into the durable inventory.
     let error = handle
-        .publish_push(Some(pack), make_txn(vec![]), HashMap::new())
+        .publish_push(Some(pack), make_txn(vec![]), HashMap::new(), None)
         .await;
     assert!(matches!(error, Err(walgit_wal::WalError::Invalid(_))));
     assert_eq!(handle.manifest().head_seq, 0);
@@ -2860,13 +2899,14 @@ async fn noop_receipts_never_claim_a_siblings_log_entry() {
             Some(pack),
             make_txn(vec![("refs/heads/main", "", &tip)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
     let unchanged = make_txn(vec![("refs/heads/main", &tip, &tip)]);
     for _ in 0..2 {
         let receipt = handle
-            .publish_push(None, unchanged.clone(), HashMap::new())
+            .publish_push(None, unchanged.clone(), HashMap::new(), None)
             .await
             .unwrap();
         assert_eq!(receipt.seq, 0);
@@ -2874,21 +2914,23 @@ async fn noop_receipts_never_claim_a_siblings_log_entry() {
         assert_eq!(handle.manifest().head_seq, 1);
     }
     let (noop, changed) = tokio::join!(
-        handle.publish_push(None, unchanged.clone(), HashMap::new()),
+        handle.publish_push(None, unchanged.clone(), HashMap::new(), None),
         handle.publish_push(
             None,
             make_txn(vec![("refs/heads/other", "", &tip)]),
-            HashMap::new()
+            HashMap::new(),
+            None
         ),
     );
     assert_eq!(noop.unwrap().seq, 0);
     assert_eq!(changed.unwrap().seq, 2);
     let (noop, rejected) = tokio::join!(
-        handle.publish_push(None, unchanged, HashMap::new()),
+        handle.publish_push(None, unchanged, HashMap::new(), None),
         handle.publish_push(
             None,
             make_txn(vec![("refs/heads/main", "", &tip)]),
-            HashMap::new()
+            HashMap::new(),
+            None
         ),
     );
     assert_eq!(noop.unwrap().seq, 0);
@@ -2905,6 +2947,7 @@ async fn noop_receipts_never_claim_a_siblings_log_entry() {
                 ("refs/heads/main", "", &tip),
             ]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -2926,6 +2969,7 @@ async fn noop_receipts_never_claim_a_siblings_log_entry() {
                 ("refs/heads/right", "", &tip),
             ]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -2953,6 +2997,7 @@ async fn lost_cas_reply_is_resolved_or_unknown_without_losing_the_commit() {
             Some(pack),
             make_txn(vec![("refs/heads/main", "", &tip)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -2969,7 +3014,12 @@ async fn lost_cas_reply_is_resolved_or_unknown_without_losing_the_commit() {
         });
         let reference = format!("refs/heads/{name}");
         let result = handle
-            .publish_push_synced(None, make_txn(vec![(&reference, "", &tip)]), HashMap::new())
+            .publish_push_synced(
+                None,
+                make_txn(vec![(&reference, "", &tip)]),
+                HashMap::new(),
+                None,
+            )
             .await;
         if hide_evidence {
             assert!(matches!(
@@ -3023,6 +3073,7 @@ async fn a_landed_cas_answered_412_keeps_the_commit() {
             Some(pack),
             make_txn(vec![("refs/heads/main", "", &first)]),
             HashMap::new(),
+            None,
         )
         .await;
     link.heal();
@@ -3045,6 +3096,7 @@ async fn a_landed_cas_answered_412_keeps_the_commit() {
             Some(pack),
             make_txn(vec![("refs/heads/main", &first, &second)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -3133,6 +3185,7 @@ async fn a_cas_answered_409_that_lands_later_keeps_its_segment() {
             Some(pack),
             make_txn(vec![("refs/heads/main", "", &first)]),
             HashMap::new(),
+            None,
         )
         .await;
     link.heal();
@@ -3152,6 +3205,7 @@ async fn a_cas_answered_409_that_lands_later_keeps_its_segment() {
             Some(pack),
             make_txn(vec![("refs/heads/main", &first, &second)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -3267,11 +3321,13 @@ async fn each_waiter_gets_the_type_of_the_error() {
                 Some(pack),
                 make_txn(vec![("refs/heads/main", "", &tip)]),
                 HashMap::new(),
+                None
             ),
             handle.publish_push_synced(
                 None,
                 make_txn(vec![("refs/heads/other", "", &tip)]),
                 HashMap::new(),
+                None
             ),
         );
         for answer in [first, second] {
@@ -3307,6 +3363,7 @@ async fn a_failed_claim_is_not_an_unknown_result() {
             Some(pack),
             make_txn(vec![("refs/heads/main", "", &tip)]),
             HashMap::new(),
+            None,
         )
         .await
         .map(|r| r.per_ref);
@@ -3365,7 +3422,7 @@ async fn a_landed_cas_folded_before_the_412_is_resolved_stays_unknown() {
         let txn = make_txn(vec![("refs/heads/main", "", &first)]);
         tokio::spawn(async move {
             writer
-                .publish_push_synced(Some(pack), txn, HashMap::new())
+                .publish_push_synced(Some(pack), txn, HashMap::new(), None)
                 .await
         })
     };
@@ -3387,6 +3444,7 @@ async fn a_landed_cas_folded_before_the_412_is_resolved_stays_unknown() {
             None,
             make_txn(vec![("refs/heads/other", "", &first)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -3441,6 +3499,7 @@ async fn readiness_carries_only_proven_inventory_and_rechecks_revision_only_rest
             Some(pack),
             make_txn(vec![("refs/heads/main", "", &tip)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -3515,6 +3574,7 @@ async fn replay_refuses_a_segment_that_is_not_the_committed_size() {
             Some(ingested),
             make_txn(vec![("refs/heads/main", "", &c1)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -3593,6 +3653,7 @@ async fn a_segment_answered_without_a_length_is_replayed() {
             Some(ingested),
             make_txn(vec![("refs/heads/main", "", &c1)]),
             HashMap::new(),
+            None,
         )
         .await
         .unwrap();
@@ -4112,7 +4173,7 @@ async fn push_one(handle: &walgit_wal::RepoHandle, branch: &str) -> Result<Strin
     let tip = work.commit(branch, branch);
     let pack = ingest_pack_data(handle, work.create_pack()).await;
     let txn = make_txn(vec![(&format!("refs/heads/{branch}"), "", &tip)]);
-    let pushed = handle.publish_push(pack, txn, HashMap::new()).await?;
+    let pushed = handle.publish_push(pack, txn, HashMap::new(), None).await?;
     assert!(pushed.per_ref.iter().all(|(_, r)| r.is_ok()));
     Ok(tip)
 }
@@ -4534,7 +4595,7 @@ async fn one_pack(truth: &Arc<MemoryStore>) -> (tempfile::TempDir, Arc<Registry>
     let pack = ingest_pack_data(&handle, bytes.clone()).await;
     let txn = make_txn(vec![("refs/heads/main", "", &tip)]);
     handle
-        .publish_push(pack, txn, HashMap::new())
+        .publish_push(pack, txn, HashMap::new(), None)
         .await
         .unwrap();
     (cache, registry, tip, bytes)
@@ -4589,7 +4650,7 @@ async fn a_push_never_uses_the_checksum_of_a_deleted_pack() {
     assert_eq!(pack.as_ref().unwrap().checksum.to_string(), old);
     let txn = make_txn(vec![("refs/heads/two", "", &tip)]);
     handle
-        .publish_push(pack, txn, HashMap::new())
+        .publish_push(pack, txn, HashMap::new(), None)
         .await
         .unwrap();
 

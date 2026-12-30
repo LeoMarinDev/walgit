@@ -316,12 +316,14 @@ pub(crate) async fn op(
     let prefetched = params.get("prefetched").is_some_and(|v| v == "1");
     let t0 = Instant::now();
     let guard = handle.sync().await.map_err(|e| format!("sync: {e}"))?;
-    if handle.manifest().absent_blobs.is_some() {
+    // One copy for all tests of this round, also for its publish.
+    let base = handle.manifest();
+    if base.absent_blobs.is_some() {
         return Err(format!(
             "follow: {id} has an absent-blob record; upstream follow cannot keep it"
         ));
     }
-    let rule = handle.contents_for(&handle.manifest());
+    let rule = handle.contents_for(&base);
     if rule.map_err(|e| format!("follow: {e}"))?.is_on() {
         return Err(format!(
             "follow: {id} has a contents rule; upstream follow cannot keep it"
@@ -464,7 +466,12 @@ pub(crate) async fn op(
         .map(|u| (u.name.clone(), u.old_oid.clone(), u.new_oid.clone()))
         .collect();
     let res = handle
-        .publish_push(staged.as_ref().and_then(|s| s.pack.clone()), txn, meta)
+        .publish_push(
+            staged.as_ref().and_then(|s| s.pack.clone()),
+            txn,
+            meta,
+            Some(base.revision),
+        )
         .await
         .map_err(|e| format!("publish: {e}"))?;
     delta.discard_pack().await;

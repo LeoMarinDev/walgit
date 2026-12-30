@@ -166,6 +166,8 @@ pub struct RepoHandle {
     pub(crate) contents: parking_lot::Mutex<Option<(String, ContentsResult)>>,
     /// D50: the last absent-blob record, by its content-addressed key.
     pub(crate) absent: parking_lot::Mutex<Option<(String, Arc<crate::AbsentRecord>)>>,
+    /// The last unused-blob marks, by their content-addressed key.
+    pub(crate) unused: parking_lot::Mutex<Option<(String, Arc<crate::MarkedSet>)>>,
 
     // Progress packets of every task touching this repo (SSE envelope).
     pub(crate) progress: ProgressTx,
@@ -319,6 +321,19 @@ fn validated_config(
         .map_err(|e| WalError::Invalid(format!("saved settings revision {rev}: {e:#}")))
 }
 
+/// What the caller of a publish tested, and against which manifest.
+struct Basis {
+    revision: Option<u64>,
+    absent: Option<crate::AbsentUpdate>,
+}
+
+impl Basis {
+    fn revision(revision: Option<u64>) -> Self {
+        let absent = None;
+        Self { revision, absent }
+    }
+}
+
 impl RepoHandle {
     #[expect(
         clippy::too_many_arguments,
@@ -367,6 +382,7 @@ impl RepoHandle {
             effective: parking_lot::Mutex::new(None),
             contents: parking_lot::Mutex::new(None),
             absent: parking_lot::Mutex::new(None),
+            unused: parking_lot::Mutex::new(None),
             progress,
             tasks,
             active_reporter: PLMutex::new(None),
@@ -1392,14 +1408,18 @@ impl RepoHandle {
         Ok(())
     }
 
-    /// Publish a push.
+    /// Publish a push. `base_revision` is `Manifest.revision` of the manifest that the caller
+    /// took before its first test of an object. After a delete of contents, a request that
+    /// sets a ref without it gives [`WalError::AbsentConflict`].
     pub async fn publish_push(
         &self,
         pack: Option<walgit_git::IngestedPack>,
         txn: walgit_proto::v1::RefTransaction,
         meta: HashMap<String, String>,
+        base_revision: Option<u64>,
     ) -> Result<PublishResult, WalError> {
-        self.enqueue_publish(pack, txn, meta, false).await
+        self.enqueue_publish(pack, txn, meta, false, base_revision)
+            .await
     }
 
     /// Publish a push when the caller has already completed `sync()`.
@@ -1413,8 +1433,10 @@ impl RepoHandle {
         pack: Option<walgit_git::IngestedPack>,
         txn: walgit_proto::v1::RefTransaction,
         meta: HashMap<String, String>,
+        base_revision: Option<u64>,
     ) -> Result<PublishResult, WalError> {
-        self.enqueue_publish(pack, txn, meta, true).await
+        self.enqueue_publish(pack, txn, meta, true, base_revision)
+            .await
     }
 
     /// Publish with an explicit entry time (history replay into the WAL): the
@@ -1430,6 +1452,7 @@ impl RepoHandle {
         txn: walgit_proto::v1::RefTransaction,
         meta: HashMap<String, String>,
         at: std::time::SystemTime,
+        base_revision: Option<u64>,
     ) -> Result<PublishResult, WalError> {
         self.enqueue_publish_at(
             pack,
@@ -1437,7 +1460,7 @@ impl RepoHandle {
             meta,
             false,
             Some(walgit_proto::time::from_system(at)),
-            None,
+            Basis::revision(base_revision),
         )
         .await
     }
@@ -1456,7 +1479,11 @@ impl RepoHandle {
     ) -> Result<PublishResult, WalError> {
         let format = self.manifest().object_format.clone();
         let absent = absent.checked(&format).await?;
-        self.enqueue_publish_at(pack, txn, meta, synced, None, Some(absent))
+        let basis = Basis {
+            revision: Some(absent.base_revision()),
+            absent: Some(absent),
+        };
+        self.enqueue_publish_at(pack, txn, meta, synced, None, basis)
             .await
     }
 
@@ -1466,8 +1493,10 @@ impl RepoHandle {
         txn: walgit_proto::v1::RefTransaction,
         meta: HashMap<String, String>,
         synced: bool,
+        base_revision: Option<u64>,
     ) -> Result<PublishResult, WalError> {
-        self.enqueue_publish_at(pack, txn, meta, synced, None, None)
+        let basis = Basis::revision(base_revision);
+        self.enqueue_publish_at(pack, txn, meta, synced, None, basis)
             .await
     }
 
@@ -1478,8 +1507,9 @@ impl RepoHandle {
         meta: HashMap<String, String>,
         synced: bool,
         created_at: Option<prost_types::Timestamp>,
-        absent: Option<crate::AbsentUpdate>,
+        basis: Basis,
     ) -> Result<PublishResult, WalError> {
+        let Basis { revision, absent } = basis;
         if pack.is_some() && txn.updates.is_empty() {
             return Err(WalError::Invalid(
                 "a push pack requires a nonempty ref transaction".into(),
@@ -1493,6 +1523,14 @@ impl RepoHandle {
             }
             None => None,
         };
+        let sets = |update: &walgit_proto::v1::RefUpdate| {
+            update.new_symbolic_target.is_empty() && !crate::publish::is_null_oid(&update.new_oid)
+        };
+        let needs = if absent.is_some() || txn.updates.iter().any(sets) {
+            crate::Needs::Unknown
+        } else {
+            crate::Needs::None
+        };
         let sender = self.get_or_init_publisher()?;
         self.publish_waiters.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1503,6 +1541,8 @@ impl RepoHandle {
             synced,
             created_at,
             absent,
+            needs,
+            base_revision: revision,
             response: tx,
         };
 
@@ -1522,8 +1562,9 @@ impl RepoHandle {
         &self,
         txn: walgit_proto::v1::RefTransaction,
         meta: HashMap<String, String>,
+        base_revision: Option<u64>,
     ) -> Result<PublishResult, WalError> {
-        self.publish_push(None, txn, meta).await
+        self.publish_push(None, txn, meta, base_revision).await
     }
 
     /// Publish a compact entry.

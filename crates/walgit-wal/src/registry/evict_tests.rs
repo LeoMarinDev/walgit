@@ -109,7 +109,7 @@ impl Fixture {
             updates: vec![update],
             ..Default::default()
         };
-        handle.publish_push(pack, txn, HashMap::new()).await?;
+        handle.publish_push(pack, txn, HashMap::new(), None).await?;
         Ok(())
     }
 
@@ -444,7 +444,7 @@ async fn add_ref(handle: &RepoHandle, head: &str) -> Result<()> {
         updates: vec![update],
         ..Default::default()
     };
-    let done = handle.publish_ref_update(txn, HashMap::new()).await?;
+    let done = handle.publish_ref_update(txn, HashMap::new(), None).await?;
     ensure!(done.per_ref.iter().all(|(_, r)| r.is_ok()), "no new ref");
     Ok(())
 }

@@ -40,6 +40,7 @@ pub mod keys {
     pub const WAL_DIR: &str = "wal/";
     pub const CHECKPOINTS_DIR: &str = "checkpoints/";
     pub const ABSENT_DIR: &str = "absent/";
+    pub const UNUSED_DIR: &str = "unused/";
     pub const LEASES_DIR: &str = "leases/";
     pub const BUNDLES_DIR: &str = "bundles/";
     pub const BUNDLE_LIST: &str = "bundles/list.pb";
@@ -105,6 +106,10 @@ pub mod keys {
     /// Content-addressed key of an encoded `AbsentBlobs`.
     pub fn absent_blobs_key(bytes: &[u8]) -> String {
         format!("{ABSENT_DIR}{}.pb", hex::encode(Sha256::digest(bytes)))
+    }
+    /// Content-addressed key of an encoded `UnusedBlobs`.
+    pub fn unused_blobs_key(bytes: &[u8]) -> String {
+        format!("{UNUSED_DIR}{}.pb", hex::encode(Sha256::digest(bytes)))
     }
     pub fn lease_key(name: &str) -> String {
         format!("{LEASES_DIR}{name}.pb")

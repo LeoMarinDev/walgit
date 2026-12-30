@@ -16,7 +16,9 @@ use prost::Message;
 use walgit_config::ContentsConfig;
 use walgit_git::{AbsentSet, IngestOptions, IngestedPack, ObjectFormat, RepoId};
 use walgit_proto::keys;
-use walgit_proto::v1::{ContentRange, Manifest, RefTransaction, RefUpdate};
+use walgit_proto::v1::{
+    ContentRange, Manifest, RefTransaction, RefUpdate, UnusedBlobs, UnusedBlobsRef, UnusedGroup,
+};
 use walgit_store::fault::{FaultPlan, FaultStore, snapshot_keys};
 use walgit_store::memory::MemoryStore;
 use walgit_store::{DynStore, ObjectStore, ObjectStoreExt, PutMode};
@@ -341,7 +343,7 @@ async fn second_update_of_a_batch_conflicts() {
 
     // The publisher waits in the CAS of another request while these three queue up.
     let gate = link.gate_next("put", keys::MANIFEST);
-    let blocker = handle.publish_push(None, txn("refs/heads/x", "", &c1), HashMap::new());
+    let blocker = handle.publish_push(None, txn("refs/heads/x", "", &c1), HashMap::new(), None);
     let queue = async {
         gate.entered().await;
         let release = async {
@@ -351,7 +353,7 @@ async fn second_update_of_a_batch_conflicts() {
         tokio::join!(
             publish(handle, Some(a), txn(names[0], "", &c2), record(&[Z, Y])),
             publish(handle, Some(b), txn(names[1], "", &c3), record(&[Y])),
-            handle.publish_push(None, txn("refs/heads/c", "", &c1), HashMap::new()),
+            handle.publish_push(None, txn("refs/heads/c", "", &c1), HashMap::new(), None),
             release,
         )
     };
@@ -449,11 +451,13 @@ async fn unguarded_pack_is_refused() {
     let checksum = pack.checksum.to_string();
     let push = one
         .handle
-        .publish_push(Some(pack), txn(MAIN, &c1, &c2), HashMap::new());
+        .publish_push(Some(pack), txn(MAIN, &c1, &c2), HashMap::new(), None);
     assert!(matches!(push.await, Err(WalError::AbsentConflict)));
     assert!(!has_pack(&one.handle, &checksum).await);
     let refs_only = txn("refs/heads/two", "", &c1);
-    let push = one.handle.publish_push(None, refs_only, HashMap::new());
+    let push = one
+        .handle
+        .publish_push(None, refs_only, HashMap::new(), None);
     assert_eq!(push.await.unwrap().seq, 2);
 
     // The first record lands after the push captured its manifest.
@@ -462,7 +466,7 @@ async fn unguarded_pack_is_refused() {
     let pack = ingest(&one.handle, work.pack(&c1)).await;
     let push = one
         .handle
-        .publish_push(Some(pack), txn(MAIN, "", &c1), HashMap::new());
+        .publish_push(Some(pack), txn(MAIN, "", &c1), HashMap::new(), None);
     assert_eq!(push.await.unwrap().seq, 1);
     let two = open(store.clone()).await.unwrap();
     let first = publish(&two.handle, None, txn(MAIN, &c1, &c1), record(&[Z])).await;
@@ -472,7 +476,7 @@ async fn unguarded_pack_is_refused() {
     let update = txn(MAIN, &c1, &c2);
     let push = one
         .handle
-        .publish_push_synced(Some(pack), update, HashMap::new());
+        .publish_push_synced(Some(pack), update, HashMap::new(), None);
     assert!(matches!(push.await, Err(WalError::AbsentConflict)));
     let cold = open(store).await.unwrap();
     let manifest = cold.handle.manifest();
@@ -519,7 +523,7 @@ async fn wrong_record_does_not_fail_its_batch() {
     let (refused, landed) = tokio::join!(
         publish(&one.handle, None, txn("refs/heads/two", "", &c1), wrong),
         one.handle
-            .publish_push(Some(pack), txn(MAIN, "", &c1), HashMap::new()),
+            .publish_push(Some(pack), txn(MAIN, "", &c1), HashMap::new(), None),
     );
     assert!(matches!(refused, Err(WalError::Invalid(_))));
     assert_eq!(landed.unwrap().seq, 1);
@@ -620,8 +624,8 @@ async fn an_untested_pack_with_a_wrong_ref_stays_out_of_the_store() {
     let pack = ingest(handle, work.pack(&format!("{c2}\n^{c1}\n"))).await;
     let checksum = pack.checksum.to_string();
     let (refused, landed) = tokio::join!(
-        handle.publish_push(Some(pack), txn(MAIN, &c2, &c2), HashMap::new()),
-        handle.publish_push(None, txn("refs/heads/two", "", &c1), HashMap::new()),
+        handle.publish_push(Some(pack), txn(MAIN, &c2, &c2), HashMap::new(), None),
+        handle.publish_push(None, txn("refs/heads/two", "", &c1), HashMap::new(), None),
     );
     assert!(refused.unwrap().per_ref[0].1.is_err());
     assert_eq!(landed.unwrap().seq, 2);
@@ -637,7 +641,7 @@ async fn a_pack_needs_the_test_of_the_present_rule() {
     let bytes = work.pack(&c1);
     let pack = ingest(handle, bytes.clone()).await;
     let checksum = pack.checksum.to_string();
-    let push = handle.publish_push(Some(pack), txn(MAIN, "", &c1), HashMap::new());
+    let push = handle.publish_push(Some(pack), txn(MAIN, "", &c1), HashMap::new(), None);
     assert!(matches!(push.await, Err(WalError::AbsentConflict)));
     let other = ContentsConfig {
         max_file_bytes: Some(1),
@@ -709,7 +713,7 @@ async fn wrong_saved_settings_do_not_turn_the_rule_off() {
         let (c1, _) = work.commit("first");
         let pack = ingest(handle, work.pack(&c1)).await;
         let checksum = pack.checksum.to_string();
-        let push = handle.publish_push(Some(pack), txn(MAIN, "", &c1), HashMap::new());
+        let push = handle.publish_push(Some(pack), txn(MAIN, "", &c1), HashMap::new(), None);
         match push.await {
             Ok(_) => assert!(lands, "{saved}"),
             Err(WalError::Invalid(_)) => assert!(!lands, "{saved}"),
@@ -717,4 +721,244 @@ async fn wrong_saved_settings_do_not_turn_the_rule_off() {
         }
         assert_eq!(has_pack(handle, &checksum).await, lands, "{saved}");
     }
+}
+
+/// The state after a batch that deleted contents. Returns the revision before it.
+async fn after_a_delete(handle: &RepoHandle) -> u64 {
+    let before = handle.manifest().revision;
+    let changed = handle
+        .change_manifest(|manifest| {
+            let revision = manifest.revision;
+            manifest.absent_blobs.as_mut().unwrap().deleted_revision = revision;
+            true
+        })
+        .await;
+    assert!(changed.unwrap());
+    before
+}
+
+/// The state after a request that marked these blobs.
+async fn with_marks(handle: &RepoHandle, blobs: &[&str]) {
+    let mut ids: Vec<_> = blobs
+        .iter()
+        .map(|b| ObjectId::from_hex(b.as_bytes()).unwrap())
+        .collect();
+    ids.sort_unstable();
+    let oids: Vec<u8> = ids.iter().flat_map(|id| id.as_slice().to_vec()).collect();
+    let bytes = UnusedBlobs {
+        version: 1,
+        object_format: "sha1".into(),
+        groups: vec![UnusedGroup {
+            unused_at: Some(walgit_proto::time::now()),
+            oids: oids.into(),
+        }],
+    }
+    .encode_to_vec();
+    let key = keys::unused_blobs_key(&bytes);
+    let size = bytes.len() as u64;
+    let put = handle.store().put_bytes(&key, bytes, PutMode::Create).await;
+    put.unwrap();
+    let changed = handle
+        .change_manifest(|manifest| {
+            manifest.content_state = manifest.revision;
+            manifest.unused_blobs = Some(UnusedBlobsRef {
+                key: key.clone(),
+                count: ids.len() as u64,
+                size,
+                marked_revision: manifest.revision,
+            });
+            true
+        })
+        .await;
+    assert!(changed.unwrap());
+}
+
+/// Each entry point that sets a ref without a record. `name` keeps the refs apart.
+async fn each_entry_point(
+    handle: &RepoHandle,
+    name: &str,
+    tip: &str,
+    base: Option<u64>,
+) -> Vec<Result<PublishResult, WalError>> {
+    let new = |n: u8| txn(&format!("refs/heads/{name}{n}"), "", tip);
+    let meta = HashMap::new;
+    let now = std::time::SystemTime::now;
+    vec![
+        handle.publish_push(None, new(1), meta(), base).await,
+        handle.publish_push_synced(None, new(2), meta(), base).await,
+        handle
+            .publish_push_at(None, new(3), meta(), now(), base)
+            .await,
+        handle.publish_ref_update(new(4), meta(), base).await,
+    ]
+}
+
+#[tokio::test]
+async fn a_test_from_before_a_delete_sets_no_ref() {
+    let work = WorkRepo::new();
+    let (one, c1) = with_record(MemoryStore::shared(), &work, &[Z]).await;
+    let handle = &one.handle;
+    for result in each_entry_point(handle, "without", &c1, None).await {
+        let result = result.unwrap();
+        assert!(result.seq > 0, "{:?}", result.per_ref);
+    }
+
+    let old = handle.manifest();
+    let before = after_a_delete(handle).await;
+    let deleted = handle.manifest();
+    for base in [None, Some(before)] {
+        for result in each_entry_point(handle, "old", &c1, base).await {
+            assert!(matches!(result, Err(WalError::AbsentConflict)), "{base:?}");
+        }
+    }
+    let new_ref = txn("refs/heads/old5", "", &c1);
+    let update = AbsentUpdate::new(&old, record(&[Z]));
+    let result = handle
+        .publish_push_with_absent(None, new_ref, HashMap::new(), update, false)
+        .await;
+    assert!(matches!(result, Err(WalError::AbsentConflict)));
+    assert_eq!(*handle.manifest(), *deleted);
+    assert_eq!(local_ref(handle, "refs/heads/old1"), None);
+
+    for result in each_entry_point(handle, "new", &c1, Some(deleted.revision)).await {
+        assert!(result.unwrap().seq > 0);
+    }
+    // A delete of a ref needs no contents.
+    let delete = txn("refs/heads/new1", &c1, "");
+    let result = handle.publish_push(None, delete, HashMap::new(), None);
+    assert!(result.await.unwrap().seq > 0);
+}
+
+#[tokio::test]
+async fn each_later_record_keeps_the_revision_of_the_last_delete() {
+    let source = WorkRepo::new();
+    let (c1, x) = source.commit("x");
+    let (c2, y) = source.commit("y");
+    let work = WorkRepo::new();
+    let store = MemoryStore::shared();
+    let (one, main) = with_record(store.clone(), &work, &[&x, &y]).await;
+    let handle = &one.handle;
+    let before = after_a_delete(handle).await;
+    let deleted = handle.manifest().absent_blobs.clone().unwrap();
+    let check = async |count: u64| {
+        let named = handle.manifest().absent_blobs.clone().unwrap();
+        assert_eq!(named.count, count);
+        assert_eq!(named.deleted_revision, deleted.deleted_revision);
+        for base in [None, Some(before)] {
+            for result in each_entry_point(handle, "old", &main, base).await {
+                assert!(matches!(result, Err(WalError::AbsentConflict)));
+            }
+        }
+    };
+    check(2).await;
+
+    let pack = ingest(handle, source.pack(&c1)).await;
+    let update = txn("refs/heads/x", "", &c1);
+    let result = publish(handle, Some(pack), update, record(&[&x, &y])).await;
+    assert!(result.unwrap().seq > 0);
+    check(1).await;
+
+    let (pack, idx) = source.pack_files(&format!("{c2}\n^{c1}\n"));
+    handle.add_pack(&pack, &idx, 1, None).await.unwrap();
+    check(0).await;
+
+    let again = txn("refs/heads/again", "", &c2);
+    let result = publish(handle, None, again, record(&[Z])).await;
+    assert!(result.unwrap().seq > 0);
+    check(1).await;
+    assert_eq!(stored_blobs(store).await, [Z]);
+}
+
+#[tokio::test]
+async fn a_new_ref_without_a_calculation_removes_all_marks() {
+    let work = WorkRepo::new();
+    let (one, c1) = with_record(MemoryStore::shared(), &work, &[Z]).await;
+    let handle = &one.handle;
+    let before = handle.manifest().revision;
+    with_marks(handle, &[Y, Z]).await;
+    let marked = handle.manifest();
+    for result in each_entry_point(handle, "old", &c1, Some(before)).await {
+        assert!(matches!(result, Err(WalError::AbsentConflict)));
+    }
+    assert_eq!(*handle.manifest(), *marked);
+
+    let source = WorkRepo::new();
+    let (tip, _) = source.commit("other");
+    let (pack, idx) = source.pack_files(&tip);
+    handle.add_pack(&pack, &idx, 1, None).await.unwrap();
+    let packed = handle.manifest();
+    assert_eq!(packed.unused_blobs, marked.unused_blobs);
+    assert_eq!(packed.content_state, marked.content_state);
+
+    let new = txn("refs/heads/new", "", &c1);
+    let push = handle.publish_push(None, new, HashMap::new(), Some(packed.revision));
+    assert!(push.await.unwrap().seq > 0);
+    let pushed = handle.manifest();
+    assert_eq!(pushed.unused_blobs, None);
+    assert_eq!(pushed.content_state, pushed.revision);
+
+    with_marks(handle, &[Y]).await;
+    let marks = handle.manifest().unused_blobs.clone();
+    let delete = txn("refs/heads/new", &c1, "");
+    let push = handle.publish_push(None, delete, HashMap::new(), None);
+    assert!(push.await.unwrap().seq > 0);
+    let after = handle.manifest();
+    assert_eq!(after.unused_blobs, marks, "a delete keeps each mark");
+    assert_eq!(after.content_state, after.revision);
+}
+
+#[tokio::test]
+async fn an_equal_fetch_raises_only_a_present_number() {
+    let work = WorkRepo::new();
+    let (one, _) = with_record(MemoryStore::shared(), &work, &[Z]).await;
+    let handle = &one.handle;
+    let first = handle.manifest();
+    assert!(!handle.touch_content_state(first.revision).await.unwrap());
+    assert_eq!(*handle.manifest(), *first);
+
+    with_marks(handle, &[Y]).await;
+    let marked = handle.manifest();
+    let old = handle.touch_content_state(first.revision).await;
+    assert!(matches!(old, Err(WalError::AbsentConflict)));
+    assert!(handle.touch_content_state(marked.revision).await.unwrap());
+    let touched = handle.manifest();
+    assert_eq!(touched.content_state, touched.revision);
+    assert!(touched.content_state > marked.content_state);
+    assert_eq!(touched.unused_blobs, marked.unused_blobs);
+    assert_eq!(touched.head_seq, marked.head_seq);
+
+    let before = after_a_delete(handle).await;
+    let old = handle.touch_content_state(before).await;
+    assert!(matches!(old, Err(WalError::AbsentConflict)));
+}
+
+/// A repository without a request for marks has no byte of the new fields.
+#[tokio::test]
+async fn without_a_request_the_stored_bytes_have_no_new_field() {
+    let store: DynStore = MemoryStore::shared();
+    let work = WorkRepo::new();
+    let (one, c1) = with_record(store.clone(), &work, &[Z]).await;
+    let handle = &one.handle;
+    let (c2, _) = work.commit("second");
+    let pack = ingest(handle, work.pack(&format!("{c2}\n^{c1}\n"))).await;
+    let push = publish(handle, Some(pack), txn(MAIN, &c1, &c2), record(&[Z])).await;
+    assert!(push.unwrap().seq > 0);
+    let new = txn("refs/heads/new", "", &c1);
+    let push = handle.publish_push(None, new, HashMap::new(), None).await;
+    assert!(push.unwrap().seq > 0);
+    let stored = handle.store().get_bytes(keys::MANIFEST).await;
+    let bytes = stored.unwrap().unwrap().1;
+    let mut old = Manifest::decode(bytes.clone()).unwrap();
+    old.content_state = 0;
+    old.unused_blobs = None;
+    old.absent_blobs.as_mut().unwrap().deleted_revision = 0;
+    for pack in &mut old.retired_packs {
+        pack.delete_after = None;
+        pack.deleted = false;
+        pack.purged = false;
+    }
+    assert_eq!(old.encode_to_vec(), bytes);
+    let listed = snapshot_keys(&store, "").await.unwrap();
+    assert!(listed.keys().any(|key| key.ends_with(keys::MANIFEST)));
+    assert!(listed.keys().all(|key| !key.contains(keys::UNUSED_DIR)));
 }

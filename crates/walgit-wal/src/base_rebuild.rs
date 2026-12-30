@@ -250,6 +250,30 @@ impl RepoHandle {
         Err(WalError::Retry { attempts })
     }
 
+    /// A content fetch without another change: the present content state number becomes the
+    /// new revision, so an older request for marks is refused. Without a number, nothing
+    /// changes. `base_revision` is of the manifest against which the caller tested its objects.
+    pub async fn touch_content_state(&self, base_revision: u64) -> Result<bool, WalError> {
+        let mut conflict = false;
+        let changed = self
+            .change_manifest(|manifest| {
+                let marked = manifest.unused_blobs.as_ref();
+                let deleted = manifest.absent_blobs.as_ref();
+                conflict = marked.is_some_and(|marks| marks.marked_revision > base_revision)
+                    || deleted.is_some_and(|record| record.deleted_revision > base_revision);
+                if conflict || manifest.content_state == 0 {
+                    return false;
+                }
+                manifest.content_state = manifest.revision;
+                true
+            })
+            .await?;
+        if conflict {
+            return Err(WalError::AbsentConflict);
+        }
+        Ok(changed)
+    }
+
     async fn adopt_changed_manifest(
         &self,
         updated: Manifest,

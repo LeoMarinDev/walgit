@@ -22,6 +22,7 @@ mod state;
 mod store_proto;
 mod sync;
 pub mod tasks;
+mod unused;
 
 pub use absent::{AbsentRecord, AbsentUpdate};
 pub use base_rebuild::{
@@ -60,3 +61,4 @@ pub fn base_packs(m: &walgit_proto::v1::Manifest) -> Vec<&walgit_proto::v1::Pack
 pub fn base_pack(m: &walgit_proto::v1::Manifest) -> Option<&walgit_proto::v1::PackRef> {
     base_packs(m).into_iter().max_by_key(|p| p.pack_size)
 }
+pub use unused::{MarkedSet, Needs};

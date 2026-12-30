@@ -3234,7 +3234,7 @@ async fn local_ref_writes_do_not_block_a_worker() -> TestResult {
         updates: vec![update],
         ..Default::default()
     };
-    let work = repo.publish_ref_update(txn, std::collections::HashMap::new());
+    let work = repo.publish_ref_update(txn, std::collections::HashMap::new(), None);
     let (publish, done) = serves_during_ref_read(&server, &packed, work).await?;
     assert!(done?.per_ref.iter().all(|(_, result)| result.is_ok()));
     assert!(has("refs/heads/third")?, "the publish wrote no ref");

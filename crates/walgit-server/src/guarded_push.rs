@@ -311,7 +311,9 @@ impl<'a> Push<'a> {
             let _publish = pause();
             let publish = async {
                 if plain {
-                    self.handle.publish_push_synced(pack, txn, meta).await
+                    let base = Some(manifest.revision);
+                    let publish = self.handle.publish_push_synced(pack, txn, meta, base);
+                    publish.await
                 } else {
                     let publish = self
                         .handle

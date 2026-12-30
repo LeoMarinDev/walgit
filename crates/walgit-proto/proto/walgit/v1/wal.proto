@@ -75,6 +75,38 @@ message Manifest {
   // Not empty: the repository is deleted. A random UUID, because a store can
   // make the version of an object from its content.
   string deleted = 1005;
+  // `revision` of the last change of a ref, a range or the marks by a request.
+  // 0: no request came yet.
+  uint64 content_state = 1006;
+  // The blobs that no ref needs. Absent: no blob has a mark.
+  UnusedBlobsRef unused_blobs = 1007;
+}
+
+message UnusedBlobsRef {
+  // Object key relative to repo prefix: "unused/<sha256>.pb".
+  string key = 1;
+  // Number of object ids.
+  uint64 count = 2;
+  // Bytes of the object.
+  uint64 size = 3;
+  // `Manifest.revision` of the last request that added a mark.
+  uint64 marked_revision = 4;
+}
+
+// Immutable. An object ID occurs one time in all groups.
+message UnusedBlobs {
+  // 1
+  uint32 version = 1;
+  // Equal to Manifest.object_format.
+  string object_format = 2;
+  // Strictly ascending by time, no empty group.
+  repeated UnusedGroup groups = 3;
+}
+
+message UnusedGroup {
+  google.protobuf.Timestamp unused_at = 1;
+  // Raw object ids without separators, strictly ascending.
+  bytes oids = 2;
 }
 
 // Each number is a `Manifest.revision` and only increases, so a client finds
@@ -149,6 +181,9 @@ message ContentRange {
   string remote = 4;
   // The ref needs no contents. `content_from` is then empty.
   bool no_contents = 5;
+  // More first commits with contents, strictly ascending and greater than
+  // `content_from`. Empty with `no_contents`.
+  repeated string more_starts = 6;
 }
 
 message AbsentBlobsRef {
@@ -160,6 +195,9 @@ message AbsentBlobsRef {
   uint64 size = 3;
   // The log entry that published this version.
   uint64 seq = 4;
+  // `Manifest.revision` of the last batch that deleted contents. Each later
+  // version has the same value or a higher one.
+  uint64 deleted_revision = 5;
 }
 
 // D24: per-repository settings — a TOML document restricted to the sections a

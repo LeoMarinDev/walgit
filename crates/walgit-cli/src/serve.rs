@@ -234,7 +234,7 @@ mod tests {
             ..Default::default()
         };
         handle
-            .publish_push(ingested, txn, HashMap::new())
+            .publish_push(ingested, txn, HashMap::new(), None)
             .await
             .unwrap();
         handle.local().path().to_path_buf()

@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 use std::time::SystemTime;
 
-use crate::v1::{Manifest, RetiredPack};
+use crate::v1::{ContentRange, Manifest, RetiredPack};
 
 impl RetiredPack {
     /// The end time of the pack is reached.
@@ -14,6 +14,16 @@ impl RetiredPack {
 
     fn is_served(&self, now: SystemTime) -> bool {
         !self.deleted && self.retired_seq != 0 && !self.is_expired(now)
+    }
+}
+
+impl ContentRange {
+    /// Each first commit with contents, ascending. Nothing for a ref without contents.
+    pub fn starts(&self) -> impl Iterator<Item = &str> {
+        let first = Some(self.content_from.as_str()).filter(|start| !start.is_empty());
+        first
+            .into_iter()
+            .chain(self.more_starts.iter().map(String::as_str))
     }
 }
 

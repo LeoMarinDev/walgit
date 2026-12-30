@@ -219,7 +219,7 @@ fn ref_update(name: &str, old: &str, new: &str) -> RefTransaction {
 /// Creates the ref without a record.
 async fn point(handle: &RepoHandle, name: &str, tip: &str) {
     let txn = ref_update(name, "", tip);
-    let published = handle.publish_push_synced(None, txn, HashMap::new());
+    let published = handle.publish_push_synced(None, txn, HashMap::new(), None);
     step("point", published).await.unwrap();
     drop(step("sync", handle.sync()).await.unwrap());
 }
@@ -968,7 +968,7 @@ async fn the_audit_finds_a_required_blob_that_no_ref_reaches() {
     let handle = store_with(&server, &src, "moved", &[&src.b3]).await;
     permit(&handle, MAIN, &src.c3, &[&src.b3], &[]).await;
     let txn = ref_update(MAIN, &src.c3, &src.c2);
-    let moved = handle.publish_push_synced(None, txn, HashMap::new());
+    let moved = handle.publish_push_synced(None, txn, HashMap::new(), None);
     step("move", moved).await.unwrap();
 
     let cold = step("sibling", server.start_sibling_with(|_| {})).await;
@@ -1045,7 +1045,7 @@ async fn a_pack_that_no_manifest_names_hides_no_blob_without_a_ref() {
     let handle = store_with(&server, &src, "lost-range", &[&src.b3]).await;
     permit(&handle, MAIN, &src.c3, &[&src.b3], &[]).await;
     let txn = ref_update(MAIN, &src.c3, &src.c2);
-    let moved = handle.publish_push_synced(None, txn, HashMap::new());
+    let moved = handle.publish_push_synced(None, txn, HashMap::new(), None);
     step("move", moved).await.unwrap();
     leave_pack(&handle, &src, &[&src.b3]).await;
     for flags in BOTH_MODES {
@@ -1211,7 +1211,7 @@ async fn an_audit_finds_a_head_that_names_no_branch() {
         updates: vec![head],
         ..Default::default()
     };
-    let published = handle.publish_push_synced(None, txn, HashMap::new());
+    let published = handle.publish_push_synced(None, txn, HashMap::new(), None);
     let published = step("publish HEAD", published).await.unwrap();
     assert!(published.per_ref.iter().all(|(_, r)| r.is_ok()));
     for flags in BOTH_MODES {
@@ -2233,6 +2233,7 @@ async fn a_fetch_does_not_read_the_history_of_the_present_refs() {
             fetched: src.c3.clone(),
             remote: url.clone(),
             no_contents: false,
+            more_starts: Vec::new(),
         }],
         paths: Vec::new(),
     };
@@ -2424,7 +2425,7 @@ async fn a_fetch_does_not_name_a_private_commit_to_the_remote() {
 
     // The next fetch removes the range of a deleted ref.
     let txn = ref_update("refs/heads/old", &src.c2, "");
-    let deleted = handle.publish_push_synced(None, txn, HashMap::new());
+    let deleted = handle.publish_push_synced(None, txn, HashMap::new(), None);
     step("delete", deleted).await.unwrap();
     assert!(record(&handle).await.ranges.contains(&old));
     let body = request(&url, &[entry(MAIN, &src.c5, &src.c4, &src.c3)]);
@@ -2894,6 +2895,7 @@ async fn an_absent_commit_in_the_record_does_not_stop_a_fetch() {
             fetched,
             remote,
             no_contents: false,
+            more_starts: Vec::new(),
         }],
         blobs: Arc::default(),
         refused: Arc::default(),
@@ -3687,7 +3689,7 @@ async fn a_ref_that_moves_during_a_fetch_is_named() {
     let other = async {
         wait_until("second call", || dir.path().join("waiting").exists()).await;
         let txn = ref_update(MAIN, &src.c3, &src.c2);
-        let published = handle.publish_push_synced(None, txn, HashMap::new());
+        let published = handle.publish_push_synced(None, txn, HashMap::new(), None);
         let published = step("move", published).await.unwrap();
         assert!(published.per_ref.iter().all(|(_, r)| r.is_ok()));
         std::fs::write(dir.path().join("go"), "").unwrap();
@@ -4043,7 +4045,7 @@ async fn a_staging_ref_ends_when_its_branch_moves() {
     // The branch goes away while a rewrite waits, and then it comes back.
     let staged = request(&url, &[entry(MAIN, r1, c4, c4)]);
     fetch(&server, "r", &staged).await.unwrap();
-    let deleted = handle.publish_push_synced(None, ref_update(MAIN, c4, ""), HashMap::new());
+    let deleted = handle.publish_push_synced(None, ref_update(MAIN, c4, ""), HashMap::new(), None);
     step("delete", deleted).await.unwrap();
     let new = request(&url, &[entry(MAIN, c3, "", c3)]);
     let value = fetch(&server, "r", &new).await.unwrap();
@@ -4157,7 +4159,7 @@ async fn stage_while(name: &str, old: impl Fn(&Source) -> &str) -> Staging {
     let other = async {
         wait_until("second call", || dir.path().join("waiting").exists()).await;
         let txn = ref_update(name, old(&src), &src.c2);
-        let published = handle.publish_push_synced(None, txn, HashMap::new());
+        let published = handle.publish_push_synced(None, txn, HashMap::new(), None);
         let published = step("move", published).await.unwrap();
         assert!(published.per_ref.iter().all(|(_, r)| r.is_ok()));
         std::fs::write(dir.path().join("go"), "").unwrap();
@@ -8622,7 +8624,7 @@ async fn a_repair_records_each_refused_content() {
     // Now the rule refuses each missing content, so there is no pack.
     drop(step("sync", copy.sync()).await.unwrap());
     let txn = ref_update(WS, &first, &second);
-    let moved = copy.publish_push_synced(None, txn, HashMap::new());
+    let moved = copy.publish_push_synced(None, txn, HashMap::new(), None);
     step("move", moved).await.unwrap();
     drop(step("sync", handle.sync()).await.unwrap());
     let (found, _) = audit(&server.state, &handle, &[]).await;

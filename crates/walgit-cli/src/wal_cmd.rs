@@ -712,6 +712,7 @@ mod tests {
                         atomic: true,
                     },
                     HashMap::new(),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -963,7 +964,7 @@ mod tests {
             ..Default::default()
         };
         let pushed = match record {
-            None => handle.publish_push(pack, txn, HashMap::new()).await,
+            None => handle.publish_push(pack, txn, HashMap::new(), None).await,
             Some(record) => {
                 let update = AbsentUpdate::new(&handle.manifest(), record);
                 handle
@@ -1310,6 +1311,7 @@ mod tests {
             fetched: blob(8).to_string(),
             remote: "https://git.example/r.git".into(),
             no_contents: bare,
+            more_starts: Vec::new(),
         };
         for (blobs, version) in [(all_blobs(), 2), (vec![blob(EXCLUDED)], 1)] {
             let mut record = absent_record(&blobs);

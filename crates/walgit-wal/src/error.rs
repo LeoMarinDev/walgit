@@ -47,6 +47,9 @@ pub enum WalError {
     /// has a pack that nobody compared with them. Nothing landed: sync, calculate again, retry.
     #[error("absent-blob record or contents rule changed; calculate the update again")]
     AbsentConflict,
+    /// The file of the unused-blob marks would be larger than its limit.
+    #[error("too many unused contents for one repository")]
+    TooManyMarks,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     /// The live pack set does not fit this instance's cache (`cache.max_bytes`);
@@ -109,6 +112,7 @@ pub(crate) fn copy_error(e: &WalError) -> WalError {
         },
         WalError::CommitUnknown(text) => WalError::CommitUnknown(text.clone()),
         WalError::AbsentConflict => WalError::AbsentConflict,
+        WalError::TooManyMarks => WalError::TooManyMarks,
         WalError::Io(e) => WalError::Io(copy_io(e)),
         WalError::TooLarge { bytes, max } => WalError::TooLarge {
             bytes: *bytes,
@@ -278,6 +282,7 @@ mod tests {
             WalError::Retry { attempts: 3 },
             WalError::CommitUnknown(text()),
             WalError::AbsentConflict,
+            WalError::TooManyMarks,
             WalError::Io(io()),
             WalError::TooLarge { bytes: 9, max: 5 },
         ];

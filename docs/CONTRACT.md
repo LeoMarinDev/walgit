@@ -353,10 +353,13 @@ impl RepoHandle {
   /// Then adopt the packs and apply refs locally. Coalesces concurrent publishes on this handle (wal.batch_window/max_batch).
   /// A failed batch gives each of its pushes an error of the same type. `Retry`: other writers won each attempt and
   /// nothing landed (HTTP 503). `CommitUnknown`: the manifest CAS can have landed or can still land (HTTP 500).
-  pub async fn publish_push(&self, pack: Option<IngestedPack>, txn: RefTransaction, meta: HashMap<String,String>)
-      -> Result<PublishResult, WalError>;
+  /// `base_revision`: `Manifest.revision` of the manifest that the caller had before its first test of an object.
+  /// AbsentConflict: a request added a mark or a batch deleted contents after it. Only a test gives None, which
+  /// conflicts after each delete of contents.
+  pub async fn publish_push(&self, pack: Option<IngestedPack>, txn: RefTransaction, meta: HashMap<String,String>,
+      base_revision: Option<u64>) -> Result<PublishResult, WalError>;
   pub struct PublishResult { pub seq: u64, pub per_ref: Vec<(String, Result<(), RefError>)> }
-  pub async fn publish_ref_update(&self, txn: RefTransaction, meta) -> Result<PublishResult, WalError>;
+  pub async fn publish_ref_update(&self, txn: RefTransaction, meta, base_revision: Option<u64>) -> Result<PublishResult, WalError>;
   /// The absent-blob record that `manifest` names; None without one. An error means: stop without a change.
   pub async fn load_absent(&self, manifest: &Manifest) -> Result<Option<Arc<AbsentRecord>>, WalError>;
   /// publish_push with a new record version: pack, refs and record land in one CAS. `synced`: the caller did
@@ -364,6 +367,13 @@ impl RepoHandle {
   /// an equal record; publish_push with a pack gives AbsentConflict. IDs that a new pack brings leave the record.
   pub async fn publish_push_with_absent(&self, pack: Option<IngestedPack>, txn: RefTransaction,
       meta: HashMap<String,String>, absent: AbsentUpdate, synced: bool) -> Result<PublishResult, WalError>;
+  /// The marks for unused contents that `manifest` names; None without one. An error means: stop without a change.
+  pub async fn load_unused(&self, manifest: &Manifest) -> Result<Option<Arc<MarkedSet>>, WalError>;
+  /// CAS of only the manifest. `change` gets a copy with the new revision, runs again after each lost CAS, and
+  /// returns false if there is nothing to write.
+  pub async fn change_manifest(&self, change: impl FnMut(&mut Manifest) -> bool) -> Result<bool, WalError>;
+  /// A present `content_state` becomes the new revision. Returns false without a number. `base_revision` as above.
+  pub async fn touch_content_state(&self, base_revision: u64) -> Result<bool, WalError>;
   /// COMPACT entry: new pack (already local, e.g. from LocalRepo::repack) superseding `supersedes`.
   pub async fn publish_compact(&self, new_pack: PackInfo, supersedes: Vec<gix_hash::ObjectId>, tier: u32)
       -> Result<u64, WalError>;
@@ -384,10 +394,14 @@ pub struct AbsentRecord { pub object_format: String, pub blobs: Arc<AbsentSet>, 
                           pub paths: Vec<String> }
 /// `base` is the manifest from which the caller calculated `record`.
 pub struct AbsentUpdate; impl AbsentUpdate { pub fn new(base: &Manifest, record: AbsentRecord) -> Self; }
+/// The blobs that no ref needs, each with the time of its first mark. Stored as `unused/<sha256>.pb`.
+pub struct MarkedSet;
+/// The marked contents that the changed refs of a publish need. The publisher removes these marks in its CAS.
+pub enum Needs { None, Ids(Arc<AbsentSet>), Unknown /* removes all marks */ }
 /// AbsentConflict: the record changed since that manifest. Nothing landed: sync, load, calculate again, retry.
 pub enum WalError { NotFound, AlreadyExists, Replaced /* the name has a new repository */, StorageMismatch, RefConflict{name, expected, actual}, AbsentConflict, Store(StoreError),
                     Coord(CoordError), Git(GitError), Corrupt(String), Invalid(String), Retry{attempts},
-                    CommitUnknown(String), Io(std::io::Error), TooLarge{bytes, max} }
+                    CommitUnknown(String), TooManyMarks, Io(std::io::Error), TooLarge{bytes, max} }
 pub enum RefError { NonFastForward, Conflict{expected,actual}, Rejected(String), Missing }
 ```
 

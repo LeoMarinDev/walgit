@@ -893,6 +893,11 @@ async fn run_into(
     manifest.updated_at = Some(created_at);
     manifest.writer = writer;
     manifest.revision += 1;
+    // Nobody calculated which marked contents the new refs need.
+    manifest.unused_blobs = None;
+    if manifest.content_state > 0 {
+        manifest.content_state = manifest.revision;
+    }
     walgit_wal::validate_manifest(&manifest).context("validating import manifest")?;
     let published = match base_version {
         Some(version) => put_manifest(&name_store, &manifest, PutMode::Update(version)).await?,
