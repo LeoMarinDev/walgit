@@ -149,6 +149,14 @@ pub mod stop {  // the end of blocking work. The drop of a future does not end i
   pub async fn stoppable<T, E: From<GitError>>(deadline: Option<Instant>,
       work: impl FnOnce(&StopSignal) -> Result<T, E>) -> Result<T, E>;
 }
+pub mod stored_contents {  // the contents that a repository has. The functions block: use a blocking thread.
+  pub struct StoredBlob { pub id: ObjectId, pub size: u64, pub stored_size: u64 }
+  /// The blobs of `ids`, or all blobs. An absent ID is an error.
+  pub fn stored_blobs(git_dir: &Path, ids: Option<&AbsentSet>, stop: &StopSignal) -> Result<Vec<StoredBlob>, GitError>;
+  /// All objects of `tips` without those of `known`. An absent object that `absent` does not name is an error.
+  pub fn objects_of_tips(git_dir: &Path, tips: &[ObjectId], known: &[ObjectId], absent: &AbsentSet, stop: &StopSignal)
+      -> Result<AbsentSet, GitError>;
+}
 pub mod remote_access {  // the one way to contact a remote that a caller names (D51)
   pub enum Credential { None, HttpsToken{username,token}, SshKey{private_key,known_hosts} }  // Debug prints the kind
   pub struct RemoteUrl;    // parse(&str), as_str(), host(). https, http, ssh, user@host:path. Never a password or query
@@ -370,6 +378,12 @@ impl RepoHandle {
       meta: HashMap<String,String>, absent: AbsentUpdate, synced: bool) -> Result<PublishResult, WalError>;
   /// The marks for unused contents that `manifest` names; None without one. An error means: stop without a change.
   pub async fn load_unused(&self, manifest: &Manifest) -> Result<Option<Arc<MarkedSet>>, WalError>;
+  /// Replaces the marks and the ranges. AbsentConflict: calculate again. StateChanged: only the caller of the
+  /// request can decide.
+  pub async fn publish_marks(&self, base: &Manifest, mark: MarkRequest, absent: Option<AbsentUpdate>, meta)
+      -> Result<PublishResult, WalError>;
+  /// Writes the first content state number. A present number stays.
+  pub async fn start_content_state(&self) -> Result<(), WalError>;
   /// CAS of only the manifest. `change` gets a copy with the new revision, runs again after each lost CAS, and
   /// returns false if there is nothing to write.
   pub async fn change_manifest(&self, change: impl FnMut(&mut Manifest) -> bool) -> Result<bool, WalError>;
@@ -397,12 +411,14 @@ pub struct AbsentRecord { pub object_format: String, pub blobs: Arc<AbsentSet>, 
 pub struct AbsentUpdate; impl AbsentUpdate { pub fn new(base: &Manifest, record: AbsentRecord) -> Self; }
 /// The blobs that no ref needs, each with the time of its first mark. Stored as `unused/<sha256>.pb`.
 pub struct MarkedSet;
+/// All blobs that no ref needs at the content state number `state`. An old mark keeps its time.
+pub struct MarkRequest { pub state: u64, pub unused: Arc<AbsentSet> }
 /// The marked contents that the changed refs of a publish need. The publisher removes these marks in its CAS.
 pub enum Needs { None, Ids(Arc<AbsentSet>), Unknown /* removes all marks */ }
 /// AbsentConflict: the record changed since that manifest. Nothing landed: sync, load, calculate again, retry.
 pub enum WalError { NotFound, AlreadyExists, Replaced /* the name has a new repository */, StorageMismatch, RefConflict{name, expected, actual}, AbsentConflict, Store(StoreError),
                     Coord(CoordError), Git(GitError), Corrupt(String), Invalid(String), Retry{attempts},
-                    CommitUnknown(String), TooManyMarks, Io(std::io::Error), TooLarge{bytes, max} }
+                    CommitUnknown(String), TooManyMarks, StateChanged, Io(std::io::Error), TooLarge{bytes, max} }
 pub enum RefError { NonFastForward, Conflict{expected,actual}, Rejected(String), Missing }
 ```
 

@@ -55,7 +55,9 @@ const REVEALED_LOG_MAX: usize = 100;
 /// Whether a task kind is a maintenance op (the units the D31 maintenance drain
 /// waits for; request-driven tasks — sync, prewarm, history-pack install — are not).
 pub fn is_op(kind: &str) -> bool {
-    kind == crate::base_request::KIND || OPS.iter().any(|o| o.id == kind)
+    kind == crate::base_request::KIND
+        || kind == crate::unused_contents::KIND
+        || OPS.iter().any(|o| o.id == kind)
 }
 
 pub const OPS: &[OpSpec] = &[

@@ -294,7 +294,7 @@ fn shared_cache(st: &AppState, handle: &RepoHandle, access: &ObjectAccess) -> Op
     (st.cfg.cache.shared_render_cache && access.is_remote()).then(|| handle.store().clone())
 }
 
-async fn open(
+pub(crate) async fn open(
     st: &AppState,
     headers: &HeaderMap,
     owner: &str,

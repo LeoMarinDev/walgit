@@ -193,6 +193,15 @@ pub enum Needs {
     Unknown,
 }
 
+/// Marks each blob of `unused` and removes each other mark.
+#[derive(Clone, Debug)]
+pub struct MarkRequest {
+    /// `Manifest.content_state` for which the caller collected its refs. An equal number
+    /// proves that no ref, no range and no mark changed.
+    pub state: u64,
+    pub unused: Arc<AbsentSet>,
+}
+
 /// The marks during one attempt of a batch. Without marks in the manifest it does no work.
 #[derive(Default)]
 pub(crate) struct MarksBatch {
@@ -200,6 +209,10 @@ pub(crate) struct MarksBatch {
     deleted_revision: u64,
     current: Option<Arc<MarkedSet>>,
     changed: bool,
+    /// A request of this attempt added a mark.
+    added: bool,
+    /// The number of the manifest, or `None` after an accepted request of this attempt.
+    state: Option<u64>,
 }
 
 impl MarksBatch {
@@ -213,7 +226,58 @@ impl MarksBatch {
             deleted_revision: record.as_ref().map_or(0, |record| record.deleted_revision),
             current: handle.load_unused(manifest).await?,
             changed: false,
+            added: false,
+            state: Some(manifest.content_state).filter(|state| *state > 0),
         })
+    }
+
+    /// Whether the refs, the ranges and the marks are those of the caller.
+    pub(crate) fn knows(&self, mark: &MarkRequest) -> bool {
+        self.state == Some(mark.state)
+    }
+
+    /// The accepted request changes a ref, a range or the marks.
+    pub(crate) fn state_changes(&mut self) {
+        self.state = None;
+    }
+
+    /// Replaces the marks. An old mark keeps its time. A delete after the calculation of
+    /// `mark` is a conflict, so each blob of it is still present.
+    pub(crate) fn replace(&mut self, mark: &MarkRequest) {
+        let now = walgit_proto::time::now();
+        let old = |id: &ObjectId| self.current.as_ref().and_then(|marks| marks.unused_at(id));
+        let unused = mark.unused.as_slice().iter();
+        let mut added = false;
+        let marks = MarkedSet::new(unused.map(|id| {
+            let old = old(id);
+            added |= old.is_none();
+            (*id, old.unwrap_or(now))
+        }));
+        let before = self.current.as_ref().map_or(0, |marks| marks.len());
+        // Without a new mark, an equal count proves equal marks.
+        if added || marks.len() != before {
+            self.changed = true;
+            self.current = Some(Arc::new(marks));
+        }
+        if added {
+            self.added = true;
+            // Each later writer of this attempt tested its objects before these marks.
+            self.marked_revision = u64::MAX;
+        }
+    }
+
+    /// The descriptor for the manifest with this revision.
+    pub(crate) fn descriptor(
+        &self,
+        marks: &EncodedMarks,
+        current: Option<&UnusedBlobsRef>,
+        revision: u64,
+    ) -> UnusedBlobsRef {
+        let mut next = marks.descriptor(current);
+        if self.added {
+            next.marked_revision = revision;
+        }
+        next
     }
 
     /// Whether a request that sets a ref or a range tested its objects before the last new

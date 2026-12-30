@@ -47,6 +47,10 @@ pub enum WalError {
     /// has a pack that nobody compared with them. Nothing landed: sync, calculate again, retry.
     #[error("absent-blob record or contents rule changed; calculate the update again")]
     AbsentConflict,
+    /// A ref, a range or the marks changed after the caller read the content state number.
+    /// Nothing landed. Only the caller knows if its list of refs is still correct.
+    #[error("the content state number changed; read it again")]
+    StateChanged,
     /// The file of the unused-blob marks would be larger than its limit.
     #[error("too many unused contents for one repository")]
     TooManyMarks,
@@ -112,6 +116,7 @@ pub(crate) fn copy_error(e: &WalError) -> WalError {
         },
         WalError::CommitUnknown(text) => WalError::CommitUnknown(text.clone()),
         WalError::AbsentConflict => WalError::AbsentConflict,
+        WalError::StateChanged => WalError::StateChanged,
         WalError::TooManyMarks => WalError::TooManyMarks,
         WalError::Io(e) => WalError::Io(copy_io(e)),
         WalError::TooLarge { bytes, max } => WalError::TooLarge {
@@ -282,6 +287,7 @@ mod tests {
             WalError::Retry { attempts: 3 },
             WalError::CommitUnknown(text()),
             WalError::AbsentConflict,
+            WalError::StateChanged,
             WalError::TooManyMarks,
             WalError::Io(io()),
             WalError::TooLarge { bytes: 9, max: 5 },

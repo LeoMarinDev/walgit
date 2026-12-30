@@ -895,6 +895,17 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - A download that runs longer than `maintenance.deleted_contents_retention` breaks. A new fetch gets live packs.
   - **Rejected.** A test before the delete without a tombstone: a publish can come between them. An end time for each
     retired pack: a download of a pack without a deleted content has no reason to break.
+- **D79 (2026-12-30): Unused contents get a mark first.** `POST {repo}/api/unused-contents` marks each present content
+  that no ref needs. A mark changes no read and deletes nothing. `web/API.md` has the request.
+  - **Needs.** A ref with a range needs the contents of its range. A ref without a range needs its complete history,
+    because the repository can have the only copy. A push that creates a deleted ref again removes its old range.
+  - **State number.** `content_state` changes with each ref, range and mark. The request names the number for which its
+    list of refs is correct, and its CAS tests this number. A fetch with contents that changes no ref also changes it.
+  - **Return of a content.** A push or a fetch removes the marks of the contents that its refs need, in its own CAS. If
+    it cannot calculate them in 30 seconds, it removes all marks. The next request makes them again.
+  - **Errors.** A part of the needed contents is never a result: each error of `git` and each limit ends the request
+    with `incomplete`, and nothing changes. Answers and tasks have only numbers.
+  - **Rejected.** A delete in the request: a content can return after a short time, for example with a force push back.
 
 ## 5. Working rules
 

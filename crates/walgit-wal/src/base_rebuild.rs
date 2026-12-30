@@ -274,6 +274,20 @@ impl RepoHandle {
         Ok(changed)
     }
 
+    /// Writes the first content state number. Before it, a fetch without another change
+    /// leaves no trace, so nobody can prove that a list of refs is current.
+    pub async fn start_content_state(&self) -> Result<(), WalError> {
+        self.change_manifest(|manifest| {
+            if manifest.content_state > 0 {
+                return false;
+            }
+            manifest.content_state = manifest.revision;
+            true
+        })
+        .await
+        .map(|_| ())
+    }
+
     async fn adopt_changed_manifest(
         &self,
         updated: Manifest,

@@ -154,7 +154,8 @@ and answers in one of two ways, chosen by the server:
   working; this is the normal case.
 * **`text/event-stream`** otherwise: a sequence of packets, then exactly one
   terminal packet. Standard packet names (shared by every streaming endpoint,
-  including `…/tasks/{id}`, `POST …/ops/{op}` and `POST …/content-fetch`):
+  including `…/tasks/{id}`, `POST …/ops/{op}`, `POST …/content-fetch` and
+  `POST …/unused-contents`):
 
 | `event:` | `data:` (JSON) | Meaning |
 |---|---|---|
@@ -208,12 +209,17 @@ Anything long-running is a **task** with a unique id, discoverable per repo:
 * `POST …/content-fetch` (write permission) → starts a fetch and returns the
   same attach stream. An equal request attaches to the running fetch, also with
   another credential. A different request gets `409 fetch_running`.
+* `POST …/unused-contents` (admin permission) → starts a calculation of the
+  contents that no ref needs and returns the same attach stream. An equal request
+  attaches to the running one. A different request gets `409 mark_running`.
 
 `TaskRecord`: `{id, kind, repo, hostname, started, finished?, elapsed_ms,
 ok?: bool, summary, progress?: {label,done,total?,unit,percent?},
 log_tail: [string], params?: {…}}`; `ok` absent = running. Kinds today:
 `materialize`, `remote-index`, `fsck`, `compact`, `base-rebuild`,
-`cancel-base`, `checkpoint`, `sync`, `rematerialize`, `content-fetch`. The
+`cancel-base`, `checkpoint`, `sync`, `rematerialize`, `content-fetch`,
+`unused-contents`. The `params` of an `unused-contents` are only `request` (a
+digest), `refs` (a number) and `dry_run`. The
 `params` of a `content-fetch` are only `request` (a digest without the
 credential), `remote` and `refs` (a number).
 
@@ -721,6 +727,108 @@ and it leaves out the contents of the commits that the server has. The report is
 `ok <ref>` also for a pack without the contents, so read a content to be sure,
 for example `GET /{owner}/{repo}/api/blob/<ref>/<path>?raw`.
 
+### `GET|POST /{owner}/{repo}/api/unused-contents`
+
+A repository keeps each content that it got, also when no ref needs it any more.
+With this route, an administrator names the refs that keep their contents. Each
+other present content gets a mark. The SDK has no method for it.
+
+A mark changes no read, and the content stays readable. A push or a fetch that
+needs a content removes its mark in the same publish. Without a request, no
+content gets a mark, for example after a force push.
+
+`GET` needs the read permission. It gives the present numbers (`no-store`):
+
+```json
+{
+  "state": 71,
+  "marked": { "objects": 4, "stored_bytes": 20480 },
+  "oldest_unused_at": "2026-12-29T10:00:00.000Z",
+  "expiring": { "packs": 0 }
+}
+```
+
+`state` changes with each change of a ref, of the kept contents or of the marks.
+`oldest_unused_at` is `null` without a mark. `expiring` counts the packs with
+deleted contents whose bytes are still in the store.
+
+`POST` needs the admin permission:
+
+```json
+{
+  "state": 71,
+  "dry_run": false,
+  "refs": [
+    { "name": "refs/heads/main", "sha": "<commit>", "starts": ["<commit>"] },
+    { "name": "refs/tags/v1", "sha": "<tag or commit>", "keep": "commit" }
+  ]
+}
+```
+
+- `state`: the number from `GET`.
+- `dry_run`: with `true`, the answer has the numbers, and nothing changes.
+- `refs`: at most 10000 entries with different names. The body has at most 4 MiB.
+  - `sha`: the present value of the ref.
+  - `starts`: 1 to 100 commits in the history of the ref. The ref keeps the files
+    of each start and the contents of each later commit. Not for a tag.
+  - `keep`: `commit` keeps the files of the present commit. `all` keeps the
+    contents of the complete history.
+  - Each entry has either `starts` or `keep`.
+
+The effect depends on the source of the ref:
+
+| Ref | In the request | Kept contents |
+|---|---|---|
+| From a content fetch | Named | Those of `starts` or `keep` |
+| From a content fetch | Not named | None. Its commits and trees stay |
+| Only from pushes | Named or not | All, because the repository can have the only copy |
+
+With more than one start, a commit that is not after a start can be without
+contents, also if it is an ancestor of another start. The request also marks the
+contents of commits that no ref reaches, for example after a force push.
+
+Send a request in this sequence:
+
+1. Read `state` with `GET`.
+2. Collect the refs and their present values.
+3. Send the `POST`.
+4. After `state_changed`, start again at step 1. The server does not repeat the
+   request, because only the caller knows if its list is still correct.
+
+The first request on a repository always gets `state_changed` one time: `state`
+is then 0, and this request starts the number. A dry run does not start it.
+
+The answer is a stream (§2b). The `value` of its `result`:
+
+```json
+{
+  "dry_run": false,
+  "state": 72,
+  "marked": { "objects": 4, "bytes": 65536, "stored_bytes": 20480 },
+  "new_marks": 3,
+  "removed_marks": 1,
+  "refs_without_contents": 1
+}
+```
+
+`refs_without_contents` counts the refs that this request leaves without contents.
+A content that already has a mark keeps the time of its first mark. No answer and
+no task has an object ID, a path or a ref name. An error changes no mark. Its
+form is that of a content fetch, `<code>: <reason>`.
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `invalid_request` | The body is not valid, or a start is not in the history of its ref |
+| 403 | | No admin permission |
+| 404 | | The repository does not exist |
+| 409 | `state_changed` | `state` or the value of a named ref is not the present one |
+| 409 | `content_absent` | A named ref would keep contents that are absent. Fetch the ref with this start as `content_from`, then start again |
+| 409 | `mark_running` | A different request runs for this repository |
+| 409 | `too_many_contents` | The list of the marks would be larger than 256 MiB |
+| 413 | `limit_exceeded` | A body above 4 MiB |
+| 500 | `incomplete` | The calculation did not complete, for example after 1 hour or because the host stops. The text names the step |
+| 503 | `draining`, `wrong_host` | As for a content fetch |
+
 ### Service routes (not for the browser)
 
 `POST /_events/notify` is the events bridge's wake-up (`docs/EVENTS.md`): the
@@ -755,7 +863,7 @@ redelivers). Never cached, never served to the SPA.
 - Writes on the JSON surface need a token with the matching permission:
   write for `PUT /{o}/{r}/api` (create), `POST …/ops/{op}`,
   `POST …/content-fetch` and `POST /api/v1/remote-refs`, admin for
-  `DELETE /{o}/{r}/api` (also with `?storage_id=`), `PUT|DELETE …/policy` and `PUT|DELETE …/settings`
+  `DELETE /{o}/{r}/api` (also with `?storage_id=`), `POST …/unused-contents`, `PUT|DELETE …/policy` and `PUT|DELETE …/settings`
   (D24: write is push, not admin). Content moves over git
   (`git-receive-pack`) and LFS, never through JSON.
 
@@ -768,6 +876,8 @@ GET /api/v1/owners                              → 200 [..]   ([] when empty)
 GET /api/v1/owners/nobody/repos                 → 200 []
 POST /api/v1/remote-refs {"remote": "https://…"} → 200 {head,refs:[{name,sha,peeled}]}; no-store | 403 without the write permission
 POST /o/r/api/content-fetch {"remote","refs":[…]} → 200 event stream | 400 invalid_request | 403 without the write permission
+GET /o/r/api/unused-contents                    → 200 {state,marked,oldest_unused_at,expiring}; no-store
+POST /o/r/api/unused-contents {"state","dry_run","refs":[…]} → 200 event stream | 400 invalid_request | 403 without the admin permission
 GET /o/r/api                                    → 200 {owner,name,full_name,head,branches,tags,clone_url,html_url,api_url}; SWR + ETag "<head sha>"
 GET /o/r/api-browser/refs                           → same handlers (browser lane)
 OPTIONS /api/v1/… (Origin ∈ cors_origins)       → 204 + Access-Control-Allow-{Origin,Credentials,Methods,Headers}

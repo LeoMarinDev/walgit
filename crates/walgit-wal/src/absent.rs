@@ -54,6 +54,7 @@ pub struct AbsentUpdate {
     record: AbsentRecord,
     rule: Arc<ContentsConfig>,
     clears_content_state: bool,
+    needs: crate::Needs,
 }
 
 impl AbsentUpdate {
@@ -66,7 +67,19 @@ impl AbsentUpdate {
             record,
             rule: Arc::default(),
             clears_content_state: false,
+            needs: crate::Needs::Unknown,
         }
+    }
+
+    /// The marked blobs that the changed refs and ranges need. Without this call, the
+    /// publisher removes all marks.
+    #[must_use]
+    pub fn needing(self, needs: crate::Needs) -> Self {
+        Self { needs, ..self }
+    }
+
+    pub(crate) fn needs(&self) -> crate::Needs {
+        self.needs.clone()
     }
 
     /// The CAS of this record also removes the content state number, for a return to a
@@ -392,6 +405,8 @@ pub(crate) struct AbsentBatch {
     current: Option<String>,
     /// The contents rule of the manifest.
     rule: Arc<ContentsConfig>,
+    /// The manifest names marks for unused contents.
+    marked: bool,
     /// Live packs that are newer than the base of an update.
     live: Vec<(u64, Arc<File>)>,
     /// The packs of the batch, by checksum.
@@ -409,6 +424,7 @@ impl AbsentBatch {
     ) -> Result<Self, WalError> {
         let mut state = Self {
             current: manifest.absent_blobs.as_ref().map(|r| r.key.clone()),
+            marked: manifest.unused_blobs.is_some(),
             ..Self::default()
         };
         let brings = |req: &PublishRequest| req.pack.is_some() || req.absent.is_some();
@@ -481,10 +497,11 @@ impl AbsentBatch {
         if self.current.as_ref() == Some(&encoded.key) {
             return Ok(false);
         }
-        // With a rule, each push has an update. The first record waits for its first blob.
+        // With a rule or with marks, each push has an update. The first record waits for
+        // its first blob.
         let new = &encoded.record;
         let empty = new.blobs.is_empty() && new.ranges.is_empty() && new.paths.is_empty();
-        if self.rule.is_on() && self.current.is_none() && empty {
+        if (self.rule.is_on() || self.marked) && self.current.is_none() && empty {
             return Ok(false);
         }
         self.changed = Some(encoded);

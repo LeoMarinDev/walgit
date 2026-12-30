@@ -52,6 +52,7 @@ pub mod lfs_upstream;
 pub mod maintain;
 pub mod metrics;
 pub mod middleware;
+mod needed_contents;
 pub mod ops;
 pub mod pack_checks;
 pub mod pack_lifecycle;
@@ -69,6 +70,7 @@ pub mod static_object;
 pub mod stream;
 pub mod telemetry;
 pub mod tls;
+mod unused_contents;
 pub mod web;
 mod write_limit;
 

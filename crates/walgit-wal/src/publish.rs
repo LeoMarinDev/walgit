@@ -46,7 +46,7 @@ use crate::absent::{AbsentBatch, PackRemoval};
 use crate::error::{RefError, WalError, copy_error};
 use crate::handle::RepoHandle;
 use crate::snapshots::put_snapshot;
-use crate::unused::{MarksBatch, Needs};
+use crate::unused::{MarkRequest, MarksBatch, Needs};
 use prost::Message;
 use std::collections::HashMap;
 use std::sync::{Arc, atomic::Ordering};
@@ -66,6 +66,8 @@ pub struct PublishResult {
     /// Committed entry, or zero for a no-op/rejection (inspect `per_ref`).
     pub seq: u64,
     pub per_ref: Vec<(String, Result<(), RefError>)>,
+    /// `Manifest.revision` of the CAS of this entry, or zero without an entry.
+    pub revision: u64,
 }
 
 /// Request sent to the single-flight publisher.
@@ -82,6 +84,8 @@ pub(crate) struct PublishRequest {
     pub(crate) absent: Option<crate::AbsentUpdate>,
     /// The marked blobs that the changed refs of this request need.
     pub(crate) needs: Needs,
+    /// New marks. Such a request has no pack and no ref update.
+    pub(crate) mark: Option<MarkRequest>,
     /// `Manifest.revision` against which the caller tested its objects.
     pub(crate) base_revision: Option<u64>,
     pub(crate) response: oneshot::Sender<Result<PublishResult, WalError>>,
@@ -634,24 +638,35 @@ pub(crate) async fn publisher_task(
     *handle.publish_tx.lock() = None;
 }
 
+/// Why a request with an old view of the repository gets no commit.
+#[derive(Clone, Copy)]
+enum Refusal {
+    /// The caller of a mark request does not know the present state.
+    State,
+    /// The refs are correct, but the contents rule, the record or the marks are newer.
+    Record,
+}
+
 /// Per-request verification result.
 struct Verified {
     per_ref: Vec<(String, Result<(), RefError>)>,
     valid: bool,
     /// The request does not know the contents rule or the absent-blob record.
     conflict: bool,
-    /// The same, and the refs are correct.
-    record_conflict: bool,
+    refusal: Option<Refusal>,
 }
 
 impl Verified {
-    fn answer(&self, seq: u64) -> Result<PublishResult, WalError> {
-        if self.record_conflict {
-            return Err(WalError::AbsentConflict);
+    fn answer(&self, seq: u64, revision: u64) -> Result<PublishResult, WalError> {
+        match self.refusal {
+            Some(Refusal::State) => return Err(WalError::StateChanged),
+            Some(Refusal::Record) => return Err(WalError::AbsentConflict),
+            None => {}
         }
         Ok(PublishResult {
             seq,
             per_ref: self.per_ref.clone(),
+            revision,
         })
     }
 }
@@ -753,8 +768,11 @@ async fn process_batch(
                         current != update.new_oid
                     }
                 });
-            let conflict = absent.conflicts(req)
-                || (!matches!(req.needs, Needs::None) && marks.conflicts(req.base_revision));
+            let tests_marks = req.mark.is_some() || !matches!(req.needs, Needs::None);
+            let state_changed = req.mark.as_ref().is_some_and(|mark| !marks.knows(mark));
+            let conflict = state_changed
+                || absent.conflicts(req)
+                || (tests_marks && marks.conflicts(req.base_revision));
             if let Some(ts) = &req.created_at {
                 let t = time::to_system(ts);
                 if let Some(f) = floor
@@ -787,6 +805,12 @@ async fn process_batch(
                     record_writer = Some(verified.len());
                 }
                 marks.apply(&req.needs);
+                if let Some(mark) = &req.mark {
+                    marks.replace(mark);
+                }
+                if changes || changes_record || req.mark.is_some() {
+                    marks.state_changes();
+                }
                 apply_txn_to_map(&req.txn, &mut working_refs);
             } else {
                 for (_, status) in &mut per_ref {
@@ -797,13 +821,20 @@ async fn process_batch(
                     }
                 }
             }
+            let refusal = if state_changed {
+                Some(Refusal::State)
+            } else {
+                record_conflict.then_some(Refusal::Record)
+            };
             verified.push(Verified {
                 per_ref,
                 // A no-op still validates its preconditions and reports success,
                 // but must not manufacture a log entry or claim a sibling's seq.
-                valid: all_ok && !record_conflict && (changes || changes_record),
+                valid: all_ok
+                    && !record_conflict
+                    && (changes || changes_record || req.mark.is_some()),
                 conflict,
-                record_conflict,
+                refusal,
             });
         }
 
@@ -823,7 +854,7 @@ async fn process_batch(
         if valid_indices.is_empty() {
             // Only rejected/no-op submissions: settle without a bucket write.
             for (req, v) in batch.into_iter().zip(&verified) {
-                let _ = req.response.send(v.answer(0));
+                let _ = req.response.send(v.answer(0, 0));
             }
             return Ok(());
         }
@@ -968,9 +999,11 @@ async fn process_batch(
         updated.updated_at = Some(time::now());
         updated.writer = writer.clone();
         updated.revision += 1;
-        if let Some(marks) = &new_marks {
+        let revision = updated.revision;
+        if let Some(encoded) = &new_marks {
             let current = updated.unused_blobs.as_ref();
-            updated.unused_blobs = marks.as_ref().map(|marks| marks.descriptor(current));
+            let next = encoded.as_ref();
+            updated.unused_blobs = next.map(|next| marks.descriptor(next, current, revision));
         }
         let mut accepted = batch.iter().zip(&verified).filter(|(_, v)| v.valid);
         let clears = |req: &PublishRequest| {
@@ -1167,9 +1200,9 @@ async fn process_batch(
                 if v.valid {
                     let seq = first_seq + valid_offset;
                     valid_offset += 1;
-                    responses.push(v.answer(seq));
+                    responses.push(v.answer(seq, revision));
                 } else {
-                    responses.push(v.answer(0));
+                    responses.push(v.answer(0, 0));
                 }
             }
 

@@ -31,15 +31,19 @@ use walgit_git::remote_access::{
 };
 use walgit_git::special_files::SpecialFiles;
 use walgit_git::stop::{StopSignal, stoppable};
+use walgit_git::stored_contents::objects_of_tips;
 use walgit_git::{AbsentMode, AbsentSet, GitError, IngestedPack, ObjectId, RefView, RepoId};
 use walgit_proto::v1::{ContentRange, Manifest, RefTransaction, RefUpdate};
 use walgit_store::util::backoff;
 use walgit_wal::tasks::{TaskState, draining};
-use walgit_wal::{AbsentRecord, AbsentUpdate, Begin, RefError, RepoHandle, Reporter, WalError};
+use walgit_wal::{
+    AbsentRecord, AbsentUpdate, Begin, Needs, RefError, RepoHandle, Reporter, WalError,
+};
 
 use crate::AppState;
 use crate::error::ApiError;
 use crate::guarded_push::NewRefusals;
+use crate::needed_contents::needs_of;
 use crate::remote_refs::access_dir;
 
 /// The kind of the task. `ops.rs` does not know it: its handler logs all parameters.
@@ -138,7 +142,7 @@ pub struct FetchFailure {
 }
 
 impl FetchFailure {
-    fn new(code: &'static str, status: u16, text: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, status: u16, text: impl Into<String>) -> Self {
         let text = text.into();
         Self { code, status, text }
     }
@@ -256,7 +260,7 @@ fn bad_objects(cause: &GitError) -> FetchFailure {
     FetchFailure::new("remote_failed", 502, "the received objects are not valid")
 }
 
-fn wrong_host() -> FetchFailure {
+pub(crate) fn wrong_host() -> FetchFailure {
     let text = "this host does not write the repository";
     FetchFailure::new("wrong_host", 503, text)
 }
@@ -314,7 +318,7 @@ async fn read_request(
 
 /// A fetch is a write, so the rules for a push apply (D28, D29). A fetch can take longer
 /// than the grace of a drain, so a host that drains starts none.
-fn check_host(cfg: &Config, id: &RepoId) -> Result<(), FetchFailure> {
+pub(crate) fn check_host(cfg: &Config, id: &RepoId) -> Result<(), FetchFailure> {
     if draining() {
         return Err(FetchFailure::new("draining", 503, "the host drains"));
     }
@@ -677,6 +681,8 @@ struct Base {
     refused: Arc<Refusals>,
     /// All present refs.
     refs: Vec<ObjectId>,
+    /// The present refs without a range. They need each content of their history.
+    complete: Vec<ObjectId>,
     /// The present commits of the staging refs that belong to the request.
     staging: HashMap<String, String>,
 }
@@ -711,10 +717,20 @@ impl Fetch<'_> {
                 return Err(ref_conflict(&r.name).into());
             }
         }
-        let refs = blocking(move || {
-            let refs = snapshot.refs.iter();
-            let refs = refs.filter_map(|r| ObjectId::from_hex(r.oid.as_bytes()).ok());
-            Ok(refs.collect::<Vec<_>>())
+        let known = record.clone();
+        let (refs, complete) = blocking(move || {
+            let ranges = known.iter().flat_map(|record| &record.ranges);
+            let ranges: HashSet<_> = ranges.map(|range| range.name.as_str()).collect();
+            let (mut refs, mut complete) = (Vec::new(), Vec::new());
+            for r in &snapshot.refs {
+                if let Ok(id) = ObjectId::from_hex(r.oid.as_bytes()) {
+                    refs.push(id);
+                    if !ranges.contains(r.name.as_str()) {
+                        complete.push(id);
+                    }
+                }
+            }
+            Ok((refs, complete))
         })
         .await?;
         let staging = self.req.refs.iter().map(FetchRef::staging);
@@ -728,6 +744,7 @@ impl Fetch<'_> {
             absent: Arc::default(),
             refused: Arc::default(),
             refs,
+            complete,
             staging: staging.collect(),
         };
         if let Some(record) = record {
@@ -934,6 +951,7 @@ struct Ready {
     absent: AbsentUpdate,
     moves: Vec<Move>,
     new_refused: NewRefusals,
+    base_revision: u64,
 }
 
 impl Fetch<'_> {
@@ -1087,7 +1105,7 @@ impl Fetch<'_> {
 
         let (dir, old) = (result.path().to_path_buf(), Arc::clone(&base.absent));
         let reasons = Arc::clone(&refused);
-        let (blobs, special) = stoppable(deadline, move |stop| {
+        let (blobs, special, required) = stoppable(deadline, move |stop| {
             let names = old.as_slice().iter().chain(collected.as_slice());
             let names = names.chain(reasons.keys());
             let names = AbsentSet::from_unsorted(names.copied().collect());
@@ -1098,7 +1116,7 @@ impl Fetch<'_> {
             let absent = absent.filter(|id| blobs.contains(id) && !reasons.contains_key(*id));
             let absent: Vec<_> = absent.take(10).map(ToString::to_string).collect();
             if absent.is_empty() {
-                return Ok((blobs, special));
+                return Ok((blobs, special, required));
             }
             let text = absent.join(" ");
             Err(Stop::from(FetchFailure::new(
@@ -1126,13 +1144,32 @@ impl Fetch<'_> {
         let record = record.with_blobs(blobs);
         let new_refused = NewRefusals::of(&base.refused, &record.refused);
         totals.refused = new_refused.total();
+        let needs = if base.manifest.unused_blobs.is_some() {
+            // A staged ref has no range, so it needs each present content of its history.
+            let staged = self.req.refs.iter().zip(&moves);
+            let staged = staged.filter(|(_, kind)| **kind == Move::Stage);
+            let staged: Vec<_> = staged.map(|(r, _)| r.sha).collect();
+            let (dir, blobs) = (result.path().to_path_buf(), Arc::clone(&record.blobs));
+            let known = base.complete;
+            needs_of(move |stop| {
+                let objects = objects_of_tips(&dir, &staged, &known, &blobs, stop)?;
+                let ids = objects.as_slice().iter().chain(required.as_slice());
+                Ok(AbsentSet::from_unsorted(ids.copied().collect()))
+            })
+            .await
+        } else {
+            // A mark after this manifest is a conflict.
+            Needs::Ids(Arc::default())
+        };
         let absent = AbsentUpdate::new(&base.manifest, record).tested(config);
+        let absent = absent.needing(needs);
         Ok(Ready {
             pack,
             txn,
             absent,
             moves,
             new_refused,
+            base_revision: base.manifest.revision,
         })
     }
 
@@ -1221,6 +1258,7 @@ impl Fetch<'_> {
             absent,
             moves,
             new_refused,
+            base_revision,
         } = ready;
         let publish = self
             .handle
@@ -1235,6 +1273,14 @@ impl Fetch<'_> {
                 return Err(Stop::RecordChanged);
             }
             return Err(ref_conflict(name).into());
+        }
+        // The publisher read this manifest after the test of the contents. Without a number,
+        // no request for marks can be in progress.
+        let counted = self.handle.manifest().content_state > 0;
+        let relies = self.req.refs.iter().any(|r| r.content_from.is_some());
+        if published.seq == 0 && counted && relies {
+            // The caller relies on these contents, so an older list of refs is not current.
+            self.handle.touch_content_state(base_revision).await?;
         }
         new_refused.count();
         let refs = self.req.refs.iter().zip(&moves).map(|(r, kind)| {

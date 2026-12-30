@@ -325,12 +325,16 @@ fn validated_config(
 struct Basis {
     revision: Option<u64>,
     absent: Option<crate::AbsentUpdate>,
+    mark: Option<crate::MarkRequest>,
 }
 
 impl Basis {
     fn revision(revision: Option<u64>) -> Self {
-        let absent = None;
-        Self { revision, absent }
+        Self {
+            revision,
+            absent: None,
+            mark: None,
+        }
     }
 }
 
@@ -1482,8 +1486,34 @@ impl RepoHandle {
         let basis = Basis {
             revision: Some(absent.base_revision()),
             absent: Some(absent),
+            mark: None,
         };
         self.enqueue_publish_at(pack, txn, meta, synced, None, basis)
+            .await
+    }
+
+    /// Replaces the marks for unused contents, together with the new ranges in `absent`.
+    /// `base` is the manifest of the calculation. Without a record in `base`, `absent` is
+    /// `None`. On [`WalError::AbsentConflict`], calculate again. After
+    /// [`WalError::StateChanged`], only the caller of the request can decide.
+    pub async fn publish_marks(
+        &self,
+        base: &Manifest,
+        mark: crate::MarkRequest,
+        absent: Option<crate::AbsentUpdate>,
+        meta: HashMap<String, String>,
+    ) -> Result<PublishResult, WalError> {
+        let absent = match absent {
+            Some(absent) => Some(absent.checked(&base.object_format).await?),
+            None => None,
+        };
+        let basis = Basis {
+            revision: Some(base.revision),
+            absent,
+            mark: Some(mark),
+        };
+        let txn = walgit_proto::v1::RefTransaction::default();
+        self.enqueue_publish_at(None, txn, meta, true, None, basis)
             .await
     }
 
@@ -1509,7 +1539,11 @@ impl RepoHandle {
         created_at: Option<prost_types::Timestamp>,
         basis: Basis,
     ) -> Result<PublishResult, WalError> {
-        let Basis { revision, absent } = basis;
+        let Basis {
+            revision,
+            absent,
+            mark,
+        } = basis;
         if pack.is_some() && txn.updates.is_empty() {
             return Err(WalError::Invalid(
                 "a push pack requires a nonempty ref transaction".into(),
@@ -1526,10 +1560,11 @@ impl RepoHandle {
         let sets = |update: &walgit_proto::v1::RefUpdate| {
             update.new_symbolic_target.is_empty() && !crate::publish::is_null_oid(&update.new_oid)
         };
-        let needs = if absent.is_some() || txn.updates.iter().any(sets) {
-            crate::Needs::Unknown
-        } else {
-            crate::Needs::None
+        let needs = match &absent {
+            _ if mark.is_some() => crate::Needs::None,
+            Some(absent) => absent.needs(),
+            None if txn.updates.iter().any(sets) => crate::Needs::Unknown,
+            None => crate::Needs::None,
         };
         let sender = self.get_or_init_publisher()?;
         self.publish_waiters.fetch_add(1, Ordering::Relaxed);
@@ -1542,6 +1577,7 @@ impl RepoHandle {
             created_at,
             absent,
             needs,
+            mark,
             base_revision: revision,
             response: tx,
         };

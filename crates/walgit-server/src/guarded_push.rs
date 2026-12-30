@@ -3,7 +3,7 @@
 //! The received pack stays in a private directory until all checks pass. The serving
 //! copy and the store get only the filtered pack. Its record lands in the same CAS.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,14 +18,18 @@ use walgit_git::live_packs::{LivePack, live_packs};
 use walgit_git::push_filter::{PushScratch, PushSelection, ReceivedPack, in_live_packs};
 use walgit_git::receive::ReceiveCaps;
 use walgit_git::stop::{pause, stoppable, task_failed};
-use walgit_git::{AbsentMode, AbsentSet, GitError, IngestOptions, LocalRepo, RefSnapshotData};
+use walgit_git::stored_contents::objects_of_tips;
+use walgit_git::{
+    AbsentMode, AbsentSet, GitError, IngestOptions, LocalRepo, RefSnapshotData, RefView,
+};
 use walgit_proto::v1::{Manifest, RefTransaction};
 use walgit_store::util::backoff;
-use walgit_wal::{AbsentRecord, AbsentUpdate, ReadGuard, RepoHandle, WalError};
+use walgit_wal::{AbsentRecord, AbsentUpdate, Needs, ReadGuard, RepoHandle, WalError};
 
 use crate::AppState;
 use crate::auth::Principal;
 use crate::error::ApiError;
+use crate::needed_contents::{needs_of, starts_in_history};
 use crate::policy::{self, Eval, RefOp};
 use crate::smart::{build_report, push_meta, refusal_report, wal_err};
 
@@ -214,6 +218,7 @@ impl<'a> Push<'a> {
                 packs,
             } = self.live(guard).await?;
             let checksums = packs.iter().map(|pack| pack.checksum).collect();
+            let present = Arc::clone(&refs);
             let opened = scratch.reopen(&mut received, refs, packs);
             opened.await.map_err(internal)?;
             let record = self.handle.load_absent(&manifest).await.map_err(wal_err)?;
@@ -226,6 +231,7 @@ impl<'a> Push<'a> {
                     paths: Vec::new(),
                 })
             });
+            let record = without_stale_ranges(record, self.txn, &present);
             let config = self.handle.contents_for(&manifest).map_err(wal_err)?;
             if tested.config != config {
                 tested = Tested {
@@ -271,6 +277,13 @@ impl<'a> Push<'a> {
             };
             let next = self.next_record(&scratch, &received, checksums, after);
             let next = next.await?;
+            let needs = if manifest.unused_blobs.is_some() {
+                let needs = self.needs(&scratch, &received, &next, &selected, &paths, &txn);
+                needs.await?
+            } else {
+                // A mark after this manifest is a conflict.
+                Needs::Ids(Arc::default())
+            };
             let excluded = selected.excluded.len();
             let kept = selected.keep.len();
             let filtered = scratch
@@ -304,9 +317,11 @@ impl<'a> Push<'a> {
             let kept_names = old.filter(|id| next.blobs.contains(id)).count();
             let absent_added = next.blobs.len() - kept_names;
             let new_refused = NewRefusals::of(&record.refused, &next.refused);
-            // Both are off only if the rule went away during the push.
-            let plain = manifest.absent_blobs.is_none() && !config.is_on();
+            // All are off only if the rule or the marks went away during the push.
+            let marked = manifest.unused_blobs.is_some();
+            let plain = manifest.absent_blobs.is_none() && !config.is_on() && !marked;
             let update = AbsentUpdate::new(&manifest, next).tested(config);
+            let update = update.needing(needs);
             // To the end of this attempt: only the CAS decides about the result.
             let _publish = pause();
             let publish = async {
@@ -636,6 +651,54 @@ impl<'a> Push<'a> {
         Ok(record.with_blobs(blobs))
     }
 
+    /// The contents that the refs of the push need after it. The refs that do not change
+    /// need theirs also before it, so these have no mark.
+    async fn needs(
+        &self,
+        scratch: &Arc<PushScratch>,
+        received: &ReceivedPack,
+        next: &AbsentRecord,
+        selected: &PushSelection,
+        paths: &PathList,
+        txn: &RefTransaction,
+    ) -> Result<Needs, Stop> {
+        let ranges: HashMap<_, _> = next.ranges.iter().map(|r| (r.name.as_str(), r)).collect();
+        let (mut ranged, mut complete) = (Vec::new(), Vec::new());
+        for u in txn.updates.iter().filter(|u| !u.new_oid.is_empty()) {
+            let tip = object_id(&u.new_oid)?;
+            match ranges.get(u.name.as_str()) {
+                Some(range) => {
+                    let starts = range.starts().map(object_id);
+                    ranged.push((tip, starts.collect::<Result<Vec<_>, _>>()?));
+                }
+                None => complete.push(tip),
+            }
+        }
+        let present = received.view.refs().map_err(internal)?;
+        let known = present.refs.iter();
+        let known = known.filter(|r| !ranges.contains_key(r.name.as_str()));
+        let known = known.map(|r| object_id(&r.oid));
+        let known = known.collect::<Result<Vec<_>, _>>()?;
+
+        let (directory, git_dir) = (Arc::clone(scratch), received.view.path().to_path_buf());
+        let (absent, paths) = (Arc::clone(&next.blobs), paths.clone());
+        let mut needed = selected.required.as_slice().to_vec();
+        let needs = needs_of(move |stop| {
+            let _directory = directory;
+            for (tip, starts) in ranged {
+                // After a force push, the tip can take files from a commit outside its range.
+                if !starts.is_empty() && !starts_in_history(&git_dir, &starts, &tip, stop)? {
+                    let tree = select_contents(&git_dir, &[tip], &tip, &paths, stop)?;
+                    needed.extend_from_slice(tree.required.as_slice());
+                }
+            }
+            let objects = objects_of_tips(&git_dir, &complete, &known, &absent, stop)?;
+            needed.extend_from_slice(objects.as_slice());
+            Ok(AbsentSet::from_unsorted(needed))
+        });
+        Ok(needs.await)
+    }
+
     /// The contents that the refs of the push already needed before it, by the present
     /// paths. An older list of paths can have excluded some of them, and a push cannot
     /// bring them back: that needs a fetch.
@@ -672,6 +735,26 @@ impl<'a> Push<'a> {
         }
         Ok(needed)
     }
+}
+
+/// The range of a deleted ref stays until the next fetch. A push that creates this ref again
+/// can bring the only copy of its contents, so the range must not apply to it.
+fn without_stale_ranges(
+    record: Arc<AbsentRecord>,
+    txn: &RefTransaction,
+    present: &Arc<RefSnapshotData>,
+) -> Arc<AbsentRecord> {
+    let present = RefView::new(Arc::clone(present));
+    let creates = |name: &str| {
+        let mut updates = txn.updates.iter();
+        updates.any(|u| u.name == name && !u.new_oid.is_empty()) && present.get(name).is_none()
+    };
+    if !record.ranges.iter().any(|range| creates(&range.name)) {
+        return record;
+    }
+    let mut record = AbsentRecord::clone(&record);
+    record.ranges.retain(|range| !creates(&range.name));
+    Arc::new(record)
 }
 
 /// What [`Push::next_record`] compares.

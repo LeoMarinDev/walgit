@@ -24,6 +24,7 @@ pub mod repair;
 pub mod special_files;
 pub mod staged_pack;
 pub mod stop;
+pub mod stored_contents;
 pub mod upload_gix;
 pub use absent_set::{AbsentMode, AbsentSet};
 pub use git_command::{check_configuration, file_with_section, git_command, git_command_in};

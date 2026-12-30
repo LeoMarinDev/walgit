@@ -1145,7 +1145,9 @@ async fn receive_pack_process(
 ) -> Result<Vec<u8>, ApiError> {
     let manifest = _guard.manifest();
     let rule = handle.contents_for(&manifest).map_err(wal_err)?;
-    let guarded = manifest.absent_blobs.is_some() || rule.is_on();
+    let marked = manifest.unused_blobs.is_some();
+    // The guarded push tests only live packs, so it does not rely on a deleted content.
+    let guarded = manifest.absent_blobs.is_some() || rule.is_on() || marked;
     // D50: also with `wal.check_connectivity = false`.
     if guarded && txn.updates.iter().any(|u| !u.new_oid.is_empty()) {
         return crate::guarded_push::process(
