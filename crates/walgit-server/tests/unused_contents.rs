@@ -428,10 +428,15 @@ async fn a_ref_that_comes_back_removes_the_marks_of_its_contents() {
 
 /// A push of `name` whose old and new ID are `commit`, with a pack of `ids`.
 async fn send_again(front: &Front, src: &Source, name: &str, commit: &str, ids: &[&str]) {
-    let list = ids.join("\n") + "\n";
+    send(front, src, name, [commit, commit], ids).await;
+}
+
+/// A push of `name` from the first to the second ID, with a pack of only `ids`.
+async fn send(front: &Front, src: &Source, name: &str, [old, new]: [&str; 2], ids: &[&str]) {
+    let list: String = ids.iter().flat_map(|id| [*id, "\n"]).collect();
     let pack = try_git(src.dir.path(), &["pack-objects", "-q", "--stdout"], &list);
     assert!(pack.status.success(), "{pack:?}");
-    let line = format!("{commit} {commit} {name}\0report-status agent=raw/1\n");
+    let line = format!("{old} {new} {name}\0report-status agent=raw/1\n");
     let mut body = format!("{:04x}{line}0000", line.len() + 4).into_bytes();
     body.extend(pack.stdout);
     let sent = reqwest::Client::new()
@@ -666,6 +671,76 @@ async fn a_ref_that_a_request_left_without_contents_keeps_a_later_blob() {
         }
     }
     assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// A push moves a ref without contents to an object that the repository has. The pack is
+/// empty, so only the needs of the ref can remove the marks of its contents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_to_a_present_target_removes_the_marks_of_its_contents() {
+    let src = source();
+    let tree = git(
+        src.dir.path(),
+        &["rev-parse", &format!("{}^{{tree}}", src.c1)],
+    );
+    for (tip, needed) in [
+        (&src.a1, ids(&[&src.a1])),
+        (&tree, ids(&[&src.a1, &src.old1])),
+    ] {
+        let front = front(&src).await;
+        push(&src, &front.remote, &[&format!("{}:{POINTER}", src.c3)])
+            .await
+            .unwrap();
+        front.fetch(MAIN, &src.c3, "", &src.c1).await.unwrap();
+        front.fetch(POINTER, &src.c3, "", &src.c3).await.unwrap();
+        front.mark(&[starts(MAIN, &src.c3, &[&src.c3])]).await;
+        let marked = ids(&[&src.a1, &src.a2, &src.old1]);
+        assert_eq!(front.marks().await, marked);
+
+        send(&front, &src, POINTER, [&src.c3, tip], &[]).await;
+        let rest = &marked - &needed;
+        assert_eq!(front.marks().await, rest);
+        delete(&front.server.state).await.unwrap();
+        front.check_deleted(&rest).await;
+        fetch_pointer(front.url()).await.unwrap();
+    }
+}
+
+/// A range with more than one start is only for a ref that leads to a commit, so
+/// `walgit wal downgrade-record` can write the target of the ref as its one start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_cannot_move_a_ref_with_two_starts_to_another_object() {
+    let src = source();
+    let work = src.dir.path();
+    let (_, tips) = pointers(&src);
+    // A history with two first commits.
+    let root = git(
+        work,
+        &["commit-tree", &format!("{}^{{tree}}", src.s1), "-m", "r"],
+    );
+    let tree = format!("{}^{{tree}}", src.c3);
+    let args = ["commit-tree", &tree, "-p", &src.c3, "-p", &root, "-m", "m"];
+    let merge = git(work, &args);
+    let front = front(&src).await;
+    push(&src, &front.remote, &[&format!("{merge}:{POINTER}")])
+        .await
+        .unwrap();
+    front.fetch(POINTER, &merge, "", &src.c1).await.unwrap();
+    // The second start needs contents that the first fetch did not get.
+    front.fetch(POINTER, &merge, &merge, &root).await.unwrap();
+    front.mark(&[keep(POINTER, &merge, "all")]).await;
+    let more = async || {
+        let record = front.handle.load_absent(&front.handle.manifest()).await;
+        record.unwrap().unwrap().ranges[0].more_starts.len()
+    };
+    assert_eq!(more().await, 1);
+    for (kind, tip) in &tips {
+        let pushed = push(&src, &front.url(), &[&format!("{tip}:{POINTER}")]).await;
+        eprintln!("{kind}: {pushed:?}");
+        assert!(pushed.is_err(), "{kind}");
+        front.sync().await;
+        assert_eq!(front.ref_at(POINTER).as_ref(), Some(&merge), "{kind}");
+        assert_eq!(more().await, 1, "{kind}");
+    }
 }
 
 /// A mark request can run for an hour, and a fetch counts its wait against its time limit.
