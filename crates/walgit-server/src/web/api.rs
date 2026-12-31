@@ -949,8 +949,8 @@ async fn tree(
                 return Ok(Rendered::json(hit, IMMUTABLE, None));
             }
             let (body, complete) = match r.remote() {
-                Some(remote) => render_tree_remote(&remote, &res).await?,
-                None => render_tree(&r.handle, &r.local, &res).await?,
+                Some(remote) => render_tree_remote(&st2, &remote, &res).await?,
+                None => render_tree(&st2, &r.handle, &r.local, &res).await?,
             };
             if !complete {
                 // The next request reads the objects again.
@@ -966,6 +966,7 @@ async fn tree(
 /// the newest commit or of the README failed: the cache cleanup can remove the
 /// packs under a web read, and such a listing is not the final answer.
 async fn render_tree(
+    st: &AppState,
     handle: &RepoHandle,
     local: &walgit_git::LocalRepo,
     res: &Resolved,
@@ -1015,15 +1016,10 @@ async fn render_tree(
     complete &= known;
     let mut readme = None;
     if let Some(e) = readable_readme(&entries) {
-        match git(local, vec!["cat-file".into(), "blob".into(), e.sha.clone()]).await {
-            Ok(content) => {
-                readme = String::from_utf8(content).ok().map(|contents| Readme {
-                    name: e.name.clone(),
-                    contents,
-                });
-            }
-            Err(_) => complete = false,
-        }
+        let contents = local_contents(handle, local).await;
+        let (found, known) = readme_of(e, read_readme(st, contents, e).await)?;
+        readme = found;
+        complete &= known;
     }
     let body = json_bytes(&Tree {
         ref_name: res.ref_name.clone(),
@@ -1091,11 +1087,42 @@ fn readable_readme(entries: &[TreeEntry]) -> Option<&TreeEntry> {
     readme_entry(entries).filter(|e| (0..=MAX_BLOB as i64).contains(&e.size))
 }
 
+async fn read_readme(
+    st: &AppState,
+    contents: Result<Contents, ReadError>,
+    entry: &TreeEntry,
+) -> Result<Vec<u8>, ContentError> {
+    let id = gix_hash::ObjectId::from_hex(entry.sha.as_bytes());
+    content(st, contents, id.map_err(|_| ContentError::Absent)?).await
+}
+
+/// The README of a listing, and whether that answer is final. A README above the complete
+/// memory limit is as one above `MAX_BLOB`. A wait without memory is an error, because a cache
+/// must not keep a listing that lacks its README only for this time.
+fn readme_of(
+    entry: &TreeEntry,
+    content: Result<Vec<u8>, ContentError>,
+) -> Result<(Option<Readme>, bool), ApiError> {
+    match content {
+        Ok(data) => {
+            let readme = String::from_utf8(data).ok().map(|contents| Readme {
+                name: entry.name.clone(),
+                contents,
+            });
+            Ok((readme, true))
+        }
+        Err(ContentError::TooCostly) => Ok((None, true)),
+        Err(ContentError::NoMemory) => Err(no_memory()),
+        Err(ContentError::Absent | ContentError::Read(_)) => Ok((None, false)),
+    }
+}
+
 /// Tree listing straight from the remote pack set: entries from the parsed
 /// tree, blob sizes from pack entry headers (concurrent), the newest commit
 /// via a bounded walk, README read directly. The flag is false if a read of a
 /// size or of the README failed: such a listing is not the final answer.
 async fn render_tree_remote(
+    st: &AppState,
     remote: &Remote,
     res: &Resolved,
 ) -> Result<(bytes::Bytes, bool), ApiError> {
@@ -1154,20 +1181,11 @@ async fn render_tree_remote(
         .await?
         .map(Commit::from);
     let mut readme = None;
-    if let Some(e) = readable_readme(&entries)
-        && let Ok(oid) = gix_hash::ObjectId::from_hex(e.sha.as_bytes())
-    {
-        match remote.get(&oid).await {
-            Ok(o) => {
-                readme = String::from_utf8(o.data.to_vec())
-                    .ok()
-                    .map(|contents| Readme {
-                        name: e.name.clone(),
-                        contents,
-                    });
-            }
-            Err(_) => complete = false,
-        }
+    if let Some(e) = readable_readme(&entries) {
+        let contents = Ok(Contents::Store(remote.packs.clone()));
+        let (found, known) = readme_of(e, read_readme(st, contents, e).await)?;
+        readme = found;
+        complete &= known;
     }
     let body = json_bytes(&Tree {
         ref_name: res.ref_name.clone(),
@@ -1355,6 +1373,10 @@ async fn local_contents(
     contents.map_err(|e| git_error("contents", e))
 }
 
+fn no_memory() -> ApiError {
+    ApiError::ServiceUnavailable("other reads use the memory for contents; retry".into())
+}
+
 fn content_error(id: &gix_hash::oid, error: ContentError) -> ApiError {
     match error {
         ContentError::Absent => not_found(format!("blob {id}")),
@@ -1362,9 +1384,7 @@ fn content_error(id: &gix_hash::oid, error: ContentError) -> ApiError {
         ContentError::TooCostly => ApiError::Internal(
             "the read of this content needs more memory than server.max_decode_bytes".into(),
         ),
-        ContentError::NoMemory => {
-            ApiError::ServiceUnavailable("other reads use the memory for contents; retry".into())
-        }
+        ContentError::NoMemory => no_memory(),
         ContentError::Read(e) => {
             // The error can name a local path, so the answer does not have its text.
             tracing::warn!(%id, error = e.text(), "unreadable blob");
@@ -1691,6 +1711,31 @@ mod tests {
         // The first name is the README, also if a second one is small.
         let two = [entry("README", max + 1), entry("README.md", 5)];
         assert!(super::readable_readme(&two).is_none());
+    }
+
+    #[test]
+    fn a_listing_without_its_readme_is_final_only_for_a_final_reason() {
+        use crate::error::ApiError;
+        use crate::object_reads::{ContentError, ReadError};
+        let entry = super::TreeEntry {
+            name: "README".into(),
+            kind: "blob".into(),
+            mode: "100644".into(),
+            size: 1,
+            sha: "1234".into(),
+        };
+        let result = |content| {
+            let result = super::readme_of(&entry, content);
+            result.map(|(readme, complete)| (readme.map(|r| r.contents), complete))
+        };
+        let is = |content, expected| assert_eq!(result(content).ok(), Some(expected));
+        is(Ok(b"text".to_vec()), (Some("text".into()), true));
+        is(Ok(vec![0xff]), (None, true));
+        is(Err(ContentError::TooCostly), (None, true));
+        is(Err(ContentError::Absent), (None, false));
+        is(Err(ContentError::Read(ReadError::Time)), (None, false));
+        let error = result(Err(ContentError::NoMemory)).unwrap_err();
+        assert!(matches!(error, ApiError::ServiceUnavailable(_)));
     }
 
     #[test]

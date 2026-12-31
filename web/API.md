@@ -564,7 +564,9 @@ Directory listing (one round trip for the repo home).
   if valid UTF-8, its size is known and not above the size limit (walgit's
   limit is 2 MiB; the limit is the server's choice). Rendered as Markdown under
   the listing. A README above the limit stays in `entries` with its `size`, so
-  a client can see that it exists.
+  a client can see that it exists. A README whose read needs more memory than
+  `server.max_decode_bytes` is absent in the same way. If the memory of other
+  reads is not free after 60 seconds, the answer is `503` with `Retry-After`.
 - If the server cannot read a size, the newest commit or the README at this
   time, the answer is still `200`: the `size` is `-1`, or `commit` or `readme`
   is absent. This answer has `Cache-Control: no-store` and no ETag, also for a
@@ -651,7 +653,7 @@ plain text.
   with the bytes instead of JSON (the "Raw" link). Binary/too-large still
   return the JSON shape.
 - The read shares the memory limit `server.max_decode_bytes` with
-  `POST /{owner}/{repo}/api/blobs`. A content whose read needs more than the complete
+  `POST /{owner}/{repo}/api/blobs` and with the README of a tree. A content whose read needs more than the complete
   limit gives `500` with this reason. A read that waits 60 seconds for the memory of
   other reads gives `503` with `Retry-After`. A large read that waits holds back later
   small ones.

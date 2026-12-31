@@ -988,12 +988,13 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Memory.** An answer holds one content and a few parts of 64 KiB, and it waits for the client. The header gives
     the size, so a content above the limit is not loaded.
   - **Decode limit.** A delta base can be much larger than its content: a pack of 511 KB stopped a server with 2 GB.
-    `POST …/blobs` and `GET …/blob` thus share `server.max_decode_bytes` in a process. Other reads of objects have no
-    part in it: commits, trees, fetches and pushes. The headers of the delta chain give the cost before the read: two
-    times the largest object, plus the deltas. A read of a content from the store thus keeps only its result in the
-    cache, and not the steps of its chain. A read takes one part, waits for no other limit while it has it, and gives
-    it back before the send. The parts go out in the order of the requests, so a large read that waits holds back
-    later small ones. `too_costly` is final: a repeat cannot help.
+    `POST …/blobs`, `GET …/blob` and the README of `GET …/tree` thus share `server.max_decode_bytes` in a process.
+    Other reads of objects have no part in it: commits, trees, fetches and pushes. The headers of the delta chain
+    give the cost before the read: two times the largest object, plus the deltas. A read of a content from the store
+    thus keeps only its result in the cache, and not the steps of its chain. A read takes one part, waits for no
+    other limit while it has it, and gives it back before the send. The parts go out in the order of the requests,
+    so a large read that waits holds back later small ones. `too_costly` is final: a repeat cannot help. A listing
+    then has no README, as for one above 2 MiB.
   - **Copies.** An object can have more than one copy. The server tries them in the order of their cost, and compares
     the hash of each one. An error is the answer only if no copy is good. `GET …/blob` then gives 500, not 404.
   - **Places.** 4 reads run at the same time on a host, with their own places. A full host gives 503 immediately. A

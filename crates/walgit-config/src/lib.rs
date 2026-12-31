@@ -74,10 +74,11 @@ pub struct ServerConfig {
     pub drain_timeout: Duration,
     /// Max size of a single pushed pack accepted over HTTP.
     pub max_push_bytes: ByteSize,
-    /// Memory for the contents that `POST .../api/blobs` and `GET .../api/blob` decode at the
-    /// same time, for all requests of this server. A small content can need much more than its
-    /// size, because its pack can store it as a delta of a large object. A read waits for its
-    /// part. A content that needs more than the complete limit is not readable there.
+    /// Memory for the contents that `POST .../api/blobs`, `GET .../api/blob` and the README of
+    /// `GET .../api/tree` decode at the same time, for all requests of this server. A small
+    /// content can need much more than its size, because its pack can store it as a delta of a
+    /// large object. A read waits for its part. A content that needs more than the complete
+    /// limit is not readable there.
     pub max_decode_bytes: ByteSize,
     /// Roles this instance performs. a serverless host: fronts get `["serve"]`, the
     /// single maintenance instance `["maintain"]` (checkpoint / compact

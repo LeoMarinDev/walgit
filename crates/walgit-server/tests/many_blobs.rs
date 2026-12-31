@@ -634,18 +634,15 @@ fn small_memory(cfg: &mut Config) {
     cfg.server.max_decode_bytes = bytesize::ByteSize::mib(32);
 }
 
-/// Packs a base of `base_len` bytes and `content`, which starts as the base does. The pack has
+/// Packs `content` and a base of `base_len` bytes that repeats its first 64 KiB. The pack has
 /// the content as a delta, so its read needs the base.
 fn pack_delta(
     source: &Path,
     base_len: usize,
     content: &[u8],
 ) -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf, String)> {
-    let base: Vec<u8> = noise(9, 64 * 1024)
-        .into_iter()
-        .cycle()
-        .take(base_len)
-        .collect();
+    let start = content[..64 * 1024].iter().copied();
+    let base: Vec<u8> = start.cycle().take(base_len).collect();
     let ids = commit_files(source, &[("base", &base), ("content", content)])?;
     let (dir, pack) = pack(source, &[&ids[0], &ids[1]])?;
     let list = git_in(source, &["verify-pack", "-v", pack.to_str().unwrap()])?;
@@ -706,16 +703,23 @@ async fn a_content_above_the_memory_limit_is_too_costly() -> TestResult {
 }
 
 /// The route for one blob has the same limit. Its error is not 404, because the content is
-/// present, and not 503, because a repeat cannot help.
+/// present, and not 503, because a repeat cannot help. A listing leaves out such a README, and
+/// this is its final answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_blob_above_the_memory_limit_is_an_error() -> TestResult {
     let server = Server::start().await?;
     server.put_repo("o", "r").await?;
     let source = TestRepo::synthetic(1, 1)?;
-    let content = noise(9, 64 * 1024).repeat(32);
+    // A README must be UTF-8.
+    let ascii: Vec<u8> = noise(9, 64 * 1024).iter().map(|byte| byte & 0x7f).collect();
+    let content = ascii.repeat(32);
     let (_dir, pack, _) = pack_delta(&source, 40 * MIB, &content)?;
     let text = "a small text\n";
-    commit_files(&source, &[("small", text.as_bytes())])?;
+    std::fs::create_dir(source.join("dir"))?;
+    commit_files(
+        &source,
+        &[("small", text.as_bytes()), ("dir/README.md", &content)],
+    )?;
     // The push uses the delta again.
     let objects = source.join(".git/objects/pack");
     std::fs::create_dir_all(&objects)?;
@@ -729,12 +733,21 @@ async fn one_blob_above_the_memory_limit_is_an_error() -> TestResult {
         let answer = reqwest::get(url).await?;
         Ok((answer.status().as_u16(), answer.text().await?))
     };
+    let listing = async |host: &Server| -> anyhow::Result<Value> {
+        let url = format!("{}/o/r/api/tree/main/dir", host.base_url);
+        let answer = reqwest::get(url).await?.error_for_status()?;
+        assert_ne!(answer.headers()["cache-control"], "no-store");
+        let tree: Value = answer.json().await?;
+        assert_eq!(tree["entries"][0]["size"], content.len());
+        Ok(tree)
+    };
     for tweak in [|_: &mut Config| {}, remote] {
         let limited = server.start_sibling_with(|cfg| {
             tweak(cfg);
             small_memory(cfg);
         });
         let limited = limited.await?;
+        assert_eq!(listing(&limited).await?.get("readme"), None);
         for path in ["content", "content?raw"] {
             let (status, error) = get(&limited, path).await?;
             assert_eq!(status, 500, "{error}");
@@ -748,6 +761,8 @@ async fn one_blob_above_the_memory_limit_is_an_error() -> TestResult {
         let answer: Value = serde_json::from_str(&answer)?;
         assert_eq!(answer["size"], content.len());
         assert_eq!(answer["binary"], true);
+        let readme = &listing(&host).await?["readme"]["contents"];
+        assert_eq!(readme.as_str().map(str::as_bytes), Some(&content[..]));
     }
     Ok(())
 }
@@ -956,23 +971,30 @@ async fn one_blob_from_the_store_keeps_its_memory_during_its_read() -> TestResul
     let source = TestRepo::synthetic(1, 1)?;
     std::fs::create_dir(source.join("dir"))?;
     let (first, second) = (noise(1, 2 * MIB), noise(2, 2 * MIB));
-    let files: [(&str, &[u8]); 2] = [("dir/README.md", &first), ("second", &second)];
-    let ids = commit_files(&source, &files)?;
+    // Each content has its own pack, so the second read waits for no block of the first one.
+    let mut ids = commit_files(&source, &[("dir/README.md", &first)])?;
     push(&server, "r", &source, MAIN)?;
-    for path in ["blob/main/dir/README.md"] {
+    let [pack] = &pack_keys(&server).await?[..] else {
+        panic!("not one pack");
+    };
+    ids.extend(commit_files(&source, &[("second", &second)])?);
+    push(&server, "r", &source, MAIN)?;
+    for path in ["blob/main/dir/README.md", "tree/main/dir"] {
         let host = behind_link(&server, |cfg| {
             remote(cfg);
             cfg.server.max_decode_bytes = bytesize::ByteSize::mib(6);
         });
         let host = host.await?;
-        // The commit, the trees and the headers are in the cache after this.
-        let url = format!("{}/o/r/api/tree/main", host.base_url);
-        assert_eq!(reqwest::get(url).await?.status(), 200);
+        // The commits, the trees and the headers are in the cache after this.
+        for warm in ["tree/main", "commits?ref=main&path=dir"] {
+            let url = format!("{}/o/r/api/{warm}", host.base_url);
+            assert_eq!(reqwest::get(url).await?.status(), 200, "{warm}");
+        }
         let mut headers = blobs(&ids);
         headers["max_blob_bytes"] = json!(1);
         read(&host.base_url, &headers).await?;
 
-        let gate = host.link.gate_next("get", ".pack");
+        let gate = host.link.gate_next("get", pack);
         let url = format!("{}/o/r/api/{path}", host.base_url);
         let hangs = tokio::spawn(reqwest::get(url));
         tokio::time::timeout(Duration::from_secs(20), gate.entered()).await?;
