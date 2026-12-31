@@ -813,29 +813,27 @@ mod tests {
             })
         };
         let take_all = || {
-            let all = memory.part(limit).unwrap();
-            let taken =
-                async { tokio::time::timeout(Duration::from_secs(5), memory.take(all)).await };
-            runtime.block_on(taken).unwrap().ok().unwrap()
+            let all = memory.take_within(limit, Duration::from_secs(5));
+            runtime.block_on(all).ok()
         };
 
         // The channel is full after the first two parts, so the producer waits for this client.
-        let mut lines = 0;
+        // A panic of the client would thus have no end, so it only records what it finds.
+        let mut free = Vec::new();
         let mut look = |part: &Part| {
             if matches!(part, Part::Line("ok", _)) {
-                lines += 1;
-                drop(take_all());
+                free.push(take_all().is_some());
             }
         };
         let result = read(vec![blob], Duration::from_mins(1), &mut look);
         assert!(matches!(result, Ok(1)));
-        assert_eq!(lines, 1);
+        assert_eq!(free, [true]);
 
-        let taken = take_all();
+        let taken = take_all().unwrap();
         let short = Duration::from_millis(300);
-        let result = read(vec![blob], short, &mut |_| {
-            panic!("a result without memory")
-        });
+        let mut results = 0;
+        let result = read(vec![blob], short, &mut |_| results += 1);
+        assert_eq!(results, 0, "a result without memory");
         assert!(matches!(result, Err(Stopped::Failed(ReadError::Time))));
         // After a first result, the time limit ends no answer.
         let unknown = ObjectId::from_hex("1".repeat(40).as_bytes()).unwrap();

@@ -837,13 +837,32 @@ async fn an_answer_is_complete_with_http2() -> TestResult {
     let source = TestRepo::synthetic(1, 1)?;
     let (ids, expected) = commit_many(&source)?;
     push(&server, "r", &source, MAIN)?;
-    let address = server.base_url.strip_prefix("http://").unwrap();
-    let stream = tokio::net::TcpStream::connect(address).await?;
+    // The listener of production, because only it divides the parts of an HTTP/2 answer.
+    // The socket keeps the port, and it does not listen.
+    let port = tokio::net::TcpSocket::new_v4()?;
+    port.set_reuseaddr(true)?;
+    port.bind("127.0.0.1:0".parse()?)?;
+    let address = port.local_addr()?;
+    let cache = tempfile::tempdir()?;
+    let mut cfg = (*server.state.cfg).clone();
+    cfg.cache.dir = cache.path().to_path_buf();
+    cfg.server.listen = address;
+    let state = walgit_server::AppState::new(std::sync::Arc::new(cfg), server.store.clone());
+    tokio::spawn(walgit_server::serve(state.await?, std::future::pending()));
+    let connect = async {
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
+                return stream;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let stream = tokio::time::timeout(Duration::from_secs(20), connect).await?;
     let handshake =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream));
     let (mut client, connection) = handshake.await?;
     let connection = tokio::spawn(connection);
-    let request = hyper::Request::post(format!("{}/o/r/api/blobs", server.base_url))
+    let request = hyper::Request::post(format!("http://{address}/o/r/api/blobs"))
         .body(blobs(&ids).to_string())?;
     let response = client.send_request(request).await?;
     assert_eq!(response.version(), hyper::Version::HTTP_2);

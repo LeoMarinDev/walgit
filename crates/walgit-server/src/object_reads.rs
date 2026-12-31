@@ -228,7 +228,8 @@ mod tests {
         let take = |cost| memory.take_within(cost, Duration::from_millis(20));
         let taken = take(3 * UNIT_BYTES).await.unwrap();
         drop(take(UNIT_BYTES).await.unwrap());
-        let error = take(2 * UNIT_BYTES).await.unwrap_err();
+        let wait = tokio::time::timeout(Duration::from_secs(5), take(2 * UNIT_BYTES));
+        let error = wait.await.unwrap().unwrap_err();
         assert!(matches!(error, ApiError::ServiceUnavailable(_)));
         let error = take(4 * UNIT_BYTES + 1).await.unwrap_err();
         assert!(matches!(error, ApiError::Internal(_)));
