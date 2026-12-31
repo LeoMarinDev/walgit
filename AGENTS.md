@@ -960,6 +960,24 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Stop.** Before the CAS, all contents are present and the marks stay. After it, the delete is complete. The unit has
     no other state, so any host can start again. One batch writes about `maintenance.unused_batch_bytes`.
   - **Rejected.** A second mark for the start of a delete: the delete has one commit point and needs no state before it.
+- **D81 (2026-12-31): One request lists all files below a directory.** `GET …/files/{commit}/{path}` gives the path,
+  mode, ID and size of each file, link and submodule, in pages. `web/API.md` has the request.
+  - **Sequence.** The walk goes through each tree in its own order, which compares a directory as `name/`. This gives
+    the byte order of the complete paths without a sort. The pages need this order, so a tree with another order is
+    damage. `git ls-tree` lists such a tree, but this route gives 500.
+  - **Pages.** `after` has the last path of the page before. The walk goes directly to it and skips each tree that ends
+    before it. It stops after entry `n + 1`, so a smaller `n` reads fewer trees.
+  - **Errors.** A caller takes the pages together as the complete list. So an absent or damaged tree is an error (500),
+    and only a proven absence of the commit or the directory is a 404.
+  - **Unknown size.** A content can be absent (D50). A refused content has the size from the absent-blob record. Each
+    other one has no size, and its page is `no-store`, because a later fetch or push can bring the content.
+  - **Limits.** 4 lists run at the same time on a host, with their own places. A page has at most 8 MiB of paths, and a
+    path has at most 8 KiB, because `after` must fit into a URL. The walk remembers the trees without a file, because
+    nested ones can make a very large number of paths.
+  - **Cache.** Only a page of at most 1 MiB goes into the memory cache of the immutable answers, and none goes into the
+    store. The check of the permission and of the repository comes first.
+  - **Rejected.** A sort of the complete list: each page then reads all trees. An offset in place of `after`: the walk
+    must then start at the first file. A cache of each page: a few large lists would remove all other answers.
 
 ## 5. Working rules
 

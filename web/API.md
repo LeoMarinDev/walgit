@@ -574,6 +574,64 @@ Directory listing (one round trip for the repo home).
   (response **immutable**). The UI always sends the sha. `sha` in the
   response is the resolved commit.
 
+### `GET /{owner}/{repo}/api/files/{commit}/{path}?n=&after=&timeout_seconds=`
+
+All files below one directory, also those in its subdirectories. Needs the read
+permission and changes nothing. The SDK has no method for it.
+
+- `{commit}`: a full lowercase commit ID, not a name of a ref.
+- `{path}`: a directory. Without it, the list starts at the root. `/` at its
+  start and end has no effect. Percent-encode each byte that a URL cannot have;
+  the bytes do not have to be UTF-8.
+- `n`: 1 to 10,000 entries, default 1000. A smaller `n` reads fewer trees.
+- `after`: the `next` of the page before.
+- `timeout_seconds`: 1 to 60, default 10. It includes the sync of the packs.
+
+```json
+{
+  "commit": "807d45a6…",
+  "path": "proto",
+  "entries": [
+    { "path": "proto/gitwal.proto", "mode": "100644", "type": "blob", "id": "…", "size": 4821 },
+    { "path": "proto/vendor", "mode": "160000", "type": "commit", "id": "…", "size": null }
+  ],
+  "next": "cHJvdG8vdmVuZG9y"
+}
+```
+
+- `entries` has files (`100644`, `100755`), symbolic links (`120000`) and
+  submodules (`160000`, `type` is `commit`). A directory has no entry. A link is
+  one entry, and the list does not follow it.
+- `path` is the complete path from the root. If it is not UTF-8, the object has
+  `path_base64` (standard base64 of the exact bytes) in place of `path`. The same
+  applies to the `path` of the answer.
+- The sequence is the byte order of the complete paths, as in
+  `git ls-tree -r <commit>`.
+- `next` is `null` on the last page. Else send it as `after`, with the same commit
+  and path. **A page can have fewer than `n` entries and still have a `next`**,
+  because a page also ends at 8 MiB of paths.
+- `size` is the size of the full content. It is `null` for a submodule, and for an
+  absent content whose size is not known. A content that `[contents]` of the
+  settings refused has its size.
+- A directory without files gives `200` with `entries: []`.
+
+A page is **immutable** if the size of each content is known. A page with an
+unknown size has `Cache-Control: no-store`, because a later fetch or push can
+bring the content.
+
+The pages together are the complete list. A tree that is absent or damaged fails
+the request, and the answer never has a shorter list. A page examines only the
+trees that it reads, so damage in a later directory fails a later page. An error is
+plain text.
+
+| Status | When |
+|---|---|
+| 400 | The commit ID, a parameter or a `%` sequence is not valid, or `after` is not below `{path}` |
+| 401, 403 | No read permission |
+| 404 | The repository, the commit or the directory does not exist. The text names which one. The path of a file is not a directory |
+| 500 | An object, a pack or an index is damaged or absent, a tree is not sorted, or a path has more than 8 KiB |
+| 503 | All 4 places that the callers of a process share are in use, the time is over, the host does not serve the repository, the store asks for a retry, or the packs changed during each of 3 attempts. `Retry-After: 15` |
+
 ### `GET /{owner}/{repo}/api/blob/{ref}/{path}[?raw]`
 
 ```json
@@ -1017,6 +1075,7 @@ POST /o/r/api/content-fetch {"remote","refs":[…]} → 200 event stream | 400 i
 GET /o/r/api/unused-contents                    → 200 {state,marked,oldest_unused_at,expiring}; no-store
 POST /o/r/api/unused-contents {"state","dry_run","refs":[…]} → 200 event stream | 400 invalid_request | 403 without the admin permission
 POST /o/r/api/reached-commits {"commits":[…],"refs":["refs/heads/"]} → 200 {reached:[…]}; no-store | 400 for the prefix refs/
+GET /o/r/api/files/<sha>/include?n=100          → 200 {commit,path,entries:[…],next}; immutable | 404 for a path of a file
 GET /o/r/api                                    → 200 {owner,name,full_name,head,branches,tags,clone_url,html_url,api_url}; SWR + ETag "<head sha>"
 GET /o/r/api-browser/refs                           → same handlers (browser lane)
 OPTIONS /api/v1/… (Origin ∈ cors_origins)       → 204 + Access-Control-Allow-{Origin,Credentials,Methods,Headers}

@@ -40,6 +40,7 @@ pub mod content_fetch;
 pub mod delete_unused;
 pub mod error;
 pub mod events;
+pub mod file_list;
 pub mod follow;
 pub mod forward;
 mod fsck_findings;

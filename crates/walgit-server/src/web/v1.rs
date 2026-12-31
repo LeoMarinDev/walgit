@@ -260,6 +260,7 @@ async fn discovery(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "GET  /{owner}/{repo}/api/refs/{branches|tags}?prefix&q&after&n",
             "GET  /{owner}/{repo}/api/resolve/{rev}[/{path}]",
             "GET  /{owner}/{repo}/api/tree/{rev}[/{path}]",
+            "GET  /{owner}/{repo}/api/files/{commit}[/{path}]?n&after&timeout_seconds",
             "GET  /{owner}/{repo}/api/blob/{rev}/{path}[?raw]",
             "GET  /{owner}/{repo}/api/commits?ref&path&skip&n",
             "GET  /{owner}/{repo}/api/commit/{sha}",

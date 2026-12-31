@@ -33,6 +33,7 @@ use walgit_git::stop::task_failed;
 use walgit_store::{GetOptions, ObjectStore, Prefixed, PutBody, PutMode};
 use walgit_wal::{ObjectAccess, RepoHandle, Reporter};
 
+use crate::file_list::file_list;
 use crate::sse::Rendered;
 use crate::web::objects::{CommitMeta, Pin, Remote};
 use crate::{
@@ -43,7 +44,7 @@ use crate::{
 };
 
 const MAX_BLOB: usize = 2 * 1024 * 1024;
-const IMMUTABLE: &str = "private, max-age=31536000, immutable";
+pub(crate) const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 const SWR: &str = "private, max-age=0, stale-while-revalidate=60";
 const DEFAULT_PAGE: usize = 100;
 const MAX_PAGE: usize = 1000;
@@ -216,6 +217,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             .route(&format!("{base}/resolve/"), get(resolve_root))
             .route(&format!("{base}/resolve/{{*rest}}"), get(resolve))
             .route(&format!("{base}/tree/{{*rest}}"), get(tree))
+            .route(&format!("{base}/files/{{commit}}"), get(file_list))
+            .route(&format!("{base}/files/{{commit}}/"), get(file_list))
+            .route(
+                &format!("{base}/files/{{commit}}/{{*path}}"),
+                get(file_list),
+            )
             .route(&format!("{base}/blob/{{*rest}}"), get(blob))
             .route(&format!("{base}/commits"), get(commits))
             .route(&format!("{base}/commit/{{sha}}"), get(commit_detail));
@@ -362,7 +369,7 @@ async fn view(
 
 /// The key of an immutable answer. The next repository with a name has another storage ID,
 /// so it never gets an answer of the deleted one.
-fn cache_key(handle: &RepoHandle, answer: &str) -> String {
+pub(crate) fn cache_key(handle: &RepoHandle, answer: &str) -> String {
     match handle.storage_id() {
         "" => format!("{}\0{answer}", handle.id()),
         storage => format!("{}@{storage}\0{answer}", handle.id()),

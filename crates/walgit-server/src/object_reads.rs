@@ -96,7 +96,7 @@ fn complete(handle: &RepoHandle, access: &ObjectAccess, manifest: &Manifest) -> 
 
 /// Reads objects from the store. Use it only on a blocking thread.
 pub(crate) struct RemoteObjects {
-    packs: Arc<RemotePacks>,
+    pub(crate) packs: Arc<RemotePacks>,
     runtime: Handle,
     ended: CancellationToken,
 }
@@ -112,7 +112,7 @@ impl RemoteObjects {
     }
 
     /// Waits for `read`, but not longer than the caller of the work waits.
-    fn wait<T>(
+    pub(crate) fn wait<T>(
         &self,
         read: impl Future<Output = Result<T, WalError>>,
     ) -> Result<T, gix_object::find::Error> {
