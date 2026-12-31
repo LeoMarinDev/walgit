@@ -973,7 +973,8 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     other one has no size, and its page is `no-store`, because a later fetch or push can bring the content.
   - **Limits.** 4 lists run at the same time on a host, with their own places. A page has at most 8 MiB of paths, and a
     path has at most 8 KiB, because `after` must fit into a URL. The walk remembers the trees without a file, because
-    nested ones can make a very large number of paths.
+    nested ones can make a very large number of paths. The entries of the open trees have at most 64 MiB for each
+    list: a pack of 154 KB with 1600 nested trees used 800 MB. Above it, the request fails (500).
   - **Cache.** Only a page of at most 1 MiB goes into the memory cache of the immutable answers, and none goes into the
     store. The check of the permission and of the repository comes first.
   - **Rejected.** A sort of the complete list: each page then reads all trees. An offset in place of `after`: the walk

@@ -36,7 +36,7 @@ use crate::object_reads::{ReadError, RemoteObjects, git_error, synced_packs};
 use crate::sse::Rendered;
 use crate::web::api::{IMMUTABLE, auth_err, cache_key};
 
-const DEFAULT_ENTRIES: u16 = 1000;
+const DEFAULT_ENTRIES: u16 = 10_000;
 const MAX_ENTRIES: u16 = 10_000;
 const DEFAULT_SECONDS: u16 = 10;
 const MAX_SECONDS: u16 = 60;

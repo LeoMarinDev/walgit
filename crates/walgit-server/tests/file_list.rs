@@ -97,7 +97,7 @@ async fn page(base_url: &str, rest: &str) -> anyhow::Result<Page> {
     anyhow::ensure!(answer.status == 200, "{}: {}", answer.status, answer.text);
     let value: Value = serde_json::from_str(&answer.text)?;
     let text = |v: &Value| v.as_str().unwrap().to_owned();
-    assert_eq!(value["commit"].as_str(), rest.get(..40));
+    assert_eq!(value["commit"].as_str(), rest.split(['/', '?']).next());
     let entries = value["entries"].as_array().unwrap().iter();
     let entries = entries.map(|e| Entry {
         path: path_of(e),
@@ -573,6 +573,118 @@ async fn an_absent_content_has_a_size_only_if_it_is_known() -> TestResult {
         assert_eq!(answer.status, 500, "{}", answer.text);
         assert!(!answer.text.contains("entries"), "{}", answer.text);
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_content_that_a_push_did_not_store_has_its_size() -> TestResult {
+    let _places = PLACES.read().await;
+    let server = Server::start_with_tweak(|cfg| cfg.contents.max_file_bytes = Some(100)).await?;
+    server.put_repo("o", "r").await?;
+    let remote = remote_host(&server).await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    let large = "large\n".repeat(50);
+    let files: [(&[u8], &str); 3] = [(b"d/large", &large), (b"d/small", "s"), (b"e", &large)];
+    let commit = commit_files(&source, &files)?;
+    push(&server, "r", &source, &commit)?;
+    let handle = open(&server).await?;
+    let record = handle.load_absent(&handle.manifest()).await?;
+    assert_eq!(record.unwrap().refused.len(), 1);
+    let all = expected(&source, &commit, b"");
+    for server in [&server, &remote] {
+        assert_eq!(pages(&server.base_url, &commit, b"", 1).await?, all);
+        assert_eq!(pages(&server.base_url, &commit, b"", 9).await?, all);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sha256_repository_has_its_lists() -> TestResult {
+    let _places = PLACES.read().await;
+    let server = Server::start().await?;
+    let url = format!("{}/o/r?object_format=sha256", server.base_url);
+    let created = reqwest::Client::new().put(url).send().await?;
+    assert!(created.status().is_success(), "{}", created.status());
+    let remote = remote_host(&server).await?;
+    let source = tempfile::tempdir()?;
+    let source = source.path();
+    git_in(source, &["init", "-q", "--object-format=sha256"])?;
+    let files: [(&[u8], &str); 4] = [(b"a-b", "1"), (b"a.h", "22"), (b"a/b", ""), (b"a0", "4")];
+    let commit = commit_files(source, &files)?;
+    push(&server, "r", source, &commit)?;
+    let all = expected(source, &commit, b"");
+    let empty = ObjectId::empty_tree(gix_hash::Kind::Sha256).to_string();
+    let empty = git_in(source, &["commit-tree", "-m", "empty", &empty])?;
+    push(&server, "r", source, empty.trim())?;
+    for server in [&server, &remote] {
+        for n in [1, 2, 9] {
+            assert_eq!(pages(&server.base_url, &commit, b"", n).await?, all);
+        }
+        assert_eq!(page(&server.base_url, empty.trim()).await?.entries, []);
+        assert_eq!(get(&server.base_url, "r", UNKNOWN).await?.status, 400);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_page_is_not_in_the_memory_cache() -> TestResult {
+    let _places = PLACES.read().await;
+    let servers = both_sources().await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    let blob = git_bytes(&source, &["hash-object", "-w", "--stdin"], None, b"x");
+    let blob = String::from_utf8(blob)?;
+    let mut index = String::new();
+    for f in 0..10_001 {
+        let name = "n".repeat(60);
+        writeln!(index, "100644 {}\td{}/{name}{f:05}", blob.trim(), f % 100)?;
+    }
+    git_in(&source, &["read-tree", "--empty"])?;
+    let add = ["update-index", "--add", "--index-info"];
+    git_bytes(&source, &add, None, index.as_bytes());
+    let commit = commit_index(&source)?;
+    push(&servers[0], "r", &source, &commit)?;
+    let all = expected(&source, &commit, b"");
+    for server in &servers {
+        let cached = || server.state.caches.api_immutable.iter().count();
+        // Without `n`, a page has 10,000 entries.
+        let first = page(&server.base_url, &commit).await?;
+        assert_eq!(first.entries, all[..10_000]);
+        assert_eq!((first.cache_control.as_str(), cached()), (IMMUTABLE, 0));
+        page(&server.base_url, &format!("{commit}?n=100")).await?;
+        assert_eq!(cached(), 1);
+    }
+    Ok(())
+}
+
+/// The header of the last file is in the block cache, so its read ends first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_file_has_its_own_size() -> TestResult {
+    const BLOCK: usize = 1024 * 1024;
+    let _places = PLACES.read().await;
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let host = behind_link(&server).await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    commit_files(&source, &[])?;
+    for f in 0..6 {
+        // Without compression, each content fills more than one block of the pack.
+        let mut content = vec![0; 2 * BLOCK + f];
+        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut content)?;
+        std::fs::write(source.join(format!("f{f}")), content)?;
+    }
+    git_in(&source, &["add", "-A"])?;
+    let commit = commit_index(&source)?;
+    push(&server, "r", &source, &commit)?;
+    let all = expected(&source, &commit, b"");
+    let slow = FaultPlan {
+        delay_after: Some(Duration::from_millis(100)),
+        ..FaultPlan::default()
+    };
+    host.link.set(slow.with_only(&[".pack"]));
+    let last = BASE64_URL_SAFE_NO_PAD.encode("f4");
+    let list = page(&host.base_url, &format!("{commit}?after={last}")).await?;
+    assert_eq!(list.entries, all[5..]);
+    assert_eq!(page(&host.base_url, &commit).await?.entries, all);
     Ok(())
 }
 

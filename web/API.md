@@ -583,7 +583,7 @@ permission and changes nothing. The SDK has no method for it.
 - `{path}`: a directory. Without it, the list starts at the root. `/` at its
   start and end has no effect. Percent-encode each byte that a URL cannot have;
   the bytes do not have to be UTF-8.
-- `n`: 1 to 10,000 entries, default 1000. A smaller `n` reads fewer trees.
+- `n`: 1 to 10,000 entries, default 10,000. A smaller `n` reads fewer trees.
 - `after`: the `next` of the page before.
 - `timeout_seconds`: 1 to 60, default 10. It includes the sync of the packs.
 
@@ -629,8 +629,8 @@ plain text.
 | 400 | The commit ID, a parameter or a `%` sequence is not valid, or `after` is not below `{path}` |
 | 401, 403 | No read permission |
 | 404 | The repository, the commit or the directory does not exist. The text names which one. The path of a file is not a directory |
-| 500 | An object, a pack or an index is damaged or absent, a tree is not sorted, or a path has more than 8 KiB |
-| 503 | All 4 places that the callers of a process share are in use, the time is over, the host does not serve the repository, the store asks for a retry, or the packs changed during each of 3 attempts. `Retry-After: 15` |
+| 500 | An object, a pack or an index is damaged or absent, a tree is not sorted, a path has more than 8 KiB, or the entries of a directory and of the directories above it need more than 64 MiB of memory |
+| 503 | All 4 places that the callers of a process share are in use, the time is over, the store asks for a retry, or the packs changed during each of 3 attempts. `Retry-After: 15` |
 
 ### `GET /{owner}/{repo}/api/blob/{ref}/{path}[?raw]`
 

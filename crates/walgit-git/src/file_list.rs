@@ -17,6 +17,8 @@ use crate::stop::StopSignal;
 pub const MAX_PATH_BYTES: usize = 8 * 1024;
 /// One long directory name can occur in each path of a page.
 const MAX_PAGE_PATH_BYTES: usize = 8 * 1024 * 1024;
+/// A small pack can have many nested trees with many entries, and the walk keeps all of them.
+const MAX_OPEN_BYTES: usize = 64 * 1024 * 1024;
 const LOOK_AHEAD: usize = 32;
 
 /// Objects for a list. A source with slow reads can read many at the same time.
@@ -92,6 +94,8 @@ struct Entry {
 struct Frame {
     tree: ObjectId,
     entries: Vec<Entry>,
+    /// The memory of `entries`.
+    bytes: usize,
     next: usize,
     /// The trees before this position are warm.
     warm: usize,
@@ -122,7 +126,8 @@ pub fn list_files<O: ListObjects>(
     if !prefix.is_empty() {
         for name in request.directory.split(|b| *b == b'/') {
             stop.check()?;
-            tree = read_tree(objects, tree, &mut buffer)?
+            let (entries, _) = read_tree(objects, tree, &mut buffer, MAX_OPEN_BYTES)?;
+            tree = entries
                 .into_iter()
                 .find(|e| e.kind == EntryKind::Tree && e.name == name)
                 .ok_or(ListError::NoDirectory)?
@@ -148,8 +153,10 @@ fn walk<O: ListObjects>(
     let mut path_bytes = 0;
     // Trees that contain only trees can make a very large number of paths without a file.
     let mut without_files = HashSet::new();
+    let (entries, mut open_bytes) = read_tree(objects, tree, &mut buffer, MAX_OPEN_BYTES)?;
     let mut stack = vec![Frame {
-        entries: read_tree(objects, tree, &mut buffer)?,
+        entries,
+        bytes: open_bytes,
         tree,
         next: 0,
         warm: 0,
@@ -164,6 +171,7 @@ fn walk<O: ListObjects>(
             if complete && files.len() == frame.files_before {
                 without_files.insert(frame.tree);
             }
+            open_bytes -= frame.bytes;
             stack.pop();
             continue;
         };
@@ -203,8 +211,12 @@ fn walk<O: ListObjects>(
                 objects.warm(&trees);
             }
         }
+        let free = MAX_OPEN_BYTES - open_bytes;
+        let (entries, bytes) = read_tree(objects, id, &mut buffer, free)?;
+        open_bytes += bytes;
         stack.push(Frame {
-            entries: read_tree(objects, id, &mut buffer)?,
+            entries,
+            bytes,
             tree: id,
             next: 0,
             warm: 0,
@@ -247,15 +259,17 @@ fn look_ahead(
     trees
 }
 
-/// The entries of a tree, which must be strictly sorted: the pages need this sequence.
+/// The entries of a tree and their memory, which can be at most `free` bytes. The entries
+/// must be strictly sorted: the pages need this sequence.
 fn read_tree<O: Objects>(
     objects: &O,
     id: ObjectId,
     buffer: &mut Vec<u8>,
-) -> Result<Vec<Entry>, GitError> {
+    free: usize,
+) -> Result<(Vec<Entry>, usize), GitError> {
     // Git also accepts a repository without this object.
     if id.is_empty_tree() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let damaged = || GitError::InvalidInput(format!("tree {id} is damaged"));
     let data = find(objects, &id, buffer)?;
@@ -263,6 +277,7 @@ fn read_tree<O: Objects>(
         return Err(damaged());
     }
     let mut entries = Vec::new();
+    let mut bytes = 0;
     let mut last: Vec<u8> = Vec::new();
     for entry in TreeRefIter::from_bytes(data.data, id.kind()) {
         let entry = entry.map_err(|_| damaged())?;
@@ -276,13 +291,20 @@ fn read_tree<O: Objects>(
             return Err(damaged());
         }
         last = key;
+        bytes += size_of::<Entry>() + name.len();
+        if bytes > free {
+            let limit = MAX_OPEN_BYTES / (1024 * 1024);
+            let text = format!("tree {id} and the trees above it need more than {limit} MiB");
+            return Err(GitError::InvalidInput(text));
+        }
         entries.push(Entry {
             name,
             kind,
             id: entry.oid.to_owned(),
         });
     }
-    Ok(entries)
+    entries.shrink_to_fit();
+    Ok((entries, bytes))
 }
 
 fn add_sizes<O: ListObjects>(
@@ -505,6 +527,69 @@ mod tests {
         let page = list(&source, request(commit, 1, None)).await.unwrap();
         assert_eq!((page.files.len(), page.more), (0, false));
         assert_eq!(source.reads().0.len(), 40);
+    }
+
+    #[tokio::test]
+    async fn a_tree_that_a_page_skipped_is_listed_at_its_next_path() {
+        let mut source = Source::default();
+        let blob = source.blob("text");
+        let inner = source.tree(&[("100644", "f", blob)]);
+        let root = source.tree(&[("40000", "a", inner), ("40000", "b", inner)]);
+        let commit = source.commit(root);
+        let page = list(&Arc::new(source), request(commit, 9, Some("a/f"))).await;
+        assert_eq!(paths(&page.unwrap()), ["b/f"]);
+    }
+
+    /// Directories without a file, each with 700 long names. `nested` puts each one into the
+    /// next one.
+    fn wide_directories(source: &mut Source, count: usize, nested: bool) -> ObjectId {
+        let empty = ObjectId::empty_tree(HASH);
+        let mut directories: Vec<(String, ObjectId)> = Vec::new();
+        for d in 0..count {
+            let names: Vec<String> = (0..700).map(|n| format!("n{d:03}{n:0996}")).collect();
+            let inner = directories.last().filter(|_| nested);
+            let inner = inner.map(|(_, id)| ("40000", "a", *id));
+            let names = names.iter().map(|n| ("40000", n.as_str(), empty));
+            let entries: Vec<_> = inner.into_iter().chain(names).collect();
+            directories.push((format!("d{d:03}"), source.tree(&entries)));
+        }
+        if nested {
+            return directories.last().unwrap().1;
+        }
+        let entries = directories.iter().map(|(n, id)| ("40000", n.as_str(), *id));
+        source.tree(&entries.collect::<Vec<_>>())
+    }
+
+    #[tokio::test]
+    async fn the_open_directories_have_a_memory_limit() {
+        // Only the directories that are open at the same time count.
+        for (count, nested, fits) in [(60, true, true), (100, true, false), (100, false, true)] {
+            let mut source = Source::default();
+            let root = wide_directories(&mut source, count, nested);
+            let commit = source.commit(root);
+            let result = list(&Arc::new(source), request(commit, 1, None)).await;
+            if fits {
+                let page = result.unwrap();
+                assert_eq!((page.files.len(), page.more), (0, false), "{count}");
+            } else {
+                let Err(ListError::Git(GitError::InvalidInput(text))) = result else {
+                    panic!("{result:?}");
+                };
+                assert!(text.contains("64 MiB"), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_directory_can_have_100_000_files() {
+        let mut source = Source::default();
+        let blob = source.blob("text");
+        let names: Vec<String> = (0..100_000).map(|f| format!("file-{f:06}.txt")).collect();
+        let files: Vec<_> = names.iter().map(|n| ("100644", n.as_str(), blob)).collect();
+        let root = source.tree(&files);
+        let commit = source.commit(root);
+        let page = list(&Arc::new(source), request(commit, 200_000, None)).await;
+        assert_eq!(paths(&page.unwrap()), names);
     }
 
     #[tokio::test]
