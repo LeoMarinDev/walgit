@@ -30,6 +30,8 @@ pub const BLOCK_SIZE: u64 = 1024 * 1024;
 const MAX_DELTA_CHAIN: usize = 4096;
 /// The two sizes at the start of a delta have at most 10 bytes each.
 const DELTA_SIZES_BYTES: u64 = 20;
+/// The cache frees a removed object after its epoch and the next one end.
+const CACHE_FREE_STEPS: usize = 3;
 
 /// Process-wide cache of pack data blocks (all repos, all packs). Misses are
 /// single-flight per block (`moka::future::Cache::try_get_with`).
@@ -338,7 +340,19 @@ impl RemotePacks {
     /// Frees the decoded objects above the limit of their cache now. The cache alone does
     /// this at a later access.
     pub fn trim_decoded(&self) {
-        self.objects.run_pending_tasks();
+        for _ in 0..CACHE_FREE_STEPS {
+            self.objects.run_pending_tasks();
+        }
+    }
+
+    /// Keeps a decoded object. An object above the limit of the cache would leave it at once,
+    /// but its memory would stay for some time.
+    fn keep_decoded(&self, at: (usize, u64), object: &Arc<Obj>) {
+        let limit = self.objects.policy().max_capacity();
+        if limit.is_none_or(|limit| object.data.len() as u64 <= limit) {
+            self.objects.insert(at, object.clone());
+        }
+        self.objects_decoded.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The place of the base of a delta entry in pack `pi`.
@@ -411,8 +425,7 @@ impl RemotePacks {
                     kind,
                     data: Bytes::from(data),
                 });
-                self.objects.insert(cur, o.clone());
-                self.objects_decoded.fetch_add(1, Ordering::Relaxed);
+                self.keep_decoded(cur, &o);
                 break o;
             }
             chain.push((cur, data));
@@ -427,8 +440,7 @@ impl RemotePacks {
                 kind: base.kind,
                 data: Bytes::from(out),
             });
-            self.objects.insert(at, o.clone());
-            self.objects_decoded.fetch_add(1, Ordering::Relaxed);
+            self.keep_decoded(at, &o);
             base = o;
         }
         Ok((base, depth))
@@ -799,6 +811,32 @@ mod tests {
         assert!(!cache.cache.contains_key(&block("a", 0)));
         assert!(!cache.cache.contains_key(&block("a", 1)));
         assert!(cache.cache.contains_key(&block("b", 0)));
+    }
+
+    /// A cache frees a refused object only later, so a large object must not go into it.
+    #[test]
+    fn an_object_above_the_cache_limit_is_free_after_its_read() {
+        const LIMIT: usize = 1024;
+        let packs = RemotePacks {
+            store: Prefixed::new(Arc::new(walgit_store::memory::MemoryStore::new()), "r/"),
+            packs: Vec::new(),
+            blocks: BlockCache::new(0),
+            objects: moka::sync::Cache::new(LIMIT as u64),
+            hash: gix_hash::Kind::Sha1,
+            revision: 0,
+            objects_decoded: AtomicU64::new(0),
+            repo: "o/r".into(),
+        };
+        for (size, kept) in [(LIMIT, true), (LIMIT + 1, false)] {
+            let object = Arc::new(Obj {
+                kind: gix_object::Kind::Blob,
+                data: Bytes::from(vec![7; size]),
+            });
+            let memory = Arc::downgrade(&object);
+            packs.keep_decoded((0, size as u64), &object);
+            drop(object);
+            assert_eq!(memory.upgrade().is_some(), kept, "{size} bytes");
+        }
     }
 
     #[test]
