@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gix_hash::ObjectId;
 use tokio::runtime::Handle;
-use tokio::sync::OwnedRwLockReadGuard;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use walgit_git::reached::redundant;
 use walgit_git::{GitError, RefSnapshotData};
@@ -17,6 +17,42 @@ use crate::error::ApiError;
 
 /// A push between the sync and the read of the refs can name a pack that is not here.
 const MAX_SYNCS: usize = 3;
+
+/// The unit of the memory limit. A permit count of `u32` is then sufficient for 4 TiB.
+const UNIT_BYTES: u64 = 1024;
+
+/// The memory for the contents that all requests decode at the same time.
+///
+/// A reader takes one part and waits for no other limit while it holds it, so readers cannot
+/// block each other for ever.
+pub struct DecodeMemory {
+    units: Arc<Semaphore>,
+    limit: u32,
+}
+
+/// The size of a part that the limit can give.
+pub(crate) struct PartSize(u32);
+
+impl DecodeMemory {
+    pub(crate) fn new(bytes: u64) -> Self {
+        let limit = u32::try_from(bytes / UNIT_BYTES).unwrap_or(u32::MAX);
+        let units = Arc::new(Semaphore::new(limit as usize));
+        Self { units, limit }
+    }
+
+    /// `None` if `cost` is above the complete limit, so that no wait can help.
+    pub(crate) fn part(&self, cost: u64) -> Option<PartSize> {
+        let units = u32::try_from(cost.div_ceil(UNIT_BYTES)).ok()?;
+        (units <= self.limit).then_some(PartSize(units))
+    }
+
+    /// Waits for a part. The caller must have a time limit. Blocking work can outlive its
+    /// request, so it owns its part.
+    pub(crate) async fn take(&self, part: PartSize) -> Result<OwnedSemaphorePermit, ApiError> {
+        let taken = self.units.clone().acquire_many_owned(part.0).await;
+        taken.map_err(|e| ApiError::Internal(format!("decode memory: {e}")))
+    }
+}
 
 pub(crate) enum ReadError {
     /// The time limit of the request.
@@ -147,5 +183,21 @@ impl gix_object::FindHeader for RemoteObjects {
     ) -> Result<Option<gix_object::Header>, gix_object::find::Error> {
         let header = self.wait(self.packs.header(id))?;
         Ok(header.map(|(kind, size)| gix_object::Header { kind, size }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_can_have_the_complete_limit_but_no_more() {
+        let memory = DecodeMemory::new(4 * UNIT_BYTES);
+        for (cost, units) in [(0, 0), (1, 1), (UNIT_BYTES, 1), (4 * UNIT_BYTES, 4)] {
+            assert_eq!(memory.part(cost).unwrap().0, units);
+        }
+        for cost in [4 * UNIT_BYTES + 1, u64::MAX] {
+            assert!(memory.part(cost).is_none());
+        }
     }
 }

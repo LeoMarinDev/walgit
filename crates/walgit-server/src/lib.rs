@@ -131,6 +131,8 @@ pub struct AppState {
     pub fetches: tokio::sync::Semaphore,
     /// Places for requests that mark unused contents. A long one must not hold back a fetch.
     pub marks: tokio::sync::Semaphore,
+    /// Memory for the contents that all reads decode at the same time.
+    pub decode_memory: object_reads::DecodeMemory,
     /// `[policy] baseline`, parsed at startup: judged before every repository's own
     /// `policy.json` (`docs/POLICY.md`). In memory, so it costs a push no store request.
     pub policy_baseline: Option<policy::RepoPolicy>,
@@ -167,6 +169,7 @@ impl AppState {
         if let Err(e) = clear_leftovers(&evicted_dir, walgit_wal::EVICTED_PREFIX).await {
             tracing::warn!(error = %e, dir = %evicted_dir.display(), "old evicted repositories stay");
         }
+        let decode_memory = object_reads::DecodeMemory::new(cfg.server.max_decode_bytes.as_u64());
         let registry = walgit_wal::Registry::new(store.clone(), cfg.clone());
         let bridge = bridge::Bridge::new(&cfg, registry.clone());
         let metrics_handle = metrics::install()?;
@@ -199,6 +202,7 @@ impl AppState {
             tls,
             fetches: tokio::sync::Semaphore::new(content_fetch::MAX_FETCHES),
             marks: tokio::sync::Semaphore::new(unused_contents::MAX_REQUESTS),
+            decode_memory,
             policy_baseline,
         });
         if let Some(reads) = state.registry.take_failed_reads() {

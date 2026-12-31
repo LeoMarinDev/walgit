@@ -40,6 +40,10 @@ pub struct Config {
     pub contents: ContentsConfig,
 }
 
+/// Each content of `POST .../api/blobs` without a delta stays readable: it has at most 16 MiB,
+/// and the read of a loose object holds it two times.
+const MIN_DECODE_BYTES: ByteSize = ByteSize::mib(32);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ServerConfig {
@@ -70,6 +74,11 @@ pub struct ServerConfig {
     pub drain_timeout: Duration,
     /// Max size of a single pushed pack accepted over HTTP.
     pub max_push_bytes: ByteSize,
+    /// Memory for the contents that `POST .../api/blobs` and `GET .../api/blob` decode at the
+    /// same time, for all requests of this server. A small content can need much more than its
+    /// size, because its pack can store it as a delta of a large object. A read waits for its
+    /// part. A content that needs more than the complete limit is not readable there.
+    pub max_decode_bytes: ByteSize,
     /// Roles this instance performs. a serverless host: fronts get `["serve"]`, the
     /// single maintenance instance `["maintain"]` (checkpoint / compact
     /// loops over every repo; `compact` is its sub-role). Empty = all.
@@ -877,6 +886,7 @@ impl Default for ServerConfig {
             request_timeout: Duration::from_hours(1),
             drain_timeout: Duration::from_secs(20),
             max_push_bytes: ByteSize::gib(64),
+            max_decode_bytes: ByteSize::mib(512),
             roles: vec![],
             auth: AuthConfig::default(),
             public_url: None,
@@ -1160,6 +1170,10 @@ impl Config {
         anyhow::ensure!(
             (1..=64).contains(&self.packfile_uri.max_uris_per_fetch),
             "packfile_uri.max_uris_per_fetch must be 1..=64"
+        );
+        anyhow::ensure!(
+            self.server.max_decode_bytes >= MIN_DECODE_BYTES,
+            "server.max_decode_bytes must be 32MiB or more"
         );
         self.content_fetch.validate()?;
         self.contents.validate()?;

@@ -1035,7 +1035,9 @@ changes nothing. The SDK has no method for it.
 - `blobs`: 1 to 1000 full lowercase object IDs. A repeated ID gives one result, at
   its first position.
 - `max_blob_bytes`: 1 to 16,777,216 (16 MiB), which is also the default.
-- `timeout_seconds`: 1 to 60, default 10. It includes the sync of the packs.
+- `timeout_seconds`: 1 to 60, default 10. It starts when the server has the complete
+  body, and it includes the sync of the packs. Only `server.request_timeout` limits
+  the time for the body.
 - The body has at most 1 MiB. An unknown field gives `400`.
 
 The answer is `application/octet-stream`. It has one result for each ID, in the
@@ -1056,6 +1058,7 @@ hello
 | `absent` | | The repository does not have this object |
 | `refused` | `size`, `reason` (`too_large`, `binary`) | `[contents]` of the settings refused this content |
 | `too_large` | `size` | The content is larger than `max_blob_bytes` |
+| `too_costly` | `size` | The repository has the content, but its read needs more memory than `server.max_decode_bytes`. A repeat gives the same result |
 | `not_a_blob` | | The ID names a commit, a tree or a tag |
 | `not_sent` | `reason` (`bytes`, `time`) | No statement about the object. Send the ID again |
 
@@ -1070,11 +1073,15 @@ hello
   IDs always makes progress.
 - `absent` and `refused` are correct for the state at the start of the read. A
   later push or fetch can bring the content.
-- `too_large` and `not_a_blob` come from the header of the object. The server does
-  not load the object, so it does not compare it with its ID.
+- `too_large`, `too_costly` and `not_a_blob` come from the headers of the object. The
+  server does not load the object, so it does not compare it with its ID.
+- A small content can be `too_costly`: a pack can store it as a delta of a large
+  object, and the read needs both. A content below the limit can wait for the
+  memory of other reads, until the time limit.
 - The answer is `no-store` and has no compression. A caller can keep an `ok`
   content by its ID, because the ID names exactly these bytes.
-- A client that reads slowly loses its answer 5 minutes after the time limit.
+- A client that reads slowly loses its answer 5 minutes after the time limit. It
+  keeps its place until then.
 
 An error before the first result is plain text:
 

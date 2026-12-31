@@ -629,6 +629,187 @@ async fn a_push_between_the_sync_and_the_manifest() -> TestResult {
     Ok(())
 }
 
+/// The most memory for the decode of contents that the configuration permits to be the limit.
+fn small_memory(cfg: &mut Config) {
+    cfg.server.max_decode_bytes = bytesize::ByteSize::mib(32);
+}
+
+/// Packs a base of `base_len` bytes and `content`, which starts as the base does. The pack has
+/// the content as a delta, so its read needs the base.
+fn pack_delta(
+    source: &Path,
+    base_len: usize,
+    content: &[u8],
+) -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf, String)> {
+    let base: Vec<u8> = noise(9, 64 * 1024)
+        .into_iter()
+        .cycle()
+        .take(base_len)
+        .collect();
+    let ids = commit_files(source, &[("base", &base), ("content", content)])?;
+    let (dir, pack) = pack(source, &[&ids[0], &ids[1]])?;
+    let list = git_in(source, &["verify-pack", "-v", pack.to_str().unwrap()])?;
+    let line = list.lines().find(|line| line.starts_with(&ids[1])).unwrap();
+    // An entry with a delta has 7 fields. The last two are its depth and its base.
+    assert!(line.ends_with(&format!(" 1 {}", ids[0])), "{line}");
+    Ok((dir, pack, ids[1].clone()))
+}
+
+/// A small content can need much memory. This is a final result, and it ends no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_content_above_the_memory_limit_is_too_costly() -> TestResult {
+    let _places = PLACES.lock().await;
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    let content = noise(9, 64 * 1024);
+    // Another source, because a push of its history could add a copy that costs less.
+    let other = TestRepo::synthetic(1, 1)?;
+    let (_dir, pack, id) = pack_delta(&other, 40 * MIB, &content.repeat(32))?;
+    let handle = open(&server.state).await?;
+    add_pack(&handle, &pack).await?;
+    let largest = [1, 2].map(|seed| noise(seed, 16 * MIB));
+    let files: [(&str, &[u8]); 4] = [
+        ("a", &largest[0]),
+        ("b", &largest[1]),
+        ("empty", b""),
+        ("small", b"1"),
+    ];
+    let mut ids = commit_files(&source, &files)?;
+    push(&server, "r", &source, MAIN)?;
+    ids.insert(3, id.clone());
+    let costly = json!({"id": id, "status": "too_costly", "size": 2 * MIB});
+    // Exactly 32 MiB of contents fit into an answer.
+    let expected = [
+        ok(&ids[0], &largest[0]),
+        ok(&ids[1], &largest[1]),
+        ok(&ids[2], b""),
+        (costly.clone(), Vec::new()),
+        not_sent(&ids[4], "bytes"),
+    ];
+    let next = [(costly, Vec::new()), ok(&ids[4], b"1"), absent(UNKNOWN)];
+    for source in [|_: &mut Config| {}, remote] {
+        let limited = server.start_sibling_with(|cfg| {
+            source(cfg);
+            small_memory(cfg);
+        });
+        let limited = limited.await?;
+        check(&read(&limited.base_url, &blobs(&ids)).await?, &expected);
+        let again = [ids[3].as_str(), ids[4].as_str(), UNKNOWN];
+        check(&read(&limited.base_url, &blobs(&again)).await?, &next);
+        // The default limit is sufficient for the same content.
+        let host = server.start_sibling_with(source).await?;
+        let found = read(&host.base_url, &blobs(&[&id])).await?;
+        check(&found, &[ok(&id, &content.repeat(32))]);
+    }
+    Ok(())
+}
+
+/// The server reads only the start of a delta for its size, so damage after the start changes
+/// no `too_large`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_delta_in_the_store_is_an_error() -> TestResult {
+    let _places = PLACES.lock().await;
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    let mut content = noise(9, 64 * 1024);
+    content.extend(noise(2, 30_000));
+    let (_dir, pack, id) = pack_delta(&source, 300_000, &content)?;
+    let handle = open(&server.state).await?;
+    add_pack(&handle, &pack).await?;
+    let mut keys = server.store.list("", None);
+    let mut stored = Vec::new();
+    while let Some(entry) = keys.next().await {
+        stored.push(entry?.key);
+    }
+    let key = stored.iter().find(|key| key.contains(".pack")).unwrap();
+    let list = git_in(&source, &["verify-pack", "-v", pack.to_str().unwrap()])?;
+    let line = list.lines().find(|line| line.starts_with(&id)).unwrap();
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let (size, offset): (usize, usize) = (fields[3].parse()?, fields[4].parse()?);
+    let (_, bytes) = server.store.get_bytes(key).await?.unwrap();
+    let mut bytes = bytes.to_vec();
+    for byte in &mut bytes[offset + size / 2..offset + size] {
+        *byte ^= 0xff;
+    }
+    server.store.delete(key, None).await?;
+    server
+        .store
+        .put_bytes(key, bytes, walgit_store::PutMode::Overwrite)
+        .await?;
+
+    let host = server.start_sibling_with(remote).await?;
+    let mut body = blobs(&[&id]);
+    let answer = refusal(send(&host.base_url, "r", &body).await?).await?;
+    assert_eq!(answer.0, 500, "{}", answer.2);
+    body["max_blob_bytes"] = json!(1);
+    let line = json!({"id": id, "status": "too_large", "size": content.len()});
+    check(&read(&host.base_url, &body).await?, &[(line, Vec::new())]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sha256_repository_has_the_same_results() -> TestResult {
+    let _places = PLACES.lock().await;
+    let server = Server::start().await?;
+    let url = format!("{}/o/r?object_format=sha256", server.base_url);
+    let created = reqwest::Client::new().put(url).send().await?;
+    assert!(created.status().is_success(), "{}", created.status());
+    let source = tempfile::tempdir()?;
+    git_in(source.path(), &["init", "-q", "--object-format=sha256"])?;
+    let large = noise(1, 200_000);
+    let ids = commit_files(source.path(), &[("a", &large), ("b", b"1")])?;
+    push(&server, "r", source.path(), MAIN)?;
+    let unknown = "ab".repeat(32);
+    let other = server.start_sibling_with(remote).await?;
+    let tree = rev(source.path(), "HEAD^{tree}")?;
+    // The last ID has the other object format.
+    let body = blobs(&[&ids[0], &unknown, &ids[1], &tree, UNKNOWN]);
+    let expected = [
+        ok(&ids[0], &large),
+        absent(&unknown),
+        ok(&ids[1], b"1"),
+        (json!({"id": tree, "status": "not_a_blob"}), Vec::new()),
+        absent(UNKNOWN),
+    ];
+    for host in [&server, &other] {
+        check(&read(&host.base_url, &body).await?, &expected);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_is_complete_with_http2() -> TestResult {
+    use http_body_util::BodyExt as _;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let _places = PLACES.lock().await;
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    let (ids, expected) = commit_many(&source)?;
+    push(&server, "r", &source, MAIN)?;
+    let address = server.base_url.strip_prefix("http://").unwrap();
+    let stream = tokio::net::TcpStream::connect(address).await?;
+    let handshake =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream));
+    let (mut client, connection) = handshake.await?;
+    let connection = tokio::spawn(connection);
+    let request = hyper::Request::post(format!("{}/o/r/api/blobs", server.base_url))
+        .body(blobs(&ids).to_string())?;
+    let response = client.send_request(request).await?;
+    assert_eq!(response.version(), hyper::Version::HTTP_2);
+    assert_eq!(response.status(), 200);
+    let body = response.into_body().collect().await?.to_bytes();
+    let (results, complete) = parse(&body);
+    assert!(complete);
+    check(&results, &expected);
+    drop(client);
+    connection.await??;
+    Ok(())
+}
+
 /// Changes the entry of an object in the local pack that has it.
 fn damage(repo: &Path, id: &str, change: impl Fn(&mut [u8])) -> TestResult {
     for entry in std::fs::read_dir(repo.join("objects/pack"))? {

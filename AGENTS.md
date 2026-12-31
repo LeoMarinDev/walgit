@@ -986,9 +986,15 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   - **Progress.** The first result is ready before the status line, and the first content always fits. A caller that
     repeats the `not_sent` IDs thus gets each content.
   - **Memory.** An answer holds one content and a few parts of 64 KiB, and it waits for the client. The header gives
-    the size, so a content above the limit is not loaded. A delta base can be larger than its content.
+    the size, so a content above the limit is not loaded.
+  - **Decode limit.** A delta base can be much larger than its content: a pack of 511 KB stopped a server with 2 GB.
+    All reads of a process thus share `server.max_decode_bytes`. The headers of the delta chain give the cost before
+    the read. Local packs: two times the largest object, plus the deltas. Remote packs: the base, plus each delta and
+    its result. A read takes one part, waits for no other limit while it has it, and gives it back before the send.
+    `too_costly` is final: the content needs more than the complete limit, so a repeat cannot help.
   - **Places.** 4 reads run at the same time on a host, with their own places. A full host gives 503 immediately. A
-    client that reads slowly loses its answer 5 minutes after the time limit, so it cannot keep a place.
+    client that reads slowly loses its answer 5 minutes after the time limit. Until then it keeps its place, and it
+    can start again. 4 slow clients can thus keep all places.
   - **No compression.** The route is outside the layer for web answers, whose predicate accepts this content type.
   - **Rejected.** JSON with base64: one third more bytes, and the server must hold a complete content as text.
 

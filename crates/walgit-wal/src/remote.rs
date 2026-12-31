@@ -28,6 +28,8 @@ pub const BLOCK_SIZE: u64 = 1024 * 1024;
 /// The most deltas between an object and its base, for a read of the size and of
 /// the content.
 const MAX_DELTA_CHAIN: usize = 4096;
+/// The two sizes at the start of a delta have at most 10 bytes each.
+const DELTA_SIZES_BYTES: u64 = 20;
 
 /// Process-wide cache of pack data blocks (all repos, all packs). Misses are
 /// single-flight per block (`moka::future::Cache::try_get_with`).
@@ -285,8 +287,8 @@ impl RemotePacks {
         Ok(found)
     }
 
-    /// Kind + decompressed size without materializing the object (deltas are
-    /// inflated, bases are not).
+    /// Kind + decompressed size without materializing the object: of a delta, only its
+    /// first bytes are inflated.
     pub async fn header(
         &self,
         oid: &gix_hash::oid,
@@ -300,34 +302,72 @@ impl RemotePacks {
             if let Some(o) = self.objects.get(&cur) {
                 return Ok(Some((o.kind, size.unwrap_or(o.data.len() as u64))));
             }
-            let (entry, _) = self.read_entry_header(cur.0, cur.1).await?;
-            match entry.header {
-                Header::Blob | Header::Tree | Header::Commit | Header::Tag => {
-                    let kind = entry
-                        .header
-                        .as_kind()
-                        .ok_or_else(|| WalError::Corrupt("expected base object kind".into()))?;
-                    return Ok(Some((kind, size.unwrap_or(entry.decompressed_size))));
-                }
-                Header::OfsDelta { base_distance } => {
-                    if size.is_none() {
-                        let delta = self.inflate(cur.0, &entry).await?;
-                        size = Some(delta_result_size(&delta)?);
-                    }
-                    cur = (cur.0, entry.pack_offset() - base_distance);
-                }
-                Header::RefDelta { base_id } => {
-                    if size.is_none() {
-                        let delta = self.inflate(cur.0, &entry).await?;
-                        size = Some(delta_result_size(&delta)?);
-                    }
-                    cur = self.locate(&base_id).ok_or_else(|| {
-                        WalError::Corrupt(format!("ref-delta base {base_id} missing from pack set"))
-                    })?;
-                }
+            let (entry, head) = self.read_entry_header(cur.0, cur.1).await?;
+            if let Some(kind) = entry.header.as_kind() {
+                return Ok(Some((kind, size.unwrap_or(entry.decompressed_size))));
             }
+            if size.is_none() {
+                size = Some(self.delta_result_size(cur.0, &entry, head).await?);
+            }
+            cur = self.delta_base(cur.0, &entry)?;
         }
         Err(WalError::Corrupt("delta chain too deep".into()))
+    }
+
+    /// The most bytes that [`Self::find`] decodes for this object: the base, each delta and
+    /// the result of each delta. It counts a cached object too, which can leave the cache
+    /// before the read.
+    pub async fn decode_cost(&self, oid: &gix_hash::oid) -> Result<Option<u64>, WalError> {
+        let Some(mut cur) = self.locate(oid) else {
+            return Ok(None);
+        };
+        let mut cost = 0u64;
+        for _ in 0..=MAX_DELTA_CHAIN {
+            let (entry, head) = self.read_entry_header(cur.0, cur.1).await?;
+            cost = cost.saturating_add(entry.decompressed_size);
+            if entry.header.as_kind().is_some() {
+                return Ok(Some(cost));
+            }
+            let result = self.delta_result_size(cur.0, &entry, head).await?;
+            cost = cost.saturating_add(result);
+            cur = self.delta_base(cur.0, &entry)?;
+        }
+        Err(WalError::Corrupt("delta chain too deep".into()))
+    }
+
+    /// Frees the decoded objects above the limit of their cache now. The cache alone does
+    /// this at a later access.
+    pub fn trim_decoded(&self) {
+        self.objects.run_pending_tasks();
+    }
+
+    /// The place of the base of a delta entry in pack `pi`.
+    fn delta_base(
+        &self,
+        pi: usize,
+        entry: &gix_pack::data::Entry,
+    ) -> Result<(usize, u64), WalError> {
+        match entry.header {
+            Header::OfsDelta { base_distance } => entry
+                .checked_base_pack_offset(base_distance)
+                .map(|offset| (pi, offset))
+                .ok_or_else(|| WalError::Corrupt("ofs-delta base outside its pack".into())),
+            Header::RefDelta { base_id } => self.locate(&base_id).ok_or_else(|| {
+                WalError::Corrupt(format!("ref-delta base {base_id} missing from pack set"))
+            }),
+            _ => Err(WalError::Corrupt("expected a delta entry".into())),
+        }
+    }
+
+    async fn delta_result_size(
+        &self,
+        pi: usize,
+        entry: &gix_pack::data::Entry,
+        head: Bytes,
+    ) -> Result<u64, WalError> {
+        let bytes = entry.decompressed_size.min(DELTA_SIZES_BYTES);
+        let start = self.inflate_with_head(pi, entry, head, bytes).await?;
+        delta_result_size(&start)
     }
 
     /// Read and decode one object (delta chains resolved, cached).
@@ -364,31 +404,19 @@ impl RemotePacks {
                 return Err(WalError::Corrupt("delta chain too deep".into()));
             }
             let (entry, head) = self.read_entry_header(cur.0, cur.1).await?;
-            let data = self.inflate_with_head(cur.0, &entry, head).await?;
-            match entry.header {
-                Header::Blob | Header::Tree | Header::Commit | Header::Tag => {
-                    let o = Arc::new(Obj {
-                        kind: entry
-                            .header
-                            .as_kind()
-                            .ok_or_else(|| WalError::Corrupt("expected base object kind".into()))?,
-                        data: Bytes::from(data),
-                    });
-                    self.objects.insert(cur, o.clone());
-                    self.objects_decoded.fetch_add(1, Ordering::Relaxed);
-                    break o;
-                }
-                Header::OfsDelta { base_distance } => {
-                    chain.push((cur, data));
-                    cur = (cur.0, entry.pack_offset() - base_distance);
-                }
-                Header::RefDelta { base_id } => {
-                    chain.push((cur, data));
-                    cur = self.locate(&base_id).ok_or_else(|| {
-                        WalError::Corrupt(format!("ref-delta base {base_id} missing from pack set"))
-                    })?;
-                }
+            let size = entry.decompressed_size;
+            let data = self.inflate_with_head(cur.0, &entry, head, size).await?;
+            if let Some(kind) = entry.header.as_kind() {
+                let o = Arc::new(Obj {
+                    kind,
+                    data: Bytes::from(data),
+                });
+                self.objects.insert(cur, o.clone());
+                self.objects_decoded.fetch_add(1, Ordering::Relaxed);
+                break o;
             }
+            chain.push((cur, data));
+            cur = self.delta_base(cur.0, &entry)?;
         };
         let mut base = base;
         let depth = chain.len();
@@ -467,12 +495,7 @@ impl RemotePacks {
         Ok((entry, head))
     }
 
-    async fn inflate(&self, pi: usize, entry: &gix_pack::data::Entry) -> Result<Vec<u8>, WalError> {
-        let head = self.read_at(pi, entry.pack_offset(), 64).await?;
-        self.inflate_with_head(pi, entry, head).await
-    }
-
-    /// Inflate the entry's compressed payload, pulling blocks as zlib asks for
+    /// Inflate the first `bytes` of the entry's compressed payload, pulling blocks as zlib asks for
     /// more input. The compressed length is unknown (no `.rev`), so blocks that
     /// plausibly cover it (decompressed size is an upper bound for nearly all
     /// git content) are requested concurrently up front.
@@ -481,21 +504,20 @@ impl RemotePacks {
         pi: usize,
         entry: &gix_pack::data::Entry,
         head: Bytes,
+        bytes: u64,
     ) -> Result<Vec<u8>, WalError> {
         use flate2::{Decompress, FlushDecompress, Status};
         let p = &self
             .packs
             .get(pi)
             .ok_or_else(|| WalError::Corrupt("pack index out of bounds".into()))?;
-        let size = usize::try_from(entry.decompressed_size)
-            .map_err(|e| WalError::Corrupt(e.to_string()))?;
+        let size = usize::try_from(bytes).map_err(|e| WalError::Corrupt(e.to_string()))?;
         let data_off = entry.data_offset;
         let header_len = usize::try_from(data_off - entry.pack_offset())
             .map_err(|e| WalError::Corrupt(e.to_string()))?;
         // Prefetch: blocks from data_off through data_off + size (+ slack), bounded.
         {
-            let guess_end =
-                (data_off + entry.decompressed_size.min(64 * BLOCK_SIZE) + 64).min(p.size);
+            let guess_end = (data_off + bytes.min(64 * BLOCK_SIZE) + 64).min(p.size);
             if guess_end > data_off {
                 let first = data_off / BLOCK_SIZE;
                 let last = (guess_end - 1) / BLOCK_SIZE;
@@ -635,6 +657,9 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, &'static str> {
             let end = ofs.checked_add(size).ok_or("delta copy overflow")?;
             if end > base.len() as u64 {
                 return Err("delta copy out of base bounds");
+            }
+            if size > res_size.saturating_sub(out.len() as u64) {
+                return Err("delta result size mismatch");
             }
             let start = usize::try_from(ofs).map_err(|_| "delta copy offset too large")?;
             let end = usize::try_from(end).map_err(|_| "delta copy end too large")?;
@@ -789,5 +814,17 @@ mod tests {
         d.extend([0x91, 5, 7]); // copy ofs=5 size=7
         let out = apply_delta(base, &d).unwrap();
         assert_eq!(out, b"hello!! world,");
+    }
+
+    /// A few bytes can copy the base many times, so the result must stop at its size.
+    #[test]
+    fn a_delta_does_not_grow_above_its_result_size() {
+        let mut delta = vec![4, 4];
+        delta.extend([0x90, 4]);
+        assert_eq!(apply_delta(b"base", &delta).unwrap(), b"base");
+        // The last command is not complete. An error for the size thus comes from the copy.
+        delta.extend([0x90, 4, 0x90]);
+        let error = apply_delta(b"base", &delta).unwrap_err();
+        assert_eq!(error, "delta result size mismatch");
     }
 }

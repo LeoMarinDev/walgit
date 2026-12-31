@@ -19,19 +19,23 @@ use axum::routing::post;
 use bytes::Bytes;
 use futures::Stream;
 use gix_hash::ObjectId;
-use gix_object::{Find, FindHeader, Kind};
+use gix_object::{FindHeader, Kind};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, timeout_at};
+use walgit_git::pack_contents::{Copy, PackContents};
 use walgit_git::reached::{LocalObjects, verify};
-use walgit_git::{GitError, RepoId};
+use walgit_git::{GitError, LocalRepo, RepoId};
+use walgit_proto::v1::PackRef;
 use walgit_wal::remote::RemotePacks;
 use walgit_wal::{AbsentRecord, ObjectAccess, WalError};
 
 use crate::AppState;
 use crate::error::ApiError;
-use crate::object_reads::{ReadError, SyncedPacks, git_error, synced_packs};
+use crate::object_reads::{
+    DecodeMemory, PartSize, ReadError, SyncedPacks, git_error, synced_packs,
+};
 use crate::web::api::REPO_API_BASES;
 
 const MAX_BODY: usize = 1024 * 1024;
@@ -47,7 +51,8 @@ const PARTS_WAITING: usize = 4;
 /// else keep its place.
 const SEND_TIME: Duration = Duration::from_mins(5);
 
-/// A read holds a complete content in memory, so all callers share one limit.
+/// A read holds a complete content in memory during its send, so all callers share one limit.
+/// [`DecodeMemory`] is the limit for the work before the send.
 static READS: Semaphore = Semaphore::const_new(MAX_READS);
 
 // The first content always fits into an answer, so a caller that repeats the `not_sent` IDs
@@ -146,7 +151,8 @@ async fn many_blobs(
     }
     let started = Instant::now();
     let repo = format!("{owner}/{name}");
-    match start(&st, &owner, &name, body).await {
+    let mut requested = 0;
+    match start(&st, &owner, &name, body, &mut requested).await {
         Ok((first, parts)) => {
             let answer = Answer {
                 first: Some(first),
@@ -154,6 +160,7 @@ async fn many_blobs(
                 ended: false,
                 log: AnswerLog {
                     repo,
+                    requested,
                     started,
                     results: HashMap::new(),
                     bytes: 0,
@@ -170,6 +177,7 @@ async fn many_blobs(
             let response = e.into_response();
             tracing::info!(
                 repo,
+                ids = requested,
                 status = response.status().as_u16(),
                 elapsed_ms = millis(started),
                 "many blobs"
@@ -191,9 +199,11 @@ struct Wanted {
     deadline: Instant,
 }
 
-fn wanted(body: &[u8]) -> Result<Wanted, CallError> {
+/// `requested` gets the number of IDs in the request, also if the request has an error.
+fn wanted(body: &[u8], requested: &mut usize) -> Result<Wanted, CallError> {
     let req: BlobsRequest =
         serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    *requested = req.blobs.len();
     if req.blobs.len() > MAX_IDS {
         return Err(CallError::TooLarge("more than 1000 blobs"));
     }
@@ -231,15 +241,16 @@ fn wanted(body: &[u8]) -> Result<Wanted, CallError> {
 /// Gives the first part of the answer and the receiver of the others. The first result is
 /// ready then, so each error before it still gets its status.
 async fn start(
-    st: &AppState,
+    st: &Arc<AppState>,
     owner: &str,
     name: &str,
     body: Body,
+    requested: &mut usize,
 ) -> Result<(Part, mpsc::Receiver<Item>), CallError> {
     let bytes = axum::body::to_bytes(body, MAX_BODY)
         .await
         .map_err(|_| CallError::TooLarge("the body is larger than 1 MiB"))?;
-    let wanted = wanted(&bytes)?;
+    let wanted = wanted(&bytes, requested)?;
     let id = RepoId::new(owner, name).map_err(|_| ApiError::NotFound("repository".into()))?;
     if !st.cfg.placement.serves(id.owner(), id.name()) {
         metrics::counter!("walgit_not_served_here_total", "service" => "blobs").increment(1);
@@ -259,6 +270,7 @@ async fn start(
         })?;
         let (tx, mut parts) = mpsc::channel(PARTS_WAITING);
         let local = handle.local().clone();
+        let state = st.clone();
         let output = Output {
             tx,
             runtime: Handle::current(),
@@ -275,8 +287,7 @@ async fn start(
                 // The read can outlive the request, so it owns the pin and the place.
                 let _owned = (pin, place);
                 let source = match access {
-                    ObjectAccess::Local => LocalObjects::new(&local, &manifest.packs)
-                        .map(|objects| Source::Local(Box::new(objects))),
+                    ObjectAccess::Local => Source::local(&local, &manifest.packs),
                     ObjectAccess::Remote(packs) => Ok(Source::Remote(packs)),
                 };
                 source
@@ -287,6 +298,7 @@ async fn start(
                             hash: local.object_format().kind(),
                             record: record.as_deref(),
                             wanted: &wanted,
+                            memory: &state.decode_memory,
                             output: &output,
                         };
                         producer.run()
@@ -366,8 +378,28 @@ fn json_line(value: &impl Serialize) -> Result<Bytes, Stopped> {
 }
 
 enum Source<'a> {
-    Local(Box<LocalObjects<'a>>),
+    Local {
+        /// Proves that an object is absent.
+        objects: Box<LocalObjects<'a>>,
+        contents: PackContents,
+    },
     Remote(Arc<RemotePacks>),
+}
+
+impl<'a> Source<'a> {
+    fn local(repo: &'a LocalRepo, packs: &'a [PackRef]) -> Result<Self, GitError> {
+        Ok(Source::Local {
+            objects: Box::new(LocalObjects::new(repo, packs)?),
+            contents: PackContents::open(repo)?,
+        })
+    }
+}
+
+/// A present content before its read.
+struct Found {
+    /// The copy that the read decodes. `None` for the store, which has one copy.
+    copy: Option<Copy>,
+    cost: u64,
 }
 
 /// Reads the contents on a blocking thread. It holds one content at a time.
@@ -376,6 +408,7 @@ struct Producer<'a> {
     hash: gix_hash::Kind,
     record: Option<&'a AbsentRecord>,
     wanted: &'a Wanted,
+    memory: &'a DecodeMemory,
     output: &'a Output,
 }
 
@@ -383,11 +416,10 @@ impl Producer<'_> {
     /// Gives the number of results.
     fn run(&self) -> Result<usize, Stopped> {
         let mut sent = 0;
-        let mut buffer = Vec::new();
         let mut not_sent = None;
         for (i, id) in self.wanted.ids.iter().enumerate() {
             if not_sent.is_none() {
-                not_sent = match self.result(id, &mut sent, &mut buffer) {
+                not_sent = match self.result(id, &mut sent) {
                     Ok(reason) => reason,
                     // The first result is never `not_sent`, so each answer has progress.
                     Err(Stopped::Failed(ReadError::Time)) if i > 0 => Some("time"),
@@ -402,12 +434,7 @@ impl Producer<'_> {
     }
 
     /// Sends one result, or gives the reason why it and all later ones are not sent.
-    fn result(
-        &self,
-        id: &ObjectId,
-        sent: &mut u64,
-        buffer: &mut Vec<u8>,
-    ) -> Result<Option<&'static str>, Stopped> {
+    fn result(&self, id: &ObjectId, sent: &mut u64) -> Result<Option<&'static str>, Stopped> {
         if Instant::now() >= self.wanted.deadline {
             return Err(Stopped::Failed(ReadError::Time));
         }
@@ -425,12 +452,17 @@ impl Producer<'_> {
             Some((Kind::Blob, size)) if size > self.wanted.max_blob_bytes => {
                 line(id, "too_large", Some(size), None)
             }
-            Some((Kind::Blob, size)) if *sent + size > MAX_ANSWER_BYTES => {
-                return Ok(Some("bytes"));
-            }
-            Some((Kind::Blob, _)) => {
-                *sent += self.content(id, buffer)?;
-                return Ok(None);
+            Some((Kind::Blob, size)) => {
+                let found = self.locate(id)?;
+                match self.memory.part(found.cost) {
+                    // Before the check of the answer size: a repeat of the request cannot help.
+                    None => line(id, "too_costly", Some(size), None),
+                    Some(_) if *sent + size > MAX_ANSWER_BYTES => return Ok(Some("bytes")),
+                    Some(part) => {
+                        *sent += self.content(id, &found, part)?;
+                        return Ok(None);
+                    }
+                }
             }
             Some((Kind::Commit | Kind::Tree | Kind::Tag, _)) => line(id, "not_a_blob", None, None),
         };
@@ -441,7 +473,7 @@ impl Producer<'_> {
     /// Kind and size. `None` is the proof that no pack of the manifest has the object.
     fn header(&self, id: &ObjectId) -> Result<Option<(Kind, u64)>, Stopped> {
         match &self.source {
-            Source::Local(objects) => {
+            Source::Local { objects, .. } => {
                 let header = objects.try_header(id).map_err(failed)?;
                 Ok(header.map(|h| (h.kind, h.size)))
             }
@@ -449,25 +481,27 @@ impl Producer<'_> {
         }
     }
 
-    /// Sends the line and the bytes of a content, and gives its size.
-    fn content(&self, id: &ObjectId, buffer: &mut Vec<u8>) -> Result<u64, Stopped> {
-        let object;
-        let data = match &self.source {
-            Source::Local(objects) => {
-                let found = objects.try_find(id, buffer).map_err(failed)?;
-                found.map(|found| found.data)
+    /// Finds the memory that the read of a present content needs.
+    fn locate(&self, id: &ObjectId) -> Result<Found, Stopped> {
+        let found = match &self.source {
+            Source::Local { contents, .. } => {
+                let copy = contents.cheapest(id).map_err(git_failed)?;
+                copy.map(|copy| Found {
+                    cost: copy.cost,
+                    copy: Some(copy),
+                })
             }
             Source::Remote(packs) => {
-                object = self.wait(packs.find(id))?;
-                object.as_ref().map(|object| &object.data[..])
+                let cost = self.wait(packs.decode_cost(id))?;
+                cost.map(|cost| Found { copy: None, cost })
             }
         };
-        // The header had the object, so its absence is an error here.
-        let missing = || GitError::MissingObject {
-            oid: id.to_string(),
-        };
-        let data = data.ok_or_else(|| git_failed(missing()))?;
-        verify(id, Kind::Blob, data).map_err(git_failed)?;
+        found.ok_or_else(|| missing(id))
+    }
+
+    /// Sends the line and the bytes of a content, and gives its size.
+    fn content(&self, id: &ObjectId, found: &Found, part: PartSize) -> Result<u64, Stopped> {
+        let data = self.decode(id, found, part)?;
         // The hash proves this size. The size of the header has no proof.
         let size = data.len() as u64;
         self.output.line(line(id, "ok", Some(size), None))?;
@@ -477,6 +511,30 @@ impl Producer<'_> {
         }
         self.output.send(Part::Data(Bytes::from_static(b"\n")))?;
         Ok(size)
+    }
+
+    /// Reads a content and proves its hash. The part of the memory limit goes back at the end,
+    /// so a slow client does not keep it.
+    fn decode(&self, id: &ObjectId, found: &Found, part: PartSize) -> Result<Bytes, Stopped> {
+        let taken = self.wait(async { Ok(self.memory.take(part).await) })?;
+        let _taken = taken.map_err(|e| Stopped::Failed(e.into()))?;
+        let data = match (&self.source, &found.copy) {
+            (Source::Local { contents, .. }, Some(copy)) => {
+                let data = contents.read(id, copy).map_err(git_failed)?;
+                verify(id, Kind::Blob, &data).map_err(git_failed)?;
+                Bytes::from(data)
+            }
+            (Source::Remote(packs), _) => {
+                let object = self.wait(packs.find(id));
+                // Also after an error: the steps before it can be in the cache.
+                packs.trim_decoded();
+                let object = object?.ok_or_else(|| missing(id))?;
+                verify(id, Kind::Blob, &object.data).map_err(git_failed)?;
+                Bytes::copy_from_slice(&object.data)
+            }
+            (Source::Local { .. }, None) => return Err(missing(id)),
+        };
+        Ok(data)
     }
 
     /// Waits for a read of the store until the time limit, but only while the client waits.
@@ -491,6 +549,13 @@ impl Producer<'_> {
             }
         })
     }
+}
+
+/// The header had the object, so its absence is an error.
+fn missing(id: &ObjectId) -> Stopped {
+    git_failed(GitError::MissingObject {
+        oid: id.to_string(),
+    })
 }
 
 fn git_failed(e: GitError) -> Stopped {
@@ -565,6 +630,7 @@ impl Stream for Answer {
 /// Writes one line at the end of an answer, also for a client that closed its connection.
 struct AnswerLog {
     repo: String,
+    requested: usize,
     started: Instant,
     results: HashMap<&'static str, usize>,
     bytes: usize,
@@ -576,12 +642,14 @@ impl Drop for AnswerLog {
         let count = |status| self.results.get(status).copied().unwrap_or(0);
         tracing::info!(
             repo = self.repo,
+            ids = self.requested,
             status = 200,
             results = self.results.values().sum::<usize>(),
             ok = count("ok"),
             absent = count("absent"),
             refused = count("refused"),
             too_large = count("too_large"),
+            too_costly = count("too_costly"),
             not_a_blob = count("not_a_blob"),
             not_sent = count("not_sent"),
             bytes = self.bytes,
@@ -595,7 +663,7 @@ impl Drop for AnswerLog {
 #[cfg(test)]
 mod tests {
     use futures::StreamExt;
-    use walgit_git::{LocalRepo, ObjectFormat};
+    use walgit_git::ObjectFormat;
 
     use super::*;
 
@@ -610,6 +678,7 @@ mod tests {
             ended: false,
             log: AnswerLog {
                 repo: "o/r".into(),
+                requested: 1,
                 started: Instant::now(),
                 results: HashMap::new(),
                 bytes: 0,
@@ -667,11 +736,13 @@ mod tests {
                 max_blob_bytes: MAX_BLOB_BYTES,
                 deadline,
             };
+            let memory = DecodeMemory::new(0);
             let producer = Producer {
-                source: Source::Local(Box::new(LocalObjects::new(&repo, &[]).unwrap())),
+                source: Source::local(&repo, &[]).unwrap(),
                 hash: gix_hash::Kind::Sha1,
                 record: None,
                 wanted: &wanted,
+                memory: &memory,
                 output: &output,
             };
             let result = producer.run();
@@ -679,6 +750,113 @@ mod tests {
             assert_eq!(stopped, late);
             assert_eq!(parts.try_recv().is_err(), late);
         }
+    }
+
+    #[test]
+    fn the_number_of_ids_is_known_after_an_error() {
+        let unknown = "1".repeat(40);
+        for (blobs, status) in [(vec![unknown; 1001], 413), (vec!["x".into(); 2], 400)] {
+            let body = serde_json::json!({ "blobs": blobs }).to_string();
+            let mut requested = 0;
+            let error = wanted(body.as_bytes(), &mut requested).err().unwrap();
+            assert_eq!(error.into_response().status(), status);
+            assert_eq!(requested, blobs.len());
+        }
+    }
+
+    /// The part of the memory limit is a condition for the read, but not for the send.
+    #[test]
+    fn a_read_waits_for_memory_and_gives_it_back_before_the_send() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let id = RepoId::new("o", "r").unwrap();
+        let repo = LocalRepo::init(dir.path(), &id, ObjectFormat::Sha1).unwrap();
+        let content = vec![7; 8 * PART_BYTES];
+        let blob = gix_object::compute_hash(gix_hash::Kind::Sha1, Kind::Blob, &content).unwrap();
+        repo.write_loose_object(Kind::Blob, &blob, &content)
+            .unwrap();
+        // Sufficient for one read of this content, but not for two.
+        let limit = 3 * content.len() as u64;
+        let memory = DecodeMemory::new(limit);
+        let read = |ids: Vec<ObjectId>, time: Duration, look: &mut dyn FnMut(&Part)| {
+            let (tx, mut parts) = mpsc::channel(1);
+            let now = Instant::now();
+            let output = Output {
+                tx,
+                runtime: runtime.handle().clone(),
+                until: now + SEND_TIME,
+            };
+            let wanted = Wanted {
+                ids,
+                max_blob_bytes: MAX_BLOB_BYTES,
+                deadline: now + time,
+            };
+            std::thread::scope(|scope| {
+                let (repo, memory) = (&repo, &memory);
+                let result = scope.spawn(move || {
+                    let producer = Producer {
+                        source: Source::local(repo, &[]).unwrap(),
+                        hash: gix_hash::Kind::Sha1,
+                        record: None,
+                        wanted: &wanted,
+                        memory,
+                        output: &output,
+                    };
+                    let result = producer.run();
+                    drop(output);
+                    result
+                });
+                while let Some(part) = parts.blocking_recv() {
+                    look(&part.ok().unwrap());
+                }
+                result.join().unwrap()
+            })
+        };
+        let take_all = || {
+            let all = memory.part(limit).unwrap();
+            let taken =
+                async { tokio::time::timeout(Duration::from_secs(5), memory.take(all)).await };
+            runtime.block_on(taken).unwrap().ok().unwrap()
+        };
+
+        // The channel is full after the first two parts, so the producer waits for this client.
+        let mut lines = 0;
+        let mut look = |part: &Part| {
+            if matches!(part, Part::Line("ok", _)) {
+                lines += 1;
+                drop(take_all());
+            }
+        };
+        let result = read(vec![blob], Duration::from_mins(1), &mut look);
+        assert!(matches!(result, Ok(1)));
+        assert_eq!(lines, 1);
+
+        let taken = take_all();
+        let short = Duration::from_millis(300);
+        let result = read(vec![blob], short, &mut |_| {
+            panic!("a result without memory")
+        });
+        assert!(matches!(result, Err(Stopped::Failed(ReadError::Time))));
+        // After a first result, the time limit ends no answer.
+        let unknown = ObjectId::from_hex("1".repeat(40).as_bytes()).unwrap();
+        let mut statuses = Vec::new();
+        let mut look = |part: &Part| {
+            if let Part::Line(status, line) = part {
+                statuses.push((*status, String::from_utf8_lossy(line).contains("\"time\"")));
+            }
+        };
+        let result = read(vec![unknown, blob], short, &mut look);
+        assert!(matches!(result, Ok(2)));
+        assert_eq!(statuses, [("absent", false), ("not_sent", true)]);
+
+        // A read that waits continues when the memory is free.
+        let wait = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(taken);
+        });
+        let result = read(vec![blob], Duration::from_mins(1), &mut |_| {});
+        assert!(matches!(result, Ok(1)));
+        wait.join().unwrap();
     }
 
     #[test]
