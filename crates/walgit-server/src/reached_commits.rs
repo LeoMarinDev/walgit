@@ -19,15 +19,14 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
-use walgit_git::reached::{LocalObjects, reached, redundant, verified_graph};
+use walgit_git::reached::{LocalObjects, reached, verified_graph};
 use walgit_git::stop::{StopSignal, stoppable};
 use walgit_git::{GitError, RefSnapshotData, RepoId};
-use walgit_proto::v1::Manifest;
-use walgit_wal::remote::RemotePacks;
-use walgit_wal::{CoordError, ObjectAccess, RepoHandle, WalError};
+use walgit_wal::{ObjectAccess, RepoHandle, WalError};
 
 use crate::AppState;
 use crate::error::ApiError;
+use crate::object_reads::{ReadError, RemoteObjects, git_error, synced_packs};
 
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_COMMITS: usize = 10_000;
@@ -35,8 +34,6 @@ const MAX_REFS: usize = 1000;
 const DEFAULT_SECONDS: u64 = 10;
 const MAX_SECONDS: u64 = 60;
 const MAX_WALKS: usize = 4;
-/// A push between the sync and the read of the refs can name a pack that is not here.
-const MAX_SYNCS: usize = 3;
 
 /// A walk holds all visited commits in memory, so all callers share one limit.
 static WALKS: Semaphore = Semaphore::const_new(MAX_WALKS);
@@ -69,28 +66,24 @@ impl From<ApiError> for CallError {
     }
 }
 
+impl From<ReadError> for CallError {
+    fn from(e: ReadError) -> Self {
+        match e {
+            ReadError::Time => CallError::Time,
+            ReadError::Api(e) => CallError::Api(e),
+        }
+    }
+}
+
 impl From<WalError> for CallError {
     fn from(e: WalError) -> Self {
-        let e = match e {
-            // A read of the manifest. `wal_err` finds a retryable error only in `Store`.
-            WalError::Coord(CoordError::Store(e)) => WalError::Store(e),
-            e => e,
-        };
-        CallError::Api(crate::smart::wal_err(e))
+        ReadError::from(e).into()
     }
 }
 
 impl From<GitError> for CallError {
     fn from(e: GitError) -> Self {
-        match e {
-            GitError::TimeLimit => CallError::Time,
-            // `RemoteObjects` gives the error of the store in this variant.
-            GitError::Gix(e) => match e.downcast::<WalError>() {
-                Ok(e) => (*e).into(),
-                Err(e) => ApiError::Internal(format!("reached commits: {e}")).into(),
-            },
-            e => ApiError::Internal(format!("reached commits: {e}")).into(),
-        }
+        git_error("reached commits", e).into()
     }
 }
 
@@ -195,53 +188,29 @@ async fn walk(
     // The drop of this future, also at the time limit, ends a store read that hangs.
     let ended = CancellationToken::new();
     let _end = ended.clone().drop_guard();
-    for _ in 0..MAX_SYNCS {
-        let (guard, access) = handle.sync_objects().await?;
-        let (refs, manifest) = handle.refs_and_manifest().await?;
-        if !complete(handle, &access, &manifest) {
-            continue;
-        }
-        // The blocking walk can outlive this request, so it owns its pin. The guard keeps
-        // the packs until the pin exists.
-        let pin = handle.pin_local_objects().await;
-        drop(guard);
-        // After the sync, so that a slow download does not block the walks of other callers.
-        let place = WALKS.acquire().await.map_err(|_| CallError::Time)?;
-        let local = handle.local().clone();
-        let runtime = Handle::current();
-        return stoppable(Some(deadline.into_std()), move |stop| {
-            let _owned = (pin, place);
-            let tips = tips(&refs, &selected, stop)?;
-            let graph = verified_graph(&local.path().join("objects"));
-            let found = match access {
-                ObjectAccess::Local => {
-                    let objects = LocalObjects::new(&local, &manifest.packs)?;
-                    reached(&objects, graph.as_ref(), &tips, &given, stop)?
-                }
-                ObjectAccess::Remote(packs) => {
-                    let objects = RemoteObjects {
-                        packs,
-                        runtime,
-                        ended,
-                    };
-                    reached(&objects, graph.as_ref(), &tips, &given, stop)?
-                }
-            };
-            Ok(found)
-        })
-        .await;
-    }
-    Err(ApiError::ServiceUnavailable("the packs of the repository change; retry".into()).into())
-}
-
-/// Whether `access` has each pack of `manifest`.
-fn complete(handle: &RepoHandle, access: &ObjectAccess, manifest: &Manifest) -> bool {
-    match access {
-        ObjectAccess::Remote(packs) => packs.revision == manifest.revision,
-        ObjectAccess::Local => manifest.packs.iter().filter(|p| !redundant(p)).all(|p| {
-            ObjectId::from_hex(p.checksum.as_bytes()).is_ok_and(|id| handle.local().has_pack(&id))
-        }),
-    }
+    let packs = synced_packs(handle).await?;
+    // After the sync, so that a slow download does not block the walks of other callers.
+    let place = WALKS.acquire().await.map_err(|_| CallError::Time)?;
+    let local = handle.local().clone();
+    let runtime = Handle::current();
+    stoppable(Some(deadline.into_std()), move |stop| {
+        // The blocking walk can outlive this request.
+        let _owned = (packs.pin, place);
+        let tips = tips(&packs.refs, &selected, stop)?;
+        let graph = verified_graph(&local.path().join("objects"));
+        let found = match packs.access {
+            ObjectAccess::Local => {
+                let objects = LocalObjects::new(&local, &packs.manifest.packs)?;
+                reached(&objects, graph.as_ref(), &tips, &given, stop)?
+            }
+            ObjectAccess::Remote(remote) => {
+                let objects = RemoteObjects::new(remote, runtime, ended);
+                reached(&objects, graph.as_ref(), &tips, &given, stop)?
+            }
+        };
+        Ok(found)
+    })
+    .await
 }
 
 /// The values without duplicates and without the values that a prefix contains. Each ref
@@ -283,53 +252,6 @@ fn tips(
         }
     }
     Ok(tips.into_iter().collect())
-}
-
-/// Reads objects from the store. Use it only on a blocking thread.
-struct RemoteObjects {
-    packs: Arc<RemotePacks>,
-    runtime: Handle,
-    ended: CancellationToken,
-}
-
-impl RemoteObjects {
-    /// Waits for `read`, but not longer than the caller of the walk waits.
-    fn wait<T>(
-        &self,
-        read: impl Future<Output = Result<T, WalError>>,
-    ) -> Result<T, gix_object::find::Error> {
-        let done = self.runtime.block_on(self.ended.run_until_cancelled(read));
-        Ok(done.ok_or(GitError::TimeLimit)??)
-    }
-}
-
-impl gix_object::Find for RemoteObjects {
-    fn try_find<'b>(
-        &self,
-        id: &gix_hash::oid,
-        buffer: &'b mut Vec<u8>,
-    ) -> Result<Option<gix_object::Data<'b>>, gix_object::find::Error> {
-        let Some(object) = self.wait(self.packs.find(id))? else {
-            return Ok(None);
-        };
-        buffer.clear();
-        buffer.extend_from_slice(&object.data);
-        Ok(Some(gix_object::Data {
-            kind: object.kind,
-            object_hash: id.kind(),
-            data: buffer,
-        }))
-    }
-}
-
-impl gix_object::FindHeader for RemoteObjects {
-    fn try_header(
-        &self,
-        id: &gix_hash::oid,
-    ) -> Result<Option<gix_object::Header>, gix_object::find::Error> {
-        let header = self.wait(self.packs.header(id))?;
-        Ok(header.map(|(kind, size)| gix_object::Header { kind, size }))
-    }
 }
 
 fn commit_ids(commits: &[String]) -> Result<Vec<ObjectId>, CallError> {

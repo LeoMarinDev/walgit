@@ -1,0 +1,151 @@
+//! Parts of the routes that read objects without a change of the repository: the packs of
+//! one manifest with their pin, objects from the store, and the errors of both.
+
+use std::sync::Arc;
+
+use gix_hash::ObjectId;
+use tokio::runtime::Handle;
+use tokio::sync::OwnedRwLockReadGuard;
+use tokio_util::sync::CancellationToken;
+use walgit_git::reached::redundant;
+use walgit_git::{GitError, RefSnapshotData};
+use walgit_proto::v1::Manifest;
+use walgit_wal::remote::RemotePacks;
+use walgit_wal::{CoordError, ObjectAccess, RepoHandle, WalError};
+
+use crate::error::ApiError;
+
+/// A push between the sync and the read of the refs can name a pack that is not here.
+const MAX_SYNCS: usize = 3;
+
+pub(crate) enum ReadError {
+    /// The time limit of the request.
+    Time,
+    Api(ApiError),
+}
+
+impl From<ApiError> for ReadError {
+    fn from(e: ApiError) -> Self {
+        ReadError::Api(e)
+    }
+}
+
+impl From<WalError> for ReadError {
+    fn from(e: WalError) -> Self {
+        let e = match e {
+            // A read of the manifest. `wal_err` finds a retryable error only in `Store`.
+            WalError::Coord(CoordError::Store(e)) => WalError::Store(e),
+            e => e,
+        };
+        ReadError::Api(crate::smart::wal_err(e))
+    }
+}
+
+/// `what` starts the text of an internal error.
+pub(crate) fn git_error(what: &'static str, e: GitError) -> ReadError {
+    match e {
+        GitError::TimeLimit => ReadError::Time,
+        // `RemoteObjects` gives the error of the store in this variant.
+        GitError::Gix(e) => match e.downcast::<WalError>() {
+            Ok(e) => (*e).into(),
+            Err(e) => ApiError::Internal(format!("{what}: {e}")).into(),
+        },
+        e => ApiError::Internal(format!("{what}: {e}")).into(),
+    }
+}
+
+/// The refs and the packs of one manifest.
+pub(crate) struct SyncedPacks {
+    pub(crate) refs: Arc<RefSnapshotData>,
+    pub(crate) manifest: Arc<Manifest>,
+    pub(crate) access: ObjectAccess,
+    /// Keeps the packs on this host. Blocking work can outlive its request, so it must own
+    /// the pin.
+    pub(crate) pin: OwnedRwLockReadGuard<()>,
+}
+
+pub(crate) async fn synced_packs(handle: &RepoHandle) -> Result<SyncedPacks, ReadError> {
+    for _ in 0..MAX_SYNCS {
+        let (guard, access) = handle.sync_objects().await?;
+        let (refs, manifest) = handle.refs_and_manifest().await?;
+        if !complete(handle, &access, &manifest) {
+            continue;
+        }
+        // The guard keeps the packs until the pin exists.
+        let pin = handle.pin_local_objects().await;
+        drop(guard);
+        return Ok(SyncedPacks {
+            refs,
+            manifest,
+            access,
+            pin,
+        });
+    }
+    Err(ApiError::ServiceUnavailable("the packs of the repository change; retry".into()).into())
+}
+
+/// Whether `access` has each pack of `manifest`.
+fn complete(handle: &RepoHandle, access: &ObjectAccess, manifest: &Manifest) -> bool {
+    match access {
+        ObjectAccess::Remote(packs) => packs.revision == manifest.revision,
+        ObjectAccess::Local => manifest.packs.iter().filter(|p| !redundant(p)).all(|p| {
+            ObjectId::from_hex(p.checksum.as_bytes()).is_ok_and(|id| handle.local().has_pack(&id))
+        }),
+    }
+}
+
+/// Reads objects from the store. Use it only on a blocking thread.
+pub(crate) struct RemoteObjects {
+    packs: Arc<RemotePacks>,
+    runtime: Handle,
+    ended: CancellationToken,
+}
+
+impl RemoteObjects {
+    /// `ended` ends a read that hangs.
+    pub(crate) fn new(packs: Arc<RemotePacks>, runtime: Handle, ended: CancellationToken) -> Self {
+        Self {
+            packs,
+            runtime,
+            ended,
+        }
+    }
+
+    /// Waits for `read`, but not longer than the caller of the work waits.
+    fn wait<T>(
+        &self,
+        read: impl Future<Output = Result<T, WalError>>,
+    ) -> Result<T, gix_object::find::Error> {
+        let done = self.runtime.block_on(self.ended.run_until_cancelled(read));
+        Ok(done.ok_or(GitError::TimeLimit)??)
+    }
+}
+
+impl gix_object::Find for RemoteObjects {
+    fn try_find<'b>(
+        &self,
+        id: &gix_hash::oid,
+        buffer: &'b mut Vec<u8>,
+    ) -> Result<Option<gix_object::Data<'b>>, gix_object::find::Error> {
+        let Some(object) = self.wait(self.packs.find(id))? else {
+            return Ok(None);
+        };
+        buffer.clear();
+        buffer.extend_from_slice(&object.data);
+        Ok(Some(gix_object::Data {
+            kind: object.kind,
+            object_hash: id.kind(),
+            data: buffer,
+        }))
+    }
+}
+
+impl gix_object::FindHeader for RemoteObjects {
+    fn try_header(
+        &self,
+        id: &gix_hash::oid,
+    ) -> Result<Option<gix_object::Header>, gix_object::find::Error> {
+        let header = self.wait(self.packs.header(id))?;
+        Ok(header.map(|(kind, size)| gix_object::Header { kind, size }))
+    }
+}

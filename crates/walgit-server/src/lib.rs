@@ -54,6 +54,7 @@ pub mod maintain;
 pub mod metrics;
 pub mod middleware;
 mod needed_contents;
+mod object_reads;
 pub mod ops;
 pub mod pack_checks;
 pub mod pack_lifecycle;
