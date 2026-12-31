@@ -97,12 +97,6 @@ impl Remote {
             .ok_or_else(|| not_found(format!("object {oid} not in the pack set")))
     }
 
-    /// The memory that [`Self::get`] needs (404 when absent).
-    pub async fn decode_cost(&self, oid: &gix_hash::oid) -> Result<u64, ApiError> {
-        let cost = self.packs.decode_cost(oid).await.map_err(wal)?;
-        cost.ok_or_else(|| not_found(format!("object {oid} not in the pack set")))
-    }
-
     /// Read + write into the local loose store (so git can see it).
     pub async fn fault(&self, oid: &gix_hash::oid) -> Result<Arc<Obj>, ApiError> {
         let o = self.get(oid).await?;

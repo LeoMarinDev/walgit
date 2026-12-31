@@ -1818,6 +1818,20 @@ webhook_secret = "s"
         assert!(err.to_string().contains("webhook_url"), "{err}");
     }
 
+    /// A content of 16 MiB needs two times its size, and a read of many blobs must give it.
+    #[test]
+    fn the_decode_limit_has_a_minimum() {
+        let check = |bytes| {
+            let mut config = Config::default();
+            config.store.bucket = "b".into();
+            config.server.max_decode_bytes = bytes;
+            config.validate().map_err(|e| e.to_string())
+        };
+        assert_eq!(check(ByteSize::mib(32)), Ok(()));
+        let error = check(ByteSize::b(32 * 1024 * 1024 - 1)).unwrap_err();
+        assert!(error.contains("server.max_decode_bytes"), "{error}");
+    }
+
     #[test]
     fn the_contents_rule_has_limits_and_is_off_by_default() {
         let check = |contents: ContentsConfig| {

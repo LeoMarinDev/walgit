@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use gix_pack::data::entry::Header;
 use tracing::Instrument;
+use walgit_git::pack_contents::{ChainCost, Copy, Place, by_cost};
 use walgit_proto::v1::Manifest;
 use walgit_store::{GetOptions, GetResult, ObjectStore, Prefixed};
 
@@ -32,6 +33,13 @@ const MAX_DELTA_CHAIN: usize = 4096;
 const DELTA_SIZES_BYTES: u64 = 20;
 /// The cache frees a removed object after its epoch and the next one end.
 const CACHE_FREE_STEPS: usize = 3;
+
+/// What the cache does with the base and the steps of a delta chain. It keeps the result.
+#[derive(Clone, Copy)]
+enum Steps {
+    Keep,
+    Drop,
+}
 
 /// Process-wide cache of pack data blocks (all repos, all packs). Misses are
 /// single-flight per block (`moka::future::Cache::try_get_with`).
@@ -316,30 +324,56 @@ impl RemotePacks {
         Err(WalError::Corrupt("delta chain too deep".into()))
     }
 
-    /// The most bytes that [`Self::find`] decodes for this object: the base, each delta and
-    /// the result of each delta. It counts a cached object too, which can leave the cache
-    /// before the read.
-    pub async fn decode_cost(&self, oid: &gix_hash::oid) -> Result<Option<u64>, WalError> {
-        let Some(mut cur) = self.locate(oid) else {
-            return Ok(None);
-        };
-        let mut cost = 0u64;
+    /// The copies of a content with a readable header, in the order of their cost.
+    pub async fn content_copies(&self, oid: &gix_hash::oid) -> Result<Vec<Copy>, WalError> {
+        let mut copies = Vec::new();
+        for (pack, p) in self.packs.iter().enumerate() {
+            let Some(position) = p.idx.lookup(oid) else {
+                continue;
+            };
+            let offset = p.idx.pack_offset_at_index(position);
+            let place = Place::Pack { pack, offset };
+            match self.content_cost(pack, offset).await {
+                // Another copy says nothing about an error that can go away.
+                Err(WalError::Store(e)) if e.is_retryable() => return Err(e.into()),
+                cost => copies.push(cost.map(|cost| Copy { place, cost })),
+            }
+        }
+        by_cost(copies)
+    }
+
+    /// The most bytes that [`Self::read_content`] holds. An object without a delta counts two
+    /// times, for the copy that the caller gets.
+    async fn content_cost(&self, pack: usize, offset: u64) -> Result<u64, WalError> {
+        let mut cur = (pack, offset);
+        let mut chain = ChainCost::default();
         for _ in 0..=MAX_DELTA_CHAIN {
             let (entry, head) = self.read_entry_header(cur.0, cur.1).await?;
-            cost = cost.saturating_add(entry.decompressed_size);
+            let size = entry.decompressed_size;
             if entry.header.as_kind().is_some() {
-                return Ok(Some(cost));
+                return Ok(chain.with_base(size));
             }
             let result = self.delta_result_size(cur.0, &entry, head).await?;
-            cost = cost.saturating_add(result);
+            chain.add_delta(size, result);
             cur = self.delta_base(cur.0, &entry)?;
         }
         Err(WalError::Corrupt("delta chain too deep".into()))
     }
 
+    /// Decodes a copy. Its hash has no proof here. Only the result goes into the cache: the
+    /// steps of a deep chain would need much more memory than the cost of the copy.
+    pub async fn read_content(&self, copy: &Copy) -> Result<Vec<u8>, WalError> {
+        let Place::Pack { pack, offset } = copy.place else {
+            return Err(WalError::Corrupt("the store has no loose object".into()));
+        };
+        let object = self.decode(pack, offset, Steps::Drop).await?;
+        self.trim_decoded();
+        Ok(object.data.to_vec())
+    }
+
     /// Frees the decoded objects above the limit of their cache now. The cache alone does
     /// this at a later access.
-    pub fn trim_decoded(&self) {
+    fn trim_decoded(&self) {
         for _ in 0..CACHE_FREE_STEPS {
             self.objects.run_pending_tasks();
         }
@@ -352,7 +386,6 @@ impl RemotePacks {
         if limit.is_none_or(|limit| object.data.len() as u64 <= limit) {
             self.objects.insert(at, object.clone());
         }
-        self.objects_decoded.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The place of the base of a delta entry in pack `pi`.
@@ -389,15 +422,18 @@ impl RemotePacks {
         let Some((pi, off)) = self.locate(oid) else {
             return Ok(None);
         };
-        Ok(Some(self.decode(pi, off).await?))
+        Ok(Some(self.decode(pi, off, Steps::Keep).await?))
     }
 
-    async fn decode(&self, pi: usize, off: u64) -> Result<Arc<Obj>, WalError> {
+    async fn decode(&self, pi: usize, off: u64, steps: Steps) -> Result<Arc<Obj>, WalError> {
         if let Some(o) = self.objects.get(&(pi, off)) {
             return Ok(o);
         }
         let span = tracing::debug_span!("remote.decode", repo = %self.repo, pack = %self.packs.get(pi).ok_or_else(|| WalError::Corrupt("pack index out of bounds".into()))?.checksum, offset = off, oid_kind = tracing::field::Empty, chain = tracing::field::Empty);
-        let r = self.decode_inner(pi, off).instrument(span.clone()).await;
+        let r = self
+            .decode_inner(pi, off, steps)
+            .instrument(span.clone())
+            .await;
         if let Ok((o, chain)) = &r {
             span.record("oid_kind", format!("{:?}", o.kind).to_lowercase());
             span.record("chain", *chain);
@@ -407,7 +443,18 @@ impl RemotePacks {
         r.map(|(o, _)| o)
     }
 
-    async fn decode_inner(&self, pi: usize, off: u64) -> Result<(Arc<Obj>, usize), WalError> {
+    async fn decode_inner(
+        &self,
+        pi: usize,
+        off: u64,
+        steps: Steps,
+    ) -> Result<(Arc<Obj>, usize), WalError> {
+        let decoded = |at: (usize, u64), object: &Arc<Obj>| {
+            self.objects_decoded.fetch_add(1, Ordering::Relaxed);
+            if matches!(steps, Steps::Keep) || at == (pi, off) {
+                self.keep_decoded(at, object);
+            }
+        };
         let mut chain: Vec<((usize, u64), Vec<u8>)> = Vec::new();
         let mut cur = (pi, off);
         let base: Arc<Obj> = loop {
@@ -425,7 +472,7 @@ impl RemotePacks {
                     kind,
                     data: Bytes::from(data),
                 });
-                self.keep_decoded(cur, &o);
+                decoded(cur, &o);
                 break o;
             }
             chain.push((cur, data));
@@ -440,7 +487,7 @@ impl RemotePacks {
                 kind: base.kind,
                 data: Bytes::from(out),
             });
-            self.keep_decoded(at, &o);
+            decoded(at, &o);
             base = o;
         }
         Ok((base, depth))

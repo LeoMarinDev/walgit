@@ -653,7 +653,10 @@ plain text.
 - The read shares the memory limit `server.max_decode_bytes` with
   `POST /{owner}/{repo}/api/blobs`. A content whose read needs more than the complete
   limit gives `500` with this reason. A read that waits 60 seconds for the memory of
-  other reads gives `503` with `Retry-After`.
+  other reads gives `503` with `Retry-After`. A large read that waits holds back later
+  small ones.
+- A damaged content gives `500` if the repository has no good copy. The server log has
+  the reason.
 - Markdown (`.md`, `.markdown`) and README blobs get a Preview/Code toggle
   client-side; no server involvement.
 - `404` if unknown ref or path. Cache: as tree (`{ref}` sha → immutable;
@@ -1081,7 +1084,10 @@ hello
   server does not load the object, so it does not compare it with its ID.
 - A small content can be `too_costly`: a pack can store it as a delta of a large
   object, and the read needs both. A content below the limit can wait for the
-  memory of other reads, until the time limit.
+  memory of other reads, until the time limit. A large read that waits holds back
+  later small ones.
+- A damaged content is an error of the answer if the repository has no good copy:
+  `500` before the first result, and a broken answer after it.
 - The answer is `no-store` and has no compression. A caller can keep an `ok`
   content by its ID, because the ID names exactly these bytes.
 - A client that reads slowly loses its answer 5 minutes after the time limit. It

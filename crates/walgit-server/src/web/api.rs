@@ -18,7 +18,6 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::{
     Router,
@@ -29,14 +28,13 @@ use axum::{
 };
 use futures::StreamExt;
 use serde::Serialize;
-use walgit_git::GitError;
 use walgit_git::content_test::{Refusal, RefusalReason};
-use walgit_git::pack_contents::PackContents;
 use walgit_git::stop::task_failed;
 use walgit_store::{GetOptions, ObjectStore, Prefixed, PutBody, PutMode};
 use walgit_wal::{ObjectAccess, RepoHandle, Reporter};
 
 use crate::file_list::file_list;
+use crate::object_reads::{ContentError, Contents, ReadError, blocking, git_error};
 use crate::sse::Rendered;
 use crate::web::objects::{CommitMeta, Pin, Remote};
 use crate::{
@@ -47,9 +45,6 @@ use crate::{
 };
 
 const MAX_BLOB: usize = 2 * 1024 * 1024;
-/// The most time that a blob waits for the memory of other reads: the most time that a read
-/// of many blobs can have.
-const MEMORY_WAIT: Duration = Duration::from_mins(1);
 pub(crate) const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 const SWR: &str = "private, max-age=0, stale-while-revalidate=60";
 const DEFAULT_PAGE: usize = 100;
@@ -1258,7 +1253,9 @@ async fn blob(
                 if size as usize > MAX_BLOB {
                     (size as i64, None)
                 } else {
-                    let bytes = remote_content(&st2, &remote, &target).await?;
+                    let contents = Ok(Contents::Store(remote.packs.clone()));
+                    let bytes = content(&st2, contents, target).await;
+                    let bytes = bytes.map_err(|e| content_error(&target, e))?;
                     (size as i64, Some(bytes))
                 }
             } else {
@@ -1267,13 +1264,16 @@ async fn blob(
                     Some(size) if size > MAX_BLOB as i64 => (size, None),
                     // Without a size the blob is absent. Without a reason the read reports it.
                     size => {
+                        let oid = gix_hash::ObjectId::from_hex(id.as_bytes())
+                            .map_err(|_| not_found("blob"))?;
                         if size.is_none()
-                            && let Ok(oid) = gix_hash::ObjectId::from_hex(id.as_bytes())
                             && let Some(refusal) = refusal_of(&r.handle, &oid).await
                         {
                             return Ok(refused_blob(&res, name, refusal));
                         }
-                        let bytes = local_content(&st2, &r, &id).await?;
+                        let contents = local_contents(&r.handle, &r.local).await;
+                        let bytes = content(&st2, contents, oid).await;
+                        let bytes = bytes.map_err(|e| content_error(&oid, e))?;
                         (bytes.len() as i64, Some(bytes))
                     }
                 }
@@ -1334,53 +1334,43 @@ async fn blob(
     .await
 }
 
-/// Reads a content from the local packs. Not with `git cat-file`: git selects the copy that
-/// it reads, so its memory is not known before the read.
-async fn local_content(st: &AppState, r: &Repo, id: &str) -> Result<Vec<u8>, ApiError> {
-    let absent = || not_found(format!("blob {id}"));
-    // The error can name a local path, so the answer does not have its text.
-    let unreadable = |error: GitError| {
-        tracing::warn!(id, %error, "unreadable blob");
-        absent()
-    };
-    let oid = gix_hash::ObjectId::from_hex(id.as_bytes()).map_err(|_| absent())?;
-    // The blocking work can outlive the request, so it owns the pin and the memory.
-    let pin = r.handle.pin_local_objects().await;
-    let local = r.local.clone();
-    let find = move || {
-        let contents = PackContents::open(&local)?;
-        let copy = contents.cheapest(&oid)?;
-        Ok((contents, copy, pin))
-    };
-    let (contents, copy, pin) = blocking(find).await?.map_err(unreadable)?;
-    let copy = copy.ok_or_else(absent)?;
-    let memory = st.decode_memory.take_within(copy.cost, MEMORY_WAIT).await?;
-    let read = move || {
-        let _owned = (pin, memory);
-        contents.read(&oid, &copy)
-    };
-    blocking(read).await?.map_err(unreadable)
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, ApiError> {
-    let done = tokio::task::spawn_blocking(work).await;
-    done.map_err(|e| ApiError::Internal(format!("blob: {}", task_failed(e))))
-}
-
-/// Reads a content from the packs in the store.
-async fn remote_content(
+/// Reads a content with a part of the shared memory limit.
+async fn content(
     st: &AppState,
-    remote: &Remote,
-    id: &gix_hash::oid,
-) -> Result<Vec<u8>, ApiError> {
-    let cost = remote.decode_cost(id).await?;
-    let _memory = st.decode_memory.take_within(cost, MEMORY_WAIT).await?;
-    let bytes = remote.get(id).await.map(|object| object.data.to_vec());
-    // Also after an error: the steps before it can be in the cache.
-    remote.packs.trim_decoded();
-    bytes
+    contents: Result<Contents, ReadError>,
+    id: gix_hash::ObjectId,
+) -> Result<Vec<u8>, ContentError> {
+    let contents = contents.map_err(ContentError::Read)?;
+    let copies = contents.find(id).await.map_err(ContentError::Read)?;
+    contents.read(id, copies, &st.decode_memory).await
+}
+
+async fn local_contents(
+    handle: &RepoHandle,
+    local: &walgit_git::LocalRepo,
+) -> Result<Contents, ReadError> {
+    let pin = Arc::new(handle.pin_local_objects().await);
+    let local = local.clone();
+    let contents = blocking(move || Contents::local(&local, pin)).await?;
+    contents.map_err(|e| git_error("contents", e))
+}
+
+fn content_error(id: &gix_hash::oid, error: ContentError) -> ApiError {
+    match error {
+        ContentError::Absent => not_found(format!("blob {id}")),
+        // Not 503: a repeat cannot help. Not 404: the content is present.
+        ContentError::TooCostly => ApiError::Internal(
+            "the read of this content needs more memory than server.max_decode_bytes".into(),
+        ),
+        ContentError::NoMemory => {
+            ApiError::ServiceUnavailable("other reads use the memory for contents; retry".into())
+        }
+        ContentError::Read(e) => {
+            // The error can name a local path, so the answer does not have its text.
+            tracing::warn!(%id, error = e.text(), "unreadable blob");
+            ApiError::Internal("the content is not readable".into())
+        }
+    }
 }
 
 /// Why the contents rule refused the absent blob `id`.

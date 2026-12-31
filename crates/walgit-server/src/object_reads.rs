@@ -5,22 +5,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gix_hash::ObjectId;
+use gix_object::Kind;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
-use walgit_git::reached::redundant;
-use walgit_git::{GitError, RefSnapshotData};
+use walgit_git::pack_contents::{Copy, PackContents};
+use walgit_git::reached::{redundant, verify};
+use walgit_git::stop::task_failed;
+use walgit_git::{GitError, LocalRepo, RefSnapshotData};
 use walgit_proto::v1::Manifest;
 use walgit_wal::remote::RemotePacks;
 use walgit_wal::{CoordError, ObjectAccess, RepoHandle, WalError};
 
 use crate::error::ApiError;
+use crate::web::objects::Pin;
 
 /// A push between the sync and the read of the refs can name a pack that is not here.
 const MAX_SYNCS: usize = 3;
 
 /// The unit of the memory limit. A permit count of `u32` is then sufficient for 4 TiB.
 const UNIT_BYTES: u64 = 1024;
+
+/// The most time that a content waits for the memory of other reads. A read of many blobs has
+/// a time limit that ends before.
+const MEMORY_WAIT: Duration = Duration::from_mins(1);
 
 /// The memory for the contents that all requests decode at the same time.
 ///
@@ -49,36 +57,156 @@ impl DecodeMemory {
 
     /// Waits for a part. The caller must have a time limit. Blocking work can outlive its
     /// request, so it owns its part.
-    pub(crate) async fn take(&self, part: PartSize) -> Result<OwnedSemaphorePermit, ApiError> {
+    async fn take(&self, part: PartSize) -> Result<OwnedSemaphorePermit, ApiError> {
         let taken = self.units.clone().acquire_many_owned(part.0).await;
         taken.map_err(|e| ApiError::Internal(format!("decode memory: {e}")))
     }
 
-    /// Takes the part for the only content of an answer, or gives the error of the answer.
     pub(crate) async fn take_within(
         &self,
-        cost: u64,
+        part: PartSize,
         wait: Duration,
-    ) -> Result<OwnedSemaphorePermit, ApiError> {
-        // Not 503: a repeat cannot help. Not 404: the content is present.
-        let part = self.part(cost).ok_or_else(|| {
-            ApiError::Internal(
-                "the read of this content needs more memory than server.max_decode_bytes".into(),
-            )
-        })?;
+    ) -> Result<OwnedSemaphorePermit, ContentError> {
         let taken = tokio::time::timeout(wait, self.take(part)).await;
-        taken.unwrap_or_else(|_| {
-            Err(ApiError::ServiceUnavailable(
-                "other reads use the memory for contents; retry".into(),
-            ))
-        })
+        let taken = taken.map_err(|_| ContentError::NoMemory)?;
+        taken.map_err(|e| ContentError::Read(e.into()))
     }
+}
+
+/// Why a content has no bytes.
+pub(crate) enum ContentError {
+    /// No copy is here.
+    Absent,
+    /// The read needs more than the complete limit, so a repeat cannot help.
+    TooCostly,
+    /// Other reads kept the memory for [`MEMORY_WAIT`].
+    NoMemory,
+    /// No copy is readable.
+    Read(ReadError),
+}
+
+/// Reads contents with a known memory. Not with `git cat-file`: git selects the copy that it
+/// reads, so its memory is not known before the read.
+pub(crate) enum Contents {
+    Local(Arc<LocalContents>),
+    Store(Arc<RemotePacks>),
+}
+
+pub(crate) struct LocalContents {
+    packs: PackContents,
+    /// Blocking work can outlive its request, so it owns the pin.
+    _pin: Pin,
+}
+
+impl Contents {
+    /// Opens the indexes. Use it only on a blocking thread.
+    pub(crate) fn local(repo: &LocalRepo, pin: Pin) -> Result<Self, GitError> {
+        let packs = PackContents::open(repo)?;
+        Ok(Self::Local(Arc::new(LocalContents { packs, _pin: pin })))
+    }
+
+    /// The copies in the order of their cost. Without a copy the object is absent.
+    pub(crate) async fn find(&self, id: ObjectId) -> Result<Vec<Copy>, ReadError> {
+        match self {
+            Self::Local(local) => {
+                let local = local.clone();
+                let copies = blocking(move || local.packs.copies(&id)).await?;
+                copies.map_err(|e| git_error("contents", e))
+            }
+            Self::Store(packs) => Ok(packs.content_copies(&id).await?),
+        }
+    }
+
+    /// Reads the first good copy and proves its hash. Each copy gets its own part of the
+    /// memory limit, which goes back at the end of its read.
+    pub(crate) async fn read(
+        &self,
+        id: ObjectId,
+        copies: Vec<Copy>,
+        memory: &DecodeMemory,
+    ) -> Result<Vec<u8>, ContentError> {
+        let mut result = ContentError::Absent;
+        for copy in copies {
+            // Each later copy costs more.
+            let part = memory.part(copy.cost).ok_or(ContentError::TooCostly)?;
+            let taken = memory.take_within(part, MEMORY_WAIT).await?;
+            match self.decode(id, copy, taken).await {
+                Ok(data) => return Ok(data),
+                // This says nothing about the copy, so a later copy must not hide it.
+                Err(e) if e.is_temporary() => return Err(ContentError::Read(e)),
+                Err(e) => {
+                    let error = e.text();
+                    tracing::warn!(%id, error, "a copy of a content is not readable");
+                    result = ContentError::Read(e);
+                }
+            }
+        }
+        Err(result)
+    }
+
+    async fn decode(
+        &self,
+        id: ObjectId,
+        copy: Copy,
+        taken: OwnedSemaphorePermit,
+    ) -> Result<Vec<u8>, ReadError> {
+        let good = move |data: Vec<u8>| verify(&id, Kind::Blob, &data).map(|()| data);
+        let data = match self {
+            Self::Local(local) => {
+                let local = local.clone();
+                let read = move || local.packs.read(&id, &copy).and_then(good);
+                blocking_with(taken, read).await?
+            }
+            Self::Store(packs) => {
+                let _taken = taken;
+                good(packs.read_content(&copy).await?)
+            }
+        };
+        data.map_err(|e| git_error("contents", e))
+    }
+}
+
+/// The work can outlive its request, so it owns `taken` until its end.
+async fn blocking_with<T: Send + 'static>(
+    taken: OwnedSemaphorePermit,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    let work = move || {
+        let result = work();
+        drop(taken);
+        result
+    };
+    blocking(work).await
+}
+
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(|e| ApiError::Internal(format!("contents: {}", task_failed(e))))
 }
 
 pub(crate) enum ReadError {
     /// The time limit of the request.
     Time,
     Api(ApiError),
+}
+
+impl ReadError {
+    fn is_temporary(&self) -> bool {
+        matches!(
+            self,
+            Self::Time | Self::Api(ApiError::ServiceUnavailable(_))
+        )
+    }
+
+    /// The text for the log. It can name a local path.
+    pub(crate) fn text(&self) -> String {
+        match self {
+            Self::Time => "the time limit".into(),
+            Self::Api(e) => e.message(),
+        }
+    }
 }
 
 impl From<ApiError> for ReadError {
@@ -223,17 +351,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blocking_work_keeps_its_memory_until_its_end() {
+        let memory = DecodeMemory::new(4 * UNIT_BYTES);
+        let part = memory.part(4 * UNIT_BYTES).unwrap();
+        let taken = memory.take(part).await.unwrap();
+        let units = memory.units.clone();
+        let free = blocking_with(taken, move || units.available_permits()).await;
+        assert_eq!(free.unwrap(), 0);
+        assert_eq!(memory.units.available_permits(), 4);
+    }
+
+    #[tokio::test]
     async fn a_wait_for_memory_has_an_end() {
         let memory = DecodeMemory::new(4 * UNIT_BYTES);
-        let take = |cost| memory.take_within(cost, Duration::from_millis(20));
-        let taken = take(3 * UNIT_BYTES).await.unwrap();
-        drop(take(UNIT_BYTES).await.unwrap());
+        let take = |cost| {
+            let part = memory.part(cost).unwrap();
+            memory.take_within(part, Duration::from_millis(20))
+        };
+        let taken = take(3 * UNIT_BYTES).await.ok().unwrap();
+        drop(take(UNIT_BYTES).await.ok().unwrap());
         let wait = tokio::time::timeout(Duration::from_secs(5), take(2 * UNIT_BYTES));
-        let error = wait.await.unwrap().unwrap_err();
-        assert!(matches!(error, ApiError::ServiceUnavailable(_)));
-        let error = take(4 * UNIT_BYTES + 1).await.unwrap_err();
-        assert!(matches!(error, ApiError::Internal(_)));
+        let error = wait.await.unwrap().err().unwrap();
+        assert!(matches!(error, ContentError::NoMemory));
         drop(taken);
-        drop(take(4 * UNIT_BYTES).await.unwrap());
+        drop(take(4 * UNIT_BYTES).await.ok().unwrap());
     }
 }

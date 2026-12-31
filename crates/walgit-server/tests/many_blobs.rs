@@ -752,6 +752,247 @@ async fn one_blob_above_the_memory_limit_is_an_error() -> TestResult {
     Ok(())
 }
 
+async fn get_blob(host: &Server, path: &str) -> anyhow::Result<(u16, String)> {
+    let url = format!("{}/o/r/api/blob/{path}", host.base_url);
+    let answer = reqwest::get(url).await?;
+    Ok((answer.status().as_u16(), answer.text().await?))
+}
+
+/// The steps of a chain do not live at the same time, so a deep chain needs no more memory
+/// than a short one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_content_in_a_deep_chain_is_readable_with_a_small_limit() -> TestResult {
+    const VERSIONS: usize = 51;
+    let _places = PLACES.lock().await;
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    let mut text: Vec<u8> = noise(5, 500_000)
+        .iter()
+        .flat_map(|byte| format!("{byte:02x}").into_bytes())
+        .collect();
+    let mut versions = Vec::new();
+    for n in 0..VERSIONS {
+        let at = (n + 1) * (text.len() / (VERSIONS + 2));
+        text[at..at + 8].copy_from_slice(format!("{n:08}").as_bytes());
+        let ids = commit_files(&source, &[("file.txt", &text)])?;
+        versions.push((rev(&source, "HEAD")?, ids[0].clone(), text.clone()));
+    }
+    let repack = [
+        "repack",
+        "-adfq",
+        "--depth=50",
+        "--window=10",
+        "--threads=1",
+    ];
+    git_in(&source, &repack)?;
+    push(&server, "r", &source, MAIN)?;
+    for tweak in [|_: &mut Config| {}, remote] {
+        let limited = server.start_sibling_with(|cfg| {
+            tweak(cfg);
+            small_memory(cfg);
+        });
+        let limited = limited.await?;
+        for (commit, id, text) in &versions {
+            let found = read(&limited.base_url, &blobs(&[id])).await?;
+            check(&found, &[ok(id, text)]);
+            let (status, answer) = get_blob(&limited, &format!("{commit}/file.txt?raw")).await?;
+            assert_eq!(status, 200, "{answer}");
+            assert!(answer.as_bytes() == text, "wrong bytes");
+        }
+    }
+    Ok(())
+}
+
+fn loose_path(id: &str) -> String {
+    let (dir, name) = id.split_at(2);
+    format!("objects/{dir}/{name}")
+}
+
+/// Puts a loose object of `from` into `repo`, under the name `id`.
+fn add_loose(repo: &Path, id: &str, from: &Path, other: &str) -> TestResult {
+    let to = repo.join(loose_path(id));
+    std::fs::create_dir_all(to.parent().unwrap())?;
+    std::fs::copy(from.join(".git").join(loose_path(other)), to)?;
+    Ok(())
+}
+
+/// Changes the last half of an entry, so that its header stays readable.
+fn damage_end(entry: &mut [u8]) {
+    let half = entry.len() / 2;
+    entry[half..].iter_mut().for_each(|byte| *byte ^= 0xff);
+}
+
+/// A host with a local pack that has `content`, the path of its repository, the ID of the
+/// content, and a repository with loose objects for `content` and `wrong`.
+struct Copies {
+    host: Server,
+    path: std::path::PathBuf,
+    id: String,
+    loose: tempfile::TempDir,
+    wrong: String,
+    _server: Server,
+}
+
+const TEXT: &str = "a content with more than one copy\n";
+
+async fn copies() -> anyhow::Result<Copies> {
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    let ids = commit_files(&source, &[("content", TEXT.repeat(5_000).as_bytes())])?;
+    push(&server, "r", &source, MAIN)?;
+    let host = server.start_sibling_with(|_| {}).await?;
+    let path = open(&host.state).await?.local().path().to_owned();
+    let loose = tempfile::tempdir()?;
+    git_in(loose.path(), &["init", "-q"])?;
+    let files: [(&str, &[u8]); 2] = [
+        ("wrong", b"other bytes\n"),
+        ("content", &TEXT.repeat(5_000).into_bytes()),
+    ];
+    let wrong = commit_files(loose.path(), &files)?.remove(0);
+    let id = ids[0].clone();
+    Ok(Copies {
+        host,
+        path,
+        id,
+        loose,
+        wrong,
+        _server: server,
+    })
+}
+
+/// The damaged copy costs less, so the server reads it first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_good_copy_replaces_a_damaged_one() -> TestResult {
+    let _places = PLACES.lock().await;
+    let copies = copies().await?;
+    add_loose(&copies.path, &copies.id, copies.loose.path(), &copies.id)?;
+    damage(&copies.path, &copies.id, damage_end)?;
+    let text = TEXT.repeat(5_000);
+    let (status, answer) = get_blob(&copies.host, "main/content?raw").await?;
+    assert_eq!(status, 200, "{answer}");
+    assert!(answer == text, "wrong bytes");
+    let found = read(&copies.host.base_url, &blobs(&[&copies.id])).await?;
+    check(&found, &[ok(&copies.id, text.as_bytes())]);
+    Ok(())
+}
+
+/// A present content without a good copy is not 404, and the answer has no internal text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_damaged_blob_is_an_error_without_its_reason() -> TestResult {
+    let _places = PLACES.lock().await;
+    let copies = copies().await?;
+    damage(&copies.path, &copies.id, damage_end)?;
+    let answer = get_blob(&copies.host, "main/content").await?;
+    let text = "internal error: the content is not readable";
+    assert_eq!(answer, (500, text.to_owned()));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_with_the_bytes_of_another_object_is_an_error() -> TestResult {
+    let _places = PLACES.lock().await;
+    let copies = copies().await?;
+    // The wrong copy is smaller, so the server reads it first. The pack has a good one.
+    add_loose(&copies.path, &copies.id, copies.loose.path(), &copies.wrong)?;
+    let (status, answer) = get_blob(&copies.host, "main/content?raw").await?;
+    assert_eq!(status, 200, "{answer}");
+    assert!(answer == TEXT.repeat(5_000), "wrong bytes");
+    damage(&copies.path, &copies.id, damage_end)?;
+    let (status, answer) = get_blob(&copies.host, "main/content?raw").await?;
+    assert_eq!(status, 500, "{answer}");
+    let answer = send(&copies.host.base_url, "r", &blobs(&[&copies.id])).await?;
+    let answer = refusal(answer).await?;
+    assert_eq!(answer.0, 500, "{}", answer.2);
+    Ok(())
+}
+
+/// Two packs in the store have the content, and the smaller copy is damaged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_good_copy_in_the_store_replaces_a_damaged_one() -> TestResult {
+    let _places = PLACES.lock().await;
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    let content = noise(9, 64 * 1024).repeat(2);
+    commit_files(&source, &[("content", &content)])?;
+    push(&server, "r", &source, MAIN)?;
+    let before = pack_keys(&server).await?;
+    // The base makes this copy the expensive one.
+    let other = TestRepo::synthetic(1, 1)?;
+    let (_dir, pack, id) = pack_delta(&other, 4 * MIB, &content)?;
+    let handle = open(&server.state).await?;
+    add_pack(&handle, &pack).await?;
+    let [key] = &before[..] else {
+        panic!("{before:?}");
+    };
+    let (_, bytes) = server.store.get_bytes(key).await?.unwrap();
+    let mut bytes = bytes.to_vec();
+    // The noise does not become smaller, so the content is most of the pack.
+    let half = bytes.len() / 2;
+    bytes[half..half + 100]
+        .iter_mut()
+        .for_each(|byte| *byte ^= 0xff);
+    server.store.delete(key, None).await?;
+    let mode = walgit_store::PutMode::Overwrite;
+    server.store.put_bytes(key, bytes, mode).await?;
+
+    let host = server.start_sibling_with(remote).await?;
+    let found = read(&host.base_url, &blobs(&[&id])).await?;
+    check(&found, &[ok(&id, &content)]);
+    let (status, answer) = get_blob(&host, "main/content").await?;
+    assert_eq!(status, 200, "{answer}");
+    Ok(())
+}
+
+/// The memory is sufficient for one of the two contents. The first read hangs in the store, so
+/// the second one waits until its time limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_blob_from_the_store_keeps_its_memory_during_its_read() -> TestResult {
+    let _places = PLACES.lock().await;
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    std::fs::create_dir(source.join("dir"))?;
+    let (first, second) = (noise(1, 2 * MIB), noise(2, 2 * MIB));
+    let files: [(&str, &[u8]); 2] = [("dir/README.md", &first), ("second", &second)];
+    let ids = commit_files(&source, &files)?;
+    push(&server, "r", &source, MAIN)?;
+    for path in ["blob/main/dir/README.md"] {
+        let host = behind_link(&server, |cfg| {
+            remote(cfg);
+            cfg.server.max_decode_bytes = bytesize::ByteSize::mib(6);
+        });
+        let host = host.await?;
+        // The commit, the trees and the headers are in the cache after this.
+        let url = format!("{}/o/r/api/tree/main", host.base_url);
+        assert_eq!(reqwest::get(url).await?.status(), 200);
+        let mut headers = blobs(&ids);
+        headers["max_blob_bytes"] = json!(1);
+        read(&host.base_url, &headers).await?;
+
+        let gate = host.link.gate_next("get", ".pack");
+        let url = format!("{}/o/r/api/{path}", host.base_url);
+        let hangs = tokio::spawn(reqwest::get(url));
+        tokio::time::timeout(Duration::from_secs(20), gate.entered()).await?;
+        let mut waits = blobs(&ids[1..]);
+        waits["timeout_seconds"] = json!(1);
+        let answer = refusal(send(&host.base_url, "r", &waits).await?).await?;
+        assert_eq!(answer.0, 503, "{path}: {}", answer.2);
+        gate.release();
+        assert_eq!(hangs.await??.status(), 200, "{path}");
+        let found = read(&host.base_url, &blobs(&ids[1..])).await?;
+        check(&found, &[ok(&ids[1], &second)]);
+    }
+    Ok(())
+}
+
+async fn pack_keys(server: &Server) -> anyhow::Result<Vec<String>> {
+    let keys = stored(server).await?.into_keys();
+    Ok(keys.filter(|key| key.contains(".pack")).collect())
+}
+
 /// The server reads only the start of a delta for its size, so damage after the start changes
 /// no `too_large`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -5,7 +5,6 @@
 //! the answer before its end line.
 
 use std::collections::{HashMap, HashSet};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -24,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, timeout_at};
-use walgit_git::pack_contents::{Copy, PackContents};
-use walgit_git::reached::{LocalObjects, verify};
+use walgit_git::pack_contents::Copy;
+use walgit_git::reached::LocalObjects;
 use walgit_git::{GitError, LocalRepo, RepoId};
 use walgit_proto::v1::PackRef;
 use walgit_wal::remote::RemotePacks;
@@ -34,9 +33,10 @@ use walgit_wal::{AbsentRecord, ObjectAccess, WalError};
 use crate::AppState;
 use crate::error::ApiError;
 use crate::object_reads::{
-    DecodeMemory, PartSize, ReadError, SyncedPacks, git_error, synced_packs,
+    ContentError, Contents, DecodeMemory, ReadError, SyncedPacks, git_error, synced_packs,
 };
 use crate::web::api::REPO_API_BASES;
+use crate::web::objects::Pin;
 
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_IDS: usize = 1000;
@@ -285,10 +285,11 @@ async fn start(
             } = packs;
             let results = {
                 // The read can outlive the request, so it owns the pin and the place.
-                let _owned = (pin, place);
+                let pin = Arc::new(pin);
+                let _owned = (pin.clone(), place);
                 let source = match access {
-                    ObjectAccess::Local => Source::local(&local, &manifest.packs),
-                    ObjectAccess::Remote(packs) => Ok(Source::Remote(packs)),
+                    ObjectAccess::Local => Source::local(&local, &manifest.packs, pin),
+                    ObjectAccess::Remote(packs) => Ok(Source::remote(packs)),
                 };
                 source
                     .map_err(|e| Stopped::Failed(git_error("blobs", e)))
@@ -377,29 +378,31 @@ fn json_line(value: &impl Serialize) -> Result<Bytes, Stopped> {
     Ok(line.into())
 }
 
-enum Source<'a> {
-    Local {
-        /// Proves that an object is absent.
-        objects: Box<LocalObjects<'a>>,
-        contents: PackContents,
-    },
+/// Proves that an object is absent.
+enum Headers<'a> {
+    Local(Box<LocalObjects<'a>>),
     Remote(Arc<RemotePacks>),
 }
 
-impl<'a> Source<'a> {
-    fn local(repo: &'a LocalRepo, packs: &'a [PackRef]) -> Result<Self, GitError> {
-        Ok(Source::Local {
-            objects: Box::new(LocalObjects::new(repo, packs)?),
-            contents: PackContents::open(repo)?,
-        })
-    }
+struct Source<'a> {
+    headers: Headers<'a>,
+    contents: Contents,
 }
 
-/// A present content before its read.
-struct Found {
-    /// The copy that the read decodes. `None` for the store, which has one copy.
-    copy: Option<Copy>,
-    cost: u64,
+impl<'a> Source<'a> {
+    fn local(repo: &'a LocalRepo, packs: &'a [PackRef], pin: Pin) -> Result<Self, GitError> {
+        Ok(Source {
+            headers: Headers::Local(Box::new(LocalObjects::new(repo, packs)?)),
+            contents: Contents::local(repo, pin)?,
+        })
+    }
+
+    fn remote(packs: Arc<RemotePacks>) -> Self {
+        Source {
+            headers: Headers::Remote(packs.clone()),
+            contents: Contents::Store(packs),
+        }
+    }
 }
 
 /// Reads the contents on a blocking thread. It holds one content at a time.
@@ -453,15 +456,19 @@ impl Producer<'_> {
                 line(id, "too_large", Some(size), None)
             }
             Some((Kind::Blob, size)) => {
-                let found = self.locate(id)?;
-                match self.memory.part(found.cost) {
+                let copies = self.wait(self.source.contents.find(*id))?;
+                let cheapest = copies.first().ok_or_else(|| missing(id))?;
+                let too_costly = line(id, "too_costly", Some(size), None);
+                if self.memory.part(cheapest.cost).is_none() {
                     // Before the check of the answer size: a repeat of the request cannot help.
-                    None => line(id, "too_costly", Some(size), None),
-                    Some(_) if *sent + size > MAX_ANSWER_BYTES => return Ok(Some("bytes")),
-                    Some(part) => {
-                        *sent += self.content(id, &found, part)?;
-                        return Ok(None);
-                    }
+                    too_costly
+                } else if *sent + size > MAX_ANSWER_BYTES {
+                    return Ok(Some("bytes"));
+                } else if let Some(data) = self.read(id, copies)? {
+                    *sent += self.send(id, &data)?;
+                    return Ok(None);
+                } else {
+                    too_costly
                 }
             }
             Some((Kind::Commit | Kind::Tree | Kind::Tag, _)) => line(id, "not_a_blob", None, None),
@@ -472,36 +479,31 @@ impl Producer<'_> {
 
     /// Kind and size. `None` is the proof that no pack of the manifest has the object.
     fn header(&self, id: &ObjectId) -> Result<Option<(Kind, u64)>, Stopped> {
-        match &self.source {
-            Source::Local { objects, .. } => {
+        match &self.source.headers {
+            Headers::Local(objects) => {
                 let header = objects.try_header(id).map_err(failed)?;
                 Ok(header.map(|h| (h.kind, h.size)))
             }
-            Source::Remote(packs) => self.wait(packs.header(id)),
+            Headers::Remote(packs) => self.wait(packs.header(id)),
         }
     }
 
-    /// Finds the memory that the read of a present content needs.
-    fn locate(&self, id: &ObjectId) -> Result<Found, Stopped> {
-        let found = match &self.source {
-            Source::Local { contents, .. } => {
-                let copy = contents.cheapest(id).map_err(git_failed)?;
-                copy.map(|copy| Found {
-                    cost: copy.cost,
-                    copy: Some(copy),
-                })
-            }
-            Source::Remote(packs) => {
-                let cost = self.wait(packs.decode_cost(id))?;
-                cost.map(|cost| Found { copy: None, cost })
-            }
-        };
-        found.ok_or_else(|| missing(id))
+    /// Reads a content. `None` if its good copies need more than the complete memory limit.
+    fn read(&self, id: &ObjectId, copies: Vec<Copy>) -> Result<Option<Vec<u8>>, Stopped> {
+        let read = self.source.contents.read(*id, copies, self.memory);
+        let data = self.wait(async { Ok::<_, ReadError>(read.await) })?;
+        match data {
+            Ok(data) => Ok(Some(data)),
+            Err(ContentError::TooCostly) => Ok(None),
+            Err(ContentError::Absent) => Err(missing(id)),
+            Err(ContentError::NoMemory) => Err(Stopped::Failed(ReadError::Time)),
+            Err(ContentError::Read(e)) => Err(Stopped::Failed(e)),
+        }
     }
 
-    /// Sends the line and the bytes of a content, and gives its size.
-    fn content(&self, id: &ObjectId, found: &Found, part: PartSize) -> Result<u64, Stopped> {
-        let data = self.decode(id, found, part)?;
+    /// Sends the line and the bytes of a content, and gives its size. The read gave its memory
+    /// back, so a slow client does not keep it.
+    fn send(&self, id: &ObjectId, data: &[u8]) -> Result<u64, Stopped> {
         // The hash proves this size. The size of the header has no proof.
         let size = data.len() as u64;
         self.output.line(line(id, "ok", Some(size), None))?;
@@ -513,32 +515,11 @@ impl Producer<'_> {
         Ok(size)
     }
 
-    /// Reads a content and proves its hash. The part of the memory limit goes back at the end,
-    /// so a slow client does not keep it.
-    fn decode(&self, id: &ObjectId, found: &Found, part: PartSize) -> Result<Bytes, Stopped> {
-        let taken = self.wait(async { Ok(self.memory.take(part).await) })?;
-        let _taken = taken.map_err(|e| Stopped::Failed(e.into()))?;
-        let data = match (&self.source, &found.copy) {
-            (Source::Local { contents, .. }, Some(copy)) => {
-                let data = contents.read(id, copy).map_err(git_failed)?;
-                verify(id, Kind::Blob, &data).map_err(git_failed)?;
-                Bytes::from(data)
-            }
-            (Source::Remote(packs), _) => {
-                let object = self.wait(packs.find(id));
-                // Also after an error: the steps before it can be in the cache.
-                packs.trim_decoded();
-                let object = object?.ok_or_else(|| missing(id))?;
-                verify(id, Kind::Blob, &object.data).map_err(git_failed)?;
-                Bytes::copy_from_slice(&object.data)
-            }
-            (Source::Local { .. }, None) => return Err(missing(id)),
-        };
-        Ok(data)
-    }
-
-    /// Waits for a read of the store until the time limit, but only while the client waits.
-    fn wait<T>(&self, read: impl Future<Output = Result<T, WalError>>) -> Result<T, Stopped> {
+    /// Waits for a read until the time limit, but only while the client waits.
+    fn wait<T, E: Into<ReadError>>(
+        &self,
+        read: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, Stopped> {
         self.output.runtime.block_on(async {
             tokio::select! {
                 () = self.output.tx.closed() => Err(Stopped::Gone),
@@ -592,7 +573,10 @@ struct Answer {
 impl Stream for Answer {
     type Item = Result<Bytes, std::io::Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
         if self.ended {
             return Poll::Ready(None);
         }
@@ -667,6 +651,11 @@ mod tests {
 
     use super::*;
 
+    fn pin() -> Pin {
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        Arc::new(lock.try_read_owned().unwrap())
+    }
+
     fn answer(items: Vec<Item>) -> Answer {
         let (tx, parts) = mpsc::channel(PARTS_WAITING);
         for item in items {
@@ -738,7 +727,7 @@ mod tests {
             };
             let memory = DecodeMemory::new(0);
             let producer = Producer {
-                source: Source::local(&repo, &[]).unwrap(),
+                source: Source::local(&repo, &[], pin()).unwrap(),
                 hash: gix_hash::Kind::Sha1,
                 record: None,
                 wanted: &wanted,
@@ -795,7 +784,7 @@ mod tests {
                 let (repo, memory) = (&repo, &memory);
                 let result = scope.spawn(move || {
                     let producer = Producer {
-                        source: Source::local(repo, &[]).unwrap(),
+                        source: Source::local(repo, &[], pin()).unwrap(),
                         hash: gix_hash::Kind::Sha1,
                         record: None,
                         wanted: &wanted,
@@ -813,7 +802,7 @@ mod tests {
             })
         };
         let take_all = || {
-            let all = memory.take_within(limit, Duration::from_secs(5));
+            let all = memory.take_within(memory.part(limit).unwrap(), Duration::from_secs(5));
             runtime.block_on(all).ok()
         };
 

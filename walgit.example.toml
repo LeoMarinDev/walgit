@@ -26,9 +26,10 @@ drain_timeout = "20s"             # after SIGTERM, phase 2: how long in-flight r
                                   # is interrupted at once in phase 1 while serving continues.
 max_push_bytes = "64GiB"          # largest accepted push
 max_decode_bytes = "512MiB"       # memory for the contents that POST .../api/blobs and GET .../api/blob decode at the
-                                  # same time, for all requests; at least 32MiB. A read waits for its part. A content
-                                  # that needs more gets `too_costly` (blobs) or 500 (blob). About a quarter of the
-                                  # memory of the server is a good value.
+                                  # same time, for all requests; at least 32MiB. A read waits for its part, and a large
+                                  # one that waits holds back later small ones. A content that needs more gets
+                                  # `too_costly` (blobs) or 500 (blob). About a quarter of the memory of the server is
+                                  # a good value.
 # Roles this instance performs: "serve" (git, API, UI, LFS), "maintain" (checkpoints,
 # compaction, fsck/repair — implies compact), "events" (the webhook bridge).
 # Empty = all of them: the one-box shape.

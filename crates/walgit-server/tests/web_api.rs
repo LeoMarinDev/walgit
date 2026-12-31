@@ -842,7 +842,7 @@ async fn a_local_blob_above_the_limit_is_not_read() -> TestResult {
     damage_content(&server, &blobs).await?;
     // The control: a read of damaged content fails.
     let (status, _, _) = get(&server, "/o/r/api/blob/main/limit.txt").await?;
-    assert_eq!(status, 404, "the damage must stop a read of the content");
+    assert_eq!(status, 500, "the damage must stop a read of the content");
     for (path, before) in paths.iter().zip(before) {
         let (status, text, _) = get(&server, &format!("/o/r/api/blob/main/{path}")).await?;
         assert_eq!(status, 200, "{path}: the server read the content: {text}");
@@ -978,12 +978,22 @@ async fn a_remote_tree_gives_a_readme_with_a_long_delta_chain() -> TestResult {
     let id = walgit_git::RepoId::new("o", "r")?;
     let handle = big.state.registry.open(&id).await?;
     let mut depth = 0;
+    let mut deltas = 0;
     for pack in handle.local().packs()? {
         let name = format!("objects/pack/pack-{}.idx", pack.checksum);
         let list = git_in(handle.local().path(), &["verify-pack", "-v", &name])?;
-        let entry = list.lines().find(|line| line.starts_with(readme.trim()));
-        let field = entry.and_then(|line| line.split_whitespace().nth(5));
+        let entry = |id: &str| list.lines().find(|line| line.starts_with(id));
+        let mut next = entry(readme.trim());
+        let field = next.and_then(|line| line.split_whitespace().nth(5));
         depth = depth.max(field.map_or(Ok(0), str::parse::<usize>)?);
+        while let Some(line) = next {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // An entry without a delta has no base.
+            next = fields.get(6).and_then(|base| entry(base));
+            if next.is_some() {
+                deltas += fields[2].parse::<u64>()?;
+            }
+        }
     }
     assert!(depth > 256, "the chain has only {depth} deltas");
 
@@ -995,6 +1005,14 @@ async fn a_remote_tree_gives_a_readme_with_a_long_delta_chain() -> TestResult {
     let tree = json(&small, "/o/r/api/tree/main").await?;
     assert_eq!(tree["entries"][0]["size"], text.len());
     assert_eq!(tree["readme"]["contents"], text);
+
+    // Each step is smaller than the result, and no step stays during the read.
+    let remote = small.state.registry.open(&id).await?.remote().unwrap();
+    let readme = gix_hash::ObjectId::from_hex(readme.trim().as_bytes())?;
+    let copies = remote.content_copies(&readme).await?;
+    let costs: Vec<u64> = copies.iter().map(|copy| copy.cost).collect();
+    assert_eq!(costs, [2 * text.len() as u64 + deltas]);
+    assert_eq!(remote.read_content(&copies[0]).await?, text.as_bytes());
     Ok(())
 }
 
