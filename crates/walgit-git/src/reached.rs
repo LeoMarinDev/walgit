@@ -99,7 +99,7 @@ impl FindHeader for LocalObjects<'_> {
 
 /// Reads an object and compares its hash with its ID. A pack has no checksum for the type
 /// and the delta base of an entry.
-fn find<'b, O: Objects>(
+pub(crate) fn find<'b, O: Objects>(
     objects: &O,
     id: &gix_hash::oid,
     buffer: &'b mut Vec<u8>,

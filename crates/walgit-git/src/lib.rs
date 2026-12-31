@@ -7,6 +7,7 @@ mod absent_set;
 pub mod content_fetch;
 pub mod content_rule;
 pub mod content_test;
+pub mod file_list;
 pub mod follow;
 mod git_command;
 pub mod live_packs;
