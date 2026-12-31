@@ -97,8 +97,18 @@ impl FindHeader for LocalObjects<'_> {
     }
 }
 
-/// Reads an object and compares its hash with its ID. A pack has no checksum for the type
-/// and the delta base of an entry.
+/// Compares the hash of an object with its ID. A pack has no checksum for the type and the
+/// delta base of an entry.
+pub fn verify(id: &gix_hash::oid, kind: Kind, data: &[u8]) -> Result<(), GitError> {
+    let hash =
+        gix_object::compute_hash(id.kind(), kind, data).map_err(|e| GitError::Gix(Box::new(e)))?;
+    if hash.as_ref() != id {
+        return Err(GitError::InvalidInput(format!("object {id} is damaged")));
+    }
+    Ok(())
+}
+
+/// Reads an object and compares its hash with its ID.
 pub(crate) fn find<'b, O: Objects>(
     objects: &O,
     id: &gix_hash::oid,
@@ -106,11 +116,7 @@ pub(crate) fn find<'b, O: Objects>(
 ) -> Result<gix_object::Data<'b>, GitError> {
     let data = objects.try_find(id, buffer).map_err(GitError::Gix)?;
     let data = data.ok_or_else(|| missing(id))?;
-    let hash = gix_object::compute_hash(id.kind(), data.kind, data.data)
-        .map_err(|e| GitError::Gix(Box::new(e)))?;
-    if hash.as_ref() != id {
-        return Err(GitError::InvalidInput(format!("object {id} is damaged")));
-    }
+    verify(id, data.kind, data.data)?;
     Ok(data)
 }
 
@@ -302,5 +308,18 @@ impl<O: Objects> Walk<'_, O> {
         Err(GitError::InvalidInput(format!(
             "tag chain too deep at {id}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_finds_changed_bytes_and_another_kind() {
+        let id = gix_object::compute_hash(gix_hash::Kind::Sha1, Kind::Blob, b"text").unwrap();
+        assert!(verify(&id, Kind::Blob, b"text").is_ok());
+        assert!(verify(&id, Kind::Blob, b"tExt").is_err());
+        assert!(verify(&id, Kind::Tree, b"text").is_err());
     }
 }

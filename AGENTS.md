@@ -978,6 +978,18 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
     store. The check of the permission and of the repository comes first.
   - **Rejected.** A sort of the complete list: each page then reads all trees. An offset in place of `after`: the walk
     must then start at the first file. A cache of each page: a few large lists would remove all other answers.
+- **D82 (2026-12-31): One request reads many blobs.** `POST …/blobs` gets blob IDs and streams one result for each: a
+  JSON line, and the raw bytes after an `ok` line. `web/API.md` has the request.
+  - **Absent.** It needs a proof: a miss in the index of each pack of one manifest. A pin keeps the local packs until
+    the last result. An error fails the request, or it breaks the answer before its end line.
+  - **Progress.** The first result is ready before the status line, and the first content always fits. A caller that
+    repeats the `not_sent` IDs thus gets each content.
+  - **Memory.** An answer holds one content and a few parts of 64 KiB, and it waits for the client. The header gives
+    the size, so a content above the limit is not loaded. A delta base can be larger than its content.
+  - **Places.** 4 reads run at the same time on a host, with their own places. A full host gives 503 immediately. A
+    client that reads slowly loses its answer 5 minutes after the time limit, so it cannot keep a place.
+  - **No compression.** The route is outside the layer for web answers, whose predicate accepts this content type.
+  - **Rejected.** JSON with base64: one third more bytes, and the server must hold a complete content as text.
 
 ## 5. Working rules
 

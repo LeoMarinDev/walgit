@@ -52,6 +52,7 @@ pub mod instance;
 pub mod lfs;
 pub mod lfs_upstream;
 pub mod maintain;
+pub mod many_blobs;
 pub mod metrics;
 pub mod middleware;
 mod needed_contents;
@@ -251,6 +252,8 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .with_state(())
                 .layer(web_compression),
         )
+        // Outside the compression layer, whose predicate accepts the type of this answer.
+        .merge(many_blobs::router(state.clone()).with_state(()))
         .merge(gated)
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))

@@ -271,6 +271,7 @@ async fn discovery(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "POST /{owner}/{repo}/api/content-fetch",
             "GET|POST /{owner}/{repo}/api/unused-contents",
             "POST /{owner}/{repo}/api/reached-commits",
+            "POST /{owner}/{repo}/api/blobs",
             "GET|PUT|DELETE /{owner}/{repo}/api/policy",
             "GET  /{owner}/{repo}/api/policy/effective",
             "POST /{owner}/{repo}/api/policy/validate | dry-run?last=N",
