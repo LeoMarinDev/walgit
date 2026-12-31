@@ -2,6 +2,7 @@
 //! one manifest with their pin, objects from the store, and the errors of both.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gix_hash::ObjectId;
 use tokio::runtime::Handle;
@@ -51,6 +52,26 @@ impl DecodeMemory {
     pub(crate) async fn take(&self, part: PartSize) -> Result<OwnedSemaphorePermit, ApiError> {
         let taken = self.units.clone().acquire_many_owned(part.0).await;
         taken.map_err(|e| ApiError::Internal(format!("decode memory: {e}")))
+    }
+
+    /// Takes the part for the only content of an answer, or gives the error of the answer.
+    pub(crate) async fn take_within(
+        &self,
+        cost: u64,
+        wait: Duration,
+    ) -> Result<OwnedSemaphorePermit, ApiError> {
+        // Not 503: a repeat cannot help. Not 404: the content is present.
+        let part = self.part(cost).ok_or_else(|| {
+            ApiError::Internal(
+                "the read of this content needs more memory than server.max_decode_bytes".into(),
+            )
+        })?;
+        let taken = tokio::time::timeout(wait, self.take(part)).await;
+        taken.unwrap_or_else(|_| {
+            Err(ApiError::ServiceUnavailable(
+                "other reads use the memory for contents; retry".into(),
+            ))
+        })
     }
 }
 
@@ -199,5 +220,19 @@ mod tests {
         for cost in [4 * UNIT_BYTES + 1, u64::MAX] {
             assert!(memory.part(cost).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn a_wait_for_memory_has_an_end() {
+        let memory = DecodeMemory::new(4 * UNIT_BYTES);
+        let take = |cost| memory.take_within(cost, Duration::from_millis(20));
+        let taken = take(3 * UNIT_BYTES).await.unwrap();
+        drop(take(UNIT_BYTES).await.unwrap());
+        let error = take(2 * UNIT_BYTES).await.unwrap_err();
+        assert!(matches!(error, ApiError::ServiceUnavailable(_)));
+        let error = take(4 * UNIT_BYTES + 1).await.unwrap_err();
+        assert!(matches!(error, ApiError::Internal(_)));
+        drop(taken);
+        drop(take(4 * UNIT_BYTES).await.unwrap());
     }
 }

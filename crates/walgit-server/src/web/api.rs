@@ -18,6 +18,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -28,7 +29,9 @@ use axum::{
 };
 use futures::StreamExt;
 use serde::Serialize;
+use walgit_git::GitError;
 use walgit_git::content_test::{Refusal, RefusalReason};
+use walgit_git::pack_contents::PackContents;
 use walgit_git::stop::task_failed;
 use walgit_store::{GetOptions, ObjectStore, Prefixed, PutBody, PutMode};
 use walgit_wal::{ObjectAccess, RepoHandle, Reporter};
@@ -44,6 +47,9 @@ use crate::{
 };
 
 const MAX_BLOB: usize = 2 * 1024 * 1024;
+/// The most time that a blob waits for the memory of other reads: the most time that a read
+/// of many blobs can have.
+const MEMORY_WAIT: Duration = Duration::from_mins(1);
 pub(crate) const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 const SWR: &str = "private, max-age=0, stale-while-revalidate=60";
 const DEFAULT_PAGE: usize = 100;
@@ -1252,8 +1258,8 @@ async fn blob(
                 if size as usize > MAX_BLOB {
                     (size as i64, None)
                 } else {
-                    let o = remote.get(&target).await?;
-                    (size as i64, Some(o.data.to_vec()))
+                    let bytes = remote_content(&st2, &remote, &target).await?;
+                    (size as i64, Some(bytes))
                 }
             } else {
                 let (id, size) = local_entry(&r.local, &res, "blob").await?;
@@ -1267,8 +1273,7 @@ async fn blob(
                         {
                             return Ok(refused_blob(&res, name, refusal));
                         }
-                        let args = vec!["cat-file".into(), "blob".into(), id];
-                        let bytes = git(&r.local, args).await?;
+                        let bytes = local_content(&st2, &r, &id).await?;
                         (bytes.len() as i64, Some(bytes))
                     }
                 }
@@ -1327,6 +1332,55 @@ async fn blob(
         },
     )
     .await
+}
+
+/// Reads a content from the local packs. Not with `git cat-file`: git selects the copy that
+/// it reads, so its memory is not known before the read.
+async fn local_content(st: &AppState, r: &Repo, id: &str) -> Result<Vec<u8>, ApiError> {
+    let absent = || not_found(format!("blob {id}"));
+    // The error can name a local path, so the answer does not have its text.
+    let unreadable = |error: GitError| {
+        tracing::warn!(id, %error, "unreadable blob");
+        absent()
+    };
+    let oid = gix_hash::ObjectId::from_hex(id.as_bytes()).map_err(|_| absent())?;
+    // The blocking work can outlive the request, so it owns the pin and the memory.
+    let pin = r.handle.pin_local_objects().await;
+    let local = r.local.clone();
+    let find = move || {
+        let contents = PackContents::open(&local)?;
+        let copy = contents.cheapest(&oid)?;
+        Ok((contents, copy, pin))
+    };
+    let (contents, copy, pin) = blocking(find).await?.map_err(unreadable)?;
+    let copy = copy.ok_or_else(absent)?;
+    let memory = st.decode_memory.take_within(copy.cost, MEMORY_WAIT).await?;
+    let read = move || {
+        let _owned = (pin, memory);
+        contents.read(&oid, &copy)
+    };
+    blocking(read).await?.map_err(unreadable)
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(|e| ApiError::Internal(format!("blob: {}", task_failed(e))))
+}
+
+/// Reads a content from the packs in the store.
+async fn remote_content(
+    st: &AppState,
+    remote: &Remote,
+    id: &gix_hash::oid,
+) -> Result<Vec<u8>, ApiError> {
+    let cost = remote.decode_cost(id).await?;
+    let _memory = st.decode_memory.take_within(cost, MEMORY_WAIT).await?;
+    let bytes = remote.get(id).await.map(|object| object.data.to_vec());
+    // Also after an error: the steps before it can be in the cache.
+    remote.packs.trim_decoded();
+    bytes
 }
 
 /// Why the contents rule refused the absent blob `id`.

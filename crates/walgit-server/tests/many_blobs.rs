@@ -705,6 +705,53 @@ async fn a_content_above_the_memory_limit_is_too_costly() -> TestResult {
     Ok(())
 }
 
+/// The route for one blob has the same limit. Its error is not 404, because the content is
+/// present, and not 503, because a repeat cannot help.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_blob_above_the_memory_limit_is_an_error() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    let content = noise(9, 64 * 1024).repeat(32);
+    let (_dir, pack, _) = pack_delta(&source, 40 * MIB, &content)?;
+    let text = "a small text\n";
+    commit_files(&source, &[("small", text.as_bytes())])?;
+    // The push uses the delta again.
+    let objects = source.join(".git/objects/pack");
+    std::fs::create_dir_all(&objects)?;
+    for file in [&pack, &pack.with_extension("idx")] {
+        std::fs::copy(file, objects.join(file.file_name().unwrap()))?;
+    }
+    git_in(&source, &["repack", "-adq"])?;
+    push(&server, "r", &source, MAIN)?;
+    let get = async |host: &Server, path: &str| -> anyhow::Result<(u16, String)> {
+        let url = format!("{}/o/r/api/blob/main/{path}", host.base_url);
+        let answer = reqwest::get(url).await?;
+        Ok((answer.status().as_u16(), answer.text().await?))
+    };
+    for tweak in [|_: &mut Config| {}, remote] {
+        let limited = server.start_sibling_with(|cfg| {
+            tweak(cfg);
+            small_memory(cfg);
+        });
+        let limited = limited.await?;
+        for path in ["content", "content?raw"] {
+            let (status, error) = get(&limited, path).await?;
+            assert_eq!(status, 500, "{error}");
+            assert!(error.contains("server.max_decode_bytes"), "{error}");
+        }
+        let small = get(&limited, "small?raw").await?;
+        assert_eq!(small, (200, text.to_owned()));
+        let host = server.start_sibling_with(tweak).await?;
+        let (status, answer) = get(&host, "content").await?;
+        assert_eq!(status, 200, "{answer}");
+        let answer: Value = serde_json::from_str(&answer)?;
+        assert_eq!(answer["size"], content.len());
+        assert_eq!(answer["binary"], true);
+    }
+    Ok(())
+}
+
 /// The server reads only the start of a delta for its size, so damage after the start changes
 /// no `too_large`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

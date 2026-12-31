@@ -650,6 +650,10 @@ plain text.
 - `?raw`: when `contents` exists, respond `200 text/plain; charset=utf-8`
   with the bytes instead of JSON (the "Raw" link). Binary/too-large still
   return the JSON shape.
+- The read shares the memory limit `server.max_decode_bytes` with
+  `POST /{owner}/{repo}/api/blobs`. A content whose read needs more than the complete
+  limit gives `500` with this reason. A read that waits 60 seconds for the memory of
+  other reads gives `503` with `Retry-After`.
 - Markdown (`.md`, `.markdown`) and README blobs get a Preview/Code toggle
   client-side; no server involvement.
 - `404` if unknown ref or path. Cache: as tree (`{ref}` sha → immutable;
