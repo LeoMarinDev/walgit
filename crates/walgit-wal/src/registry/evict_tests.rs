@@ -617,6 +617,38 @@ async fn a_pass_keeps_the_directory_of_a_deleted_repository_for_its_reader() -> 
         .context("the directory stays after its reader")
 }
 
+/// A request can take a second read lock under the guard of its sync. A delete between the
+/// two must not queue as a writer, because the request and the writer then wait forever.
+#[tokio::test]
+async fn a_delete_does_not_block_the_second_read_lock_of_a_reader() -> Result<()> {
+    let f = Fixture::new(Duration::ZERO).await?;
+    let handle = f.reader.open(&f.id).await?;
+    let dir = handle.local.path().to_path_buf();
+    let guard = handle.sync().await?;
+    f.reader.delete(&f.id).await?;
+    // The task of the delete looks for the last reader now.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let refs = tokio::time::timeout(STEP_LIMIT, handle.refs_and_manifest()).await;
+    let pin = tokio::time::timeout(STEP_LIMIT, handle.pin_local_objects()).await;
+    ensure!(
+        refs.is_ok() && pin.is_ok(),
+        "a second read lock waits: refs {}, pin {}",
+        refs.is_err(),
+        pin.is_err()
+    );
+    refs??;
+    ensure!(dir.exists(), "the directory went under its reader");
+    drop((guard, pin));
+    let removed = async {
+        while dir.exists() || !f.reader.retired.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, removed)
+        .await
+        .context("the directory stays after its last reader")
+}
+
 /// A stop can leave the directory of a deleted repository.
 #[tokio::test]
 async fn a_pass_removes_the_directory_of_an_old_storage_id() -> Result<()> {

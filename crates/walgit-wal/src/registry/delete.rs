@@ -21,6 +21,9 @@ use crate::error::WalError;
 use crate::handle::RepoHandle;
 use crate::store_proto::get_message;
 
+/// The pause between two checks for the last reader of a deleted repository.
+const LAST_READER_PAUSE: Duration = Duration::from_millis(100);
+
 impl Registry {
     /// Delete a repository without a check of its storage ID. See [`Self::delete_if`].
     pub async fn delete(self: &Arc<Self>, id: &RepoId) -> Result<(), WalError> {
@@ -119,7 +122,14 @@ impl Registry {
         let (retired, cache_root) = (self.retired.clone(), self.cache_root.clone());
         let readers = handle.rw.clone();
         tokio::spawn(async move {
-            let last = readers.write_owned().await;
+            // A writer that waits blocks each new reader, also the second read lock of a task
+            // that holds the first one. Neither of the two then ends.
+            let last = loop {
+                if let Ok(last) = readers.clone().try_write_owned() {
+                    break last;
+                }
+                tokio::time::sleep(LAST_READER_PAUSE).await;
+            };
             let removed = tokio::task::spawn_blocking(move || {
                 let _last = last;
                 for path in [&dir, &scratch] {
