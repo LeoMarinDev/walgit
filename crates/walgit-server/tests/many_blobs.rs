@@ -403,6 +403,8 @@ async fn each_id_has_its_status() -> TestResult {
     for server in &servers {
         let found = read(&server.base_url, &blobs(&[&ids[2]])).await?;
         check(&found, &[absent(&ids[2])]);
+        let (status, answer) = get_blob(server, &format!("{commit}/refused")).await?;
+        assert_eq!(status, 404, "{answer}");
     }
     // The size of the record, which differs from the size of the content here.
     refuse(&handle, &commit, &ids[2], 987).await?;
@@ -958,6 +960,61 @@ async fn a_good_copy_in_the_store_replaces_a_damaged_one() -> TestResult {
     check(&found, &[ok(&id, &content)]);
     let (status, answer) = get_blob(&host, "main/content").await?;
     assert_eq!(status, 200, "{answer}");
+
+    // The limit is sufficient only for the damaged copy.
+    let small = behind_link(&server, |cfg| {
+        remote(cfg);
+        cfg.server.max_decode_bytes = bytesize::ByteSize::mib(6);
+    });
+    let found = read(&small.await?.base_url, &blobs(&[&id])).await?;
+    let costly = json!({"id": id, "status": "too_costly", "size": content.len()});
+    check(&found, &[(costly, Vec::new())]);
+    Ok(())
+}
+
+/// An error that can go away says nothing about a copy, so the other copy must not hide it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_temporary_error_of_a_copy_ends_the_read() -> TestResult {
+    let _places = PLACES.lock().await;
+    let server = Server::start().await?;
+    server.put_repo("o", "r").await?;
+    let source = TestRepo::synthetic(1, 1)?;
+    // This copy is larger than one block, so its header can be in the cache without its end.
+    let content = noise(9, 64 * 1024).repeat(32);
+    commit_files(&source, &[("content", &content)])?;
+    push(&server, "r", &source, MAIN)?;
+    let cheap = pack_keys(&server).await?;
+    // The base makes this copy the expensive one.
+    let other = TestRepo::synthetic(1, 1)?;
+    let (_dir, pack, id) = pack_delta(&other, 4 * MIB, &content)?;
+    let handle = open(&server.state).await?;
+    add_pack(&handle, &pack).await?;
+
+    let host = behind_link(&server, remote).await?;
+    // The indexes are on the host after this, but not the headers.
+    read(&host.base_url, &blobs(&[UNKNOWN])).await?;
+    let handle = host.state.registry.open(&RepoId::new("o", "r")?).await?;
+    let packs = handle.remote().unwrap();
+    let object = ObjectId::from_hex(id.as_bytes())?;
+    let broken = || {
+        let plan = FaultPlan {
+            p_err_before: 1.0,
+            ..FaultPlan::default()
+        };
+        host.link.set(plan.with_only(&[&cheap[0]]));
+    };
+
+    broken();
+    assert!(packs.content_copies(&object).await.is_err());
+    host.link.heal();
+    // Both headers are in the cache after this, so the next error is in the content.
+    assert_eq!(packs.content_copies(&object).await?.len(), 2);
+    broken();
+    let answer = refusal(send(&host.base_url, "r", &blobs(&[&id])).await?).await?;
+    assert_eq!(answer.0, 503, "{}", answer.2);
+    host.link.heal();
+    let found = read(&host.base_url, &blobs(&[&id])).await?;
+    check(&found, &[ok(&id, &content)]);
     Ok(())
 }
 

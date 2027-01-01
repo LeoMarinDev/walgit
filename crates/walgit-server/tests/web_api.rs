@@ -980,7 +980,7 @@ async fn a_remote_tree_gives_a_readme_with_a_long_delta_chain() -> TestResult {
     let handle = big.state.registry.open(&id).await?;
     let mut depth = 0;
     let mut deltas = 0;
-    let mut base = String::new();
+    let mut chain = Vec::new();
     for pack in handle.local().packs()? {
         let name = format!("objects/pack/pack-{}.idx", pack.checksum);
         let list = git_in(handle.local().path(), &["verify-pack", "-v", &name])?;
@@ -992,7 +992,7 @@ async fn a_remote_tree_gives_a_readme_with_a_long_delta_chain() -> TestResult {
             let fields: Vec<&str> = line.split_whitespace().collect();
             // An entry without a delta has no base.
             next = fields.get(6).and_then(|base| entry(base));
-            fields[0].clone_into(&mut base);
+            chain.push(gix_hash::ObjectId::from_hex(fields[0].as_bytes())?);
             if next.is_some() {
                 deltas += fields[2].parse::<u64>()?;
             }
@@ -1022,9 +1022,12 @@ async fn a_remote_tree_gives_a_readme_with_a_long_delta_chain() -> TestResult {
     let before = decoded();
     remote.read_content(&copies[0]).await?;
     assert_eq!(decoded(), before, "the result was not in the cache");
-    let base = gix_hash::ObjectId::from_hex(base.as_bytes())?;
-    remote.find(&base).await?;
+    remote.find(chain.last().unwrap()).await?;
     assert_eq!(decoded(), before + 1, "a step was in the cache");
+    remote.find(&chain[1]).await?;
+    let before = decoded();
+    remote.find(&chain[2]).await?;
+    assert_eq!(decoded(), before, "a step was not in the cache");
     Ok(())
 }
 

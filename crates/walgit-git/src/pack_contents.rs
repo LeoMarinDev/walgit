@@ -313,7 +313,10 @@ mod tests {
         let new = text.len() as u64 - 100_000;
         let deltas = copy.cost.checked_sub(result).unwrap();
         assert!((new..new + new / 100).contains(&deltas), "{deltas}");
-        assert!(contents.read(&oid, &copy).unwrap() == text, "wrong bytes");
+        let read = contents.read(&oid, &copy).unwrap();
+        assert!(read == text, "wrong bytes");
+        // The buffer of the decoder has the size of the cost.
+        assert!((read.capacity() as u64) < result, "{}", read.capacity());
     }
 
     #[test]
