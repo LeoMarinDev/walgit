@@ -3459,9 +3459,10 @@ async fn a_fetch_has_the_codes_of_a_failed_contact() {
     let src = source();
     let (remote, _) = remote_with(&src, |_| {}).await;
     let (server, _handle) = empty_front(|_| {}).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    // This socket holds its port and does not listen, so each connection to it is refused.
+    let holder = tokio::net::TcpSocket::new_v4().unwrap();
+    holder.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = holder.local_addr().unwrap().port();
     for (url, text) in [
         (
             format!("http://127.0.0.1:{port}/SSL_x/r.git"),

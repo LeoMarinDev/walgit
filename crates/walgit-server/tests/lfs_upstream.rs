@@ -315,9 +315,10 @@ async fn a_failed_upstream_shows_no_signed_link_and_no_password() -> Result<()> 
         .with_ansi(false)
         .with_writer(Mutex::new(logs.reopen()?))
         .init();
-    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let refused = free.local_addr()?;
-    drop(free);
+    // This socket holds its port and does not listen, so each connection to it is refused.
+    let holder = tokio::net::TcpSocket::new_v4()?;
+    holder.bind("127.0.0.1:0".parse()?)?;
+    let refused = holder.local_addr()?;
 
     let (mock, mock_base) = start_mock(b"signed".to_vec()).await?;
     // The mock appends the path of the object to this text.
